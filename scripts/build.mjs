@@ -1,0 +1,10 @@
+import {cp,mkdir,writeFile,rm} from 'node:fs/promises';
+import {fileURLToPath} from 'node:url';
+import path from 'node:path';
+const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
+const out=path.join(root,'dist');
+await rm(out,{recursive:true,force:true});await mkdir(out,{recursive:true});await cp(path.join(root,'src'),out,{recursive:true});
+let url=process.env.SUPABASE_URL||'https://dftxdcbjdbapxehgemlj.supabase.co',key=process.env.SUPABASE_PUBLISHABLE_KEY||'';
+if(key && !key.startsWith('sb_publishable_'))throw Error('Only an sb_publishable_ key is allowed in browser configuration.');
+await writeFile(path.join(out,'supabase-config.js'),'export const config = '+JSON.stringify({url,key})+';\n');
+console.log('Built dist/; only browser-safe configuration included.');

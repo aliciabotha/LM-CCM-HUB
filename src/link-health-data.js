@@ -1,0 +1,2 @@
+// Fictional sample only. The previous company source export is not included.
+export const LINK_DATA = [{id:1,creator:"Avery Brooks",platform:"Instagram",handle:"example_avery",url:"https://example.com/avery",manager:"Sarah Morgan",sourceStatus:"Reported active",rawStatus:"Fictional sample",lastRecord:"2026-12-22",sourceRow:1,records:1,trackingCount:1,audit:"Not checked",evidence:"Fictional sample; not live-verified.",checked:""}];
