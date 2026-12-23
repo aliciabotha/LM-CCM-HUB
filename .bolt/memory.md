@@ -19,13 +19,14 @@
 - Supabase project reference: `dftxdcbjdbapxehgemlj`. Verified data: 113 reports, 562 social accounts, 30,562 posts, 41,361 account observations, 33,912 post observations (15 tables total).
 - Hard constraints: no new database, no deleting/overwriting data, no disabling RLS, no exposing secrets, no applying migrations or granting access without approval, no touching FIN or Trial Reels projects, preserve existing designs/functionality.
 - Database state: RLS enabled on all tables; zero policies and zero grants — fully locked. Migration `002_staging_historical_read.sql` (reviewed, not applied) creates a staff allow-list table (admin/management, must be explicitly enabled) plus read-only SELECT policies on the five historical tables; no write grants; anonymous stays blocked.
-- Historical Data module code is secure by design: Supabase Auth only, token held in memory (never persisted), paginated read-only reads, no write/import path, refuses non-publishable keys; build/dev scripts block service keys reaching the browser.
-- Gap: app reads `SUPABASE_URL` / `SUPABASE_PUBLISHABLE_KEY` (not legacy `VITE_` vars) and only accepts new-format `sb_publishable_...` keys; existing legacy anon JWT key would be rejected. Resolution options: obtain new-format publishable key, or relax guard to also accept legacy anon key (still browser-safe) — decision pending user.
+- Historical Data module code is secure by design: Supabase Auth only, token held in memory (never persisted), paginated read-only reads, no write/import path, refuses non-publishable keys; build/dev scripts block secret/service-role keys reaching the browser.
+- Config resolution: app, dev, and build scripts now read `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` (required because the Database Secrets interface rejects names starting with `SUPABASE_`). An env loader supplies values to both dev and production builds. New-format `sb_publishable_...` key retained; secret-style keys still rejected. Verified via syntax checks, successful build, key-guard test, and dev-server run.
+- The URL secret is already set; the user must add the `VITE_SUPABASE_PUBLISHABLE_KEY` entry (from Supabase dashboard → Settings → API keys → Publishable key).
 - No auth users exist yet; a staff account must be provisioned and its verified user ID registered in the allow-list before sign-in.
 - Authentication required for historical data access; credentials must be provided by the user/admin, never invented or stored in memory.
 
 ## Open questions & assumptions
 
-- Awaiting user choice on key option (new `sb_publishable_...` vs. accepting legacy anon key).
+- Awaiting user to add the `VITE_SUPABASE_PUBLISHABLE_KEY` secret; then re-verify the Historical Data screen recognizes the configuration.
 - Awaiting approval to apply migration 002 and to provision a staff user (email/password to be designated by user).
 - Pending plan step: end-to-end test of Historical Data flow (sign in, load 113 reports, confirm anonymous blocked) after approvals.
