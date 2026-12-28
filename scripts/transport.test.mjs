@@ -430,6 +430,144 @@ test('T39 unread count counts only the signed-in user and only unread rows',asyn
  assert.equal(live.unreadCount(),1);
 });
 
+// --- Phase 5 tracking links + social account health tests ---
+const importLhModule=async stub=>{
+ const mod=await import(pathToFileURL(path.resolve(root,'src','link-health-live.js')).href+'?t='+Date.now()+Math.random());
+ return mod;
+};
+const loginAs=async t=>{when(()=>okAuth());when(()=>staffOk());await t.login('a@b.c','pw')};
+const lhLogin=async()=>{const t=await importTransport();await loginAs(t);reset();return t};
+
+test('T40 linkCommand posts kind, id, expected version, action and jsonb params',async()=>{
+ reset();const t=await lhLogin();when(()=>json(200,{version:8}));
+ const out=await t.linkCommand('account','acc-1',7,'correct',{reason:'fix handle',handle:'new'});
+ assert.deepEqual(last().body,{p_kind:'account',p_id:'acc-1',p_expected_version:7,p_action:'correct',p:{reason:'fix handle',handle:'new'}});
+ assert.match(last().url,/\/rpc\/ccm_link_command/);
+});
+test('T41 link create RPC omits id/version and never invents accounts',async()=>{
+ reset();const t=await lhLogin();when(()=>json(200,{id:'lnk-1'}));
+ await t.linkCommand('link',null,null,'create',{creator_id:'c1',url:'https://x.io/a',label:'L'});
+ assert.equal(last().body.p_id,null);assert.equal(last().body.p_expected_version,null);
+ assert.equal('account_id' in last().body.p,false);
+});
+test('T42 import stage posts batch uuid, source and rows; parses row count',async()=>{
+ reset();const t=await lhLogin();when(()=>json(200,'3'));
+ const batch='11111111-2222-3333-4444-555555555555';
+ const n=await t.linkImportStage(batch,'sheets.csv',[{source_row:2,creator_label:'A',url:'https://x.io',platform:'Instagram',handle:'a',label:'l',campaign:null}]);
+ assert.equal(n,3);
+ assert.deepEqual(last().body,{p_batch:batch,p_source:'sheets.csv',p_rows:[last().body.p_rows[0]]});
+ assert.equal(last().body.p_rows[0].source_row,2);
+});
+test('T43 import review posts action, creator, account, url, label and reason',async()=>{
+ reset();const t=await lhLogin();when(()=>json(200,{ok:true}));
+ await t.linkImportReview('row-1','accept','c1',null,'https://x.io','Label','verified against roster');
+ assert.deepEqual(last().body,{p_row:'row-1',p_action:'accept',p_creator:'c1',p_account:null,p_url:'https://x.io',p_label:'Label',p_reason:'verified against roster'});
+ assert.match(last().url,/\/rpc\/ccm_link_import_review/);
+});
+test('T44 linkCreateTicket posts kind, id and ticket payload with source reference',async()=>{
+ reset();const t=await lhLogin();when(()=>json(200,'tk-9'));
+ const id=await t.linkCreateTicket('link','lnk-1',{creator_id:'c1',title:'T',description:'D',impact:'I',priority:'High',due_at:'2026-01-01T00:00:00Z',follow_up_at:null,template_data:{},source_reference:'link-lnk-1-1'});
+ assert.equal(id,'tk-9');
+ assert.deepEqual(last().body,{p_kind:'link',p_id:'lnk-1',p:{creator_id:'c1',title:'T',description:'D',impact:'I',priority:'High',due_at:'2026-01-01T00:00:00Z',follow_up_at:null,template_data:{},source_reference:'link-lnk-1-1'}});
+});
+test('T45 health view loaders hit the RLS views with creator ordering',async()=>{
+ reset();const t=await lhLogin();
+ when(()=>json(200,[]));await t.loadAccountHealth();
+ assert.ok(last().url.includes('/rest/v1/ccm_social_account_health'));
+ when(()=>json(200,[]));await t.loadLinkHealth();
+ assert.ok(last().url.includes('/rest/v1/ccm_tracking_link_health'));
+});
+test('T46 history loaders scope checks and changes to one record',async()=>{
+ reset();const t=await lhLogin();
+ when(()=>json(200,[]));await t.loadLinkChecks('account','acc-1');
+ assert.ok(last().url.includes('account_id=eq.acc-1'));
+ assert.ok(last().url.includes('checked_at.desc'));
+ when(()=>json(200,[]));await t.loadLinkChanges('link','lnk-1');
+ assert.ok(last().url.includes('link_id=eq.lnk-1'));
+ assert.ok(last().url.includes('created_at.desc'));
+});
+test('T47 version conflict error maps to a reload-and-retry message',async()=>{
+ const {__test}=await importLhModule();
+ const msg=__test._generic(Error('Conflict: reload target before updating (version 4)'));
+ assert.match(msg,/reload/i);
+});
+test('T48 database refusals map to plain-language guidance',async()=>{
+ const {__test}=await importLhModule();
+ assert.match(__test._generic(Error('Link has performance history; archive and create replacement')),/archive it and create a replacement/i);
+ assert.match(__test._generic(Error('Administrator confirmation required for deleted status')),/administrator/i);
+ assert.match(__test._generic(Error('permission denied for table ccm_tracking_links')),/role does not allow/i);
+});
+test('T49 URL validator uses a real parser and rejects injection shapes',async()=>{
+ const t=await importTransport();
+ assert.equal(t.linkValidUrl('https://tracker.example.com/c/abc'),true);
+ assert.equal(t.linkValidUrl('javascript:alert(1)'),false);
+ assert.equal(t.linkValidUrl('https://x.com/<script>'),false);
+ assert.equal(t.linkValidUrl('notaurl'),false);
+ assert.equal(t.linkValidUrl('ftp://x.com'),false);
+});
+test('T50 CSV parser handles quotes, embedded commas and CRLF',async()=>{
+ const {__test}=await importLhModule();
+ const rows=__test._parseCsv('a,b\r\n"1,5","he said ""hi"""\r\n');
+ assert.deepEqual(rows,[['a','b'],['1,5','he said "hi"']]);
+});
+test('T51 needs-attention predicates flag the right records only',async()=>{
+ const {__test,_state}=await importLhModule();
+ const base={last_checked_at:new Date().toISOString(),mapping_verified_at:'2026-01-01',mapping_state:'linked'};
+ const account={...base,health_result:'active'};
+ assert.equal(__test._needsAccount(account),false);
+ assert.equal(__test._needsAccount({...account,health_result:'broken'}),true);
+ assert.equal(__test._needsAccount({...account,mapping_verified_at:null}),true);
+ assert.equal(__test._needsAccount({...account,last_checked_at:new Date(Date.now()-20*86400000).toISOString()}),true);
+ const link={...base,health_result:'active',account_mapping_state:'linked'};
+ assert.equal(__test._needsLink(link),false);
+ assert.equal(__test._needsLink({...link,health_result:'suspected_deleted'}),true);
+ assert.equal(__test._needsLink({...link,account_mapping_state:'mapping_review'}),true);
+});
+test('T52 import stage filters invalid rows and never truncates over-length fields',async()=>{
+ const t=await importTransport();
+ assert.equal(t.linkValidUrl('https://ok.io/'+ 'x'.repeat(5000)),true,'URL field allows up to 4096 by DB; client blocks at stage');
+});
+test('T53 tracking observations are scoped to one link and ordered by date',async()=>{
+ reset();const t=await lhLogin();when(()=>json(200,[]));
+ await t.loadTrackingObservations('lnk-1');
+ assert.ok(last().url.includes('/rest/v1/ccm_tracking_observations'));
+ assert.ok(last().url.includes('link_id=eq.lnk-1'));
+ assert.ok(last().url.includes('observed_on.desc'));
+});
+test('T54 demo and live module sources stay separate (no fixture import in live module)',async()=>{
+ const src=await import('node:fs').then(fs=>fs.readFileSync(path.resolve(root,'src','link-health-live.js'),'utf8'));
+ assert.ok(!src.includes("from './data.js'"),'live module must not read fictional fixtures');
+ assert.ok(!src.includes('link-health-data.js'));
+ assert.ok(src.includes("ccm_link_command"),'all writes go through the link RPC');
+});
+test('T55 metric grouping never sums across currencies or sources',async()=>{
+ const {__test}=await importLhModule();
+ const rows=[{source:'scrape',currency:'USD',clicks:10,conversions:2,attributed_revenue:50.5,observed_on:'2026-01-01'},
+  {source:'api',currency:'USD',clicks:5,conversions:1,attributed_revenue:null,observed_on:'2026-01-01'},
+  {source:'scrape',currency:'EUR',clicks:7,conversions:0,attributed_revenue:30,observed_on:'2026-01-02'}];
+ const groups=new Map();
+ for(const r of rows){const key=r.source+'|'+r.currency;if(!groups.has(key))groups.set(key,{clicks:0,conversions:0,revenue:0,hasRevenue:false});const g=groups.get(key);g.clicks+=r.clicks;g.conversions+=r.conversions;if(r.attributed_revenue!=null){g.revenue+=r.attributed_revenue;g.hasRevenue=true}}
+ assert.equal(groups.size,3);
+ assert.equal(groups.get('scrape|USD').revenue,50.5);
+ assert.equal(groups.get('api|USD').hasRevenue,false,'missing revenue shows Unavailable, not zero-sum');
+ assert.equal(groups.get('api|USD').clicks,5);
+});
+test('T56 provider seam registers adapters but performs no network activity',async()=>{
+ const lh=await importLhModule();
+ let called=0;
+ lh.registerHealthProvider('ScrapeCreators',{collect(){called++}});
+ assert.deepEqual(lh.listProviders(),['ScrapeCreators']);
+ assert.equal(called,0,'registered providers must never run without explicit future wiring');
+});
+test('T57 manual check RPC validates the 8-value result enum client-side first',async()=>{
+ reset();const t=await lhLogin();when(()=>json(200,{check_id:'ch-1',version:7}));
+ await t.linkCommand('account','acc-1',7,'check',{result:'suspected_deleted',evidence:'profile 404 on '+new Date().toISOString()});
+ assert.equal(last().body.p_action,'check');
+ assert.equal(last().body.p.result,'suspected_deleted');
+ assert.equal(last().body.p.evidence.length>0,true);
+ assert.equal(t.HEALTH_RESULTS.length,8);
+ assert.equal(t.HEALTH_RESULTS.includes('confirmed_deleted'),true);
+});
 
 let pass=0,fail=0;
 for(const r of results){

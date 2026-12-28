@@ -60,11 +60,12 @@ async function detectRole(){
  for(const wanted of ['admin','management','ccm','department'])if(rows.some(x=>x.enabled&&x.role===wanted))return wanted;
  return null;
 }
-async function all(table,columns,order){
+async function all(table,columns,order,filters){
  if(!token)throw Error('Sign in to the staging database first.');
  const result=[];
  for(let offset=0;;offset+=1000){
   const qs=new URLSearchParams({select:columns,order,offset:String(offset),limit:'1000'});
+  for(const [k,v] of Object.entries(filters||{}))qs.set(k,v);
   const r=await fetch(config.url+'/rest/v1/'+table+'?'+qs,{headers:{apikey:config.key,Authorization:'Bearer '+token}});
   if(!r.ok)throw Error('Read denied or unavailable; verify staging RLS and staff membership.');const rows=await r.json();
   result.push(...rows);if(rows.length<1000)break;
@@ -233,6 +234,53 @@ export async function loadMappingAccounts(){
 }
 export async function loadAuditEvents(limit=200){
  return all('ccm_audit_events','id,actor_id,event_type,entity_type,entity_id,occurred_at,detail','id.desc');
+}
+// --- Phase 5: live tracking links + social account health ---
+export const HEALTH_RESULTS=['active','restricted','unavailable','broken','suspected_deleted','confirmed_deleted','check_failed','unknown'];
+export function linkValidUrl(u){
+ if(typeof u!=='string')return false;
+ const s=u.trim();
+ if(!/^https?:\/\//i.test(s))return false;
+ try{const p=new URL(s);return Boolean(p.hostname)&&!/[\s<>"\\]/.test(s)}catch{return false}
+}
+export async function loadAccountHealth(){
+ return all('ccm_social_account_health','*','creator_id,platform,handle');
+}
+export async function loadLinkHealth(){
+ return all('ccm_tracking_link_health','*','creator_id,created_at');
+}
+export async function loadLinkChecks(kind,id){
+ const col=kind==='account'?'account_id':'link_id';
+ return all('ccm_link_health_checks','id,creator_id,account_id,link_id,target_version,checked_at,checked_by,source,result,evidence,url_snapshot','checked_at.desc',{[col]:'eq.'+id});
+}
+export async function loadLinkChanges(kind,id){
+ const col=kind==='account'?'account_id':'link_id';
+ return all('ccm_link_change_events','id,creator_id,account_id,link_id,actor_id,action,reason,before_data,after_data,created_at','created_at.desc',{[col]:'eq.'+id});
+}
+export async function loadLinkTicketRefs(){
+ return all('ccm_link_ticket_refs','ticket_id,creator_id,account_id,link_id,created_at','created_at.desc');
+}
+export async function loadTrackingObservations(linkId){
+ const qs=new URLSearchParams({select:'link_id,observed_on,source,clicks,conversions,attributed_revenue,currency','link_id':'eq.'+linkId,order:'observed_on.desc'});
+ const r=await fetch(config.url+'/rest/v1/ccm_tracking_observations?'+qs,{headers:{apikey:config.key,Authorization:'Bearer '+token}});
+ if(!r.ok)throw Error('Tracking metrics read failed ('+r.status+').');
+ return await r.json();
+}
+export async function linkCommand(p_kind,p_id,p_expected_version,p_action,p){
+ return rpc('ccm_link_command',{p_kind,p_id,p_expected_version,p_action,p:p||{}});
+}
+export async function linkImportStage(p_batch,p_source,p_rows){
+ const r=await rpc('ccm_link_import_stage',{p_batch,p_source,p_rows});
+ return typeof r==='string'?Number(r):r;
+}
+export async function linkImportReview(p_row,p_action,p_creator,p_account,p_url,p_label,p_reason){
+ return rpc('ccm_link_import_review',{p_row,p_action,p_creator,p_account,p_url,p_label,p_reason});
+}
+export async function linkCreateTicket(p_kind,p_id,p){
+ return rpc('ccm_link_create_ticket',{p_kind,p_id,p});
+}
+export async function loadImportQueue(){
+ return all('ccm_link_import_queue','id,batch_id,source_name,source_row,creator_label,platform,handle,raw_url,label,campaign,state,created_by,created_at,reviewed_by,reviewed_at,review_reason,accepted_link_id','state,created_at.desc');
 }
 export async function loadSharedHistorical(){
  const [reports,accounts,posts,snapshots,observations]=await Promise.all([
