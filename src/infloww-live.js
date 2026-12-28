@@ -31,7 +31,7 @@ let state={
  typeChoices:new Map(),groupError:null,groupBusy:false,
  results:null,summary:null,createdCount:0,
  groups:[],gUnmatched:[],gAmbiguous:[],gLoadedBatch:null,gBusy:false,gError:null,
- gBulk:null,gConfirm:false,gExpanded:new Set(),gCombinePick:null
+ gBulk:null,gConfirm:false,gExpanded:new Set(),gCombinePick:null,gTab:'groups',batchCounts:{}
 };
 function freshState(){
  return {card:null,cardState:null,cardError:null,testBusy:false,testCooldown:0,testError:null,
@@ -45,7 +45,7 @@ function freshState(){
   typeChoices:new Map(),groupError:null,groupBusy:false,
   results:null,summary:null,createdCount:0,
   groups:[],gUnmatched:[],gAmbiguous:[],gLoadedBatch:null,gBusy:false,gError:null,
-  gBulk:null,gConfirm:false,gExpanded:new Set(),gCombinePick:null};
+  gBulk:null,gConfirm:false,gExpanded:new Set(),gCombinePick:null,gTab:'groups',batchCounts:{}};
 }
 function resetState(){state=freshState()}
 export function invalidate(){resetState()}
@@ -115,6 +115,7 @@ export function previewView(){
  if(state.previewState==='denied')return headless("Infloww Creator Import","Access denied")+'<div class="panel"><div class="note warning"><strong>Access denied.</strong><p>'+esc(state.previewError||'Administrator role required.')+'</p></div></div>';
  if(state.previewState==='error'&&!state.stage)return headless("Infloww Creator Import","Preview error")+'<div class="panel"><div class="note warning"><strong>The preview could not be loaded.</strong><p>'+esc(state.previewError||'')+'</p></div>'+previewRetryBtn()+'</div>';
  return headless("Infloww Creator Import","Stage live Infloww accounts into a reviewed batch, then group each account under a new or existing master creator. Nothing is imported without an explicit confirmed decision.")+
+  batchSelectorView()+
   stageView()+
   reviewView()+
   '<div class="split"><section class="panel">'+toolbar()+tableBlock()+'</section></div>'+
@@ -122,6 +123,42 @@ export function previewView(){
 }
 function headless(title,sub){return '<div class="header"><div><h1>'+esc(title)+'</h1><p>'+esc(sub)+'</p></div></div>'}
 function previewRetryBtn(){return '<div class="inline" style="margin-top:10px"><button class="small" data-iw-reload>Reload</button></div>'}
+
+// --- Batch selector: view-only navigation between EXISTING batches. Counts come from
+// full database row reads (accurate beyond one page). Never creates a batch. ---
+async function countRowsFor(batchId){
+ try{
+  const rows=await t.loadInflowwRows(batchId);
+  const pending=rows.filter(r=>r.status==='pending').length;
+  state.batchCounts[batchId]={pending,total:rows.length};
+ }catch{state.batchCounts[batchId]=null}
+ R();
+}
+function batchLabel(b){
+ const c=state.batchCounts[b.id];
+ const counts=c?(' · '+c.pending+' pending of '+c.total+' account(s)'):'';
+ return (b.status==='ready'?'Ready for review':'Collecting')+' — '+b.id.slice(0,8)+'…'+counts;
+}
+function batchSelectorView(){
+ if(state.batchesState!=='ok'||!state.batches.length)return '';
+ let h='<section class="panel"><h2>Import batches</h2><p class="muted">Pick an existing batch to review. Batches are never created automatically — use “Start new import batch” below if you need one.</p>';
+ h+='<div class="kan-filters" style="grid-template-columns:minmax(280px,1fr);align-items:end"><label>Existing import batches <select data-iw-batch-pick>'+
+  ['<option value="">— Choose a batch —',...state.batches.map(b=>'<option value="'+esc(b.id)+'" '+(state.stage&&state.stage.batchId===b.id?'selected':'')+'>'+esc(batchLabel(b)))].join('')+
+  '</select></label></div>';
+ return h+'</section>';
+}
+export async function pickBatch(batchId){
+ if(!isAdmin()||!batchId)return;
+ const b=state.batches.find(x=>x.id===batchId);
+ if(!b)return;
+ countRowsFor(batchId);
+ if(b.status==='collecting'){await resumeBatch(batchId);return}
+ await openReviewBatch(batchId);
+}
+export function gTab(name){
+ state.gTab=name==='manual'?'manual':'groups';
+ R();
+}
 
 // --- 7B extension: suggested creator groups workspace ---
 // Client-side suggestions only. Never auto-approves: every approval is an explicit
@@ -361,7 +398,9 @@ function bulkPanel(){
 }
 function bulkConfirmPanel(plan){
  const totals=plan.reduce((a,g)=>{a.accounts+=g.rows.length;if(g.action==='create')a.create++;else a.link++;return a},{accounts:0,create:0,link:0});
+ const memberList=plan.map(g=>g.name+' ('+g.rows.length+' account'+(g.rows.length===1?'':'s')+')').join(', ');
  return '<div class="note"><strong>Final confirmation.</strong> '+totals.create+' master creator(s) to create · '+totals.link+' existing creator(s) to link · '+totals.accounts+' account(s) affected. One separate confirmed database command runs per group, in order.</div>'+
+ '<div class="note warning"><strong>Check before confirming: all of these groups will be imported or linked under their own single master creator — '+esc(memberList)+'.</strong> Grouping unrelated creators cannot be undone in this workspace. Verify each group on its card first.</div>'+
  '<div class="inline" style="margin:10px 0"><button class="primary" data-iw-gbulk-run '+(state.gBusy?'disabled':'')+'>'+(state.gBusy?'Approving groups…':'Confirm and approve '+plan.length+' group(s)')+'</button><button class="small" data-iw-gbulk-cancel '+(state.gBusy?'disabled':'')+'>Cancel</button></div>';
 }
 function bulkResultView(){
@@ -617,11 +656,22 @@ function reviewView(){
  if(!reviewVisible())return '';
  if(state.reviewState==='loading')return '<section class="panel"><h2>Review staged accounts</h2><p class="muted">Loading staged accounts…</p></section>';
  if(state.reviewState==='error')return '<section class="panel"><h2>Review staged accounts</h2><div class="note warning"><strong>Staged accounts could not be read.</strong><p>'+esc(state.reviewError||'')+'</p></div><button class="small" data-iw-review-open>Retry</button></section>';
+ // Two-tab review area: Suggested groups (default) and Manual review table. Switching
+ // tabs never changes any decision, selection or saved state.
+ const tabs='<div class="inline" style="margin:10px 0">'+
+  '<button class="'+(state.gTab==='groups'?'primary':'')+'" data-iw-gtab="groups">Suggested groups</button>'+
+  '<button class="'+(state.gTab==='manual'?'primary':'')+'" data-iw-gtab="manual">Manual review table</button>'+
+  '<small class="muted">Suggestions are a starting point — nothing is grouped, imported or approved automatically.</small></div>';
+ return '<section class="panel" style="margin-top:16px"><h2>Review staged accounts</h2>'+tabs+
+  (state.gTab==='groups'?groupView()+manualSummaryStrip():manualReviewBody())+
+  '</section>';
+}
+// Manual tab keeps every existing capability; groups tab keeps its queues + bulk panel.
+function manualReviewBody(){
  const pending=pendingRows();
  const buckets={already:[],conflicting:[],duplicate:[],fresh:[]};
  for(const r of pending){const c=classifyRow(r);(c.kind==='already-linked'?buckets.already:c.kind==='conflicting'?buckets.conflicting:c.kind==='duplicate-name'?buckets.duplicate:buckets.fresh).push(r)}
- let h='<section class="panel" style="margin-top:16px"><h2>Review staged accounts</h2>';
- h+='<div class="kpis" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr))">'+
+ let h='<div class="kpis" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr))">'+
   kpiBox('New accounts',buckets.fresh.length)+kpiBox('Already linked',buckets.already.length)+
   kpiBox('Conflicting identity',buckets.conflicting.length)+kpiBox('Potential duplicate creator',buckets.duplicate.length)+
   kpiBox('Selected',state.selection.size+' of '+GROUP_MAX)+'</div>';
@@ -630,7 +680,11 @@ function reviewView(){
  h+=confirmPanel();
  h+=resultsView();
  h+=summaryPanel();
- return h+'</section>';
+ return h;
+}
+function manualSummaryStrip(){
+ if(!state.summary&&!state.results)return '';
+ return (state.summary?summaryPanel():'')+(state.results?resultsView():'');
 }
 function suggestionsView(){
  const sug=suggestions();
@@ -646,7 +700,7 @@ function pendingTable(pending){
   const detail=c.kind==='already-linked'?'<br><small>Linked to: '+esc(creatorName(c.account.creator_id))+'</small>':c.kind==='conflicting'?'<br><small>Legacy Infloww ID on: '+c.legacy.map(m=>esc(m.display_name)).join(', ')+'</small>':'';
   return '<tr><td><input type="checkbox" data-iw-select="'+esc(r.id)+'" '+(selected?'checked':'')+(state.selection.size>=GROUP_MAX&&!selected?' disabled':'')+' aria-label="Select '+esc(r.external_account_id)+'"></td><td><small>'+esc(r.external_account_id)+'</small></td><td>'+esc(rowLabel(r))+'<br><small>'+esc(r.source_username||'—')+'</small></td><td>'+flag+detail+'</td><td><small>'+esc(fmt(r.fetched_at))+'</small>'+(c.kind==='already-linked'&&r.fetched_at>c.account.last_verified_at?'<br><button class="small" data-iw-refresh="'+esc(r.id)+'">Refresh linked account</button>':'')+'</td></tr>';
  });
- return filterBox+'<div class="inline" style="margin:10px 0"><button class="small" data-iw-selall>Select all filtered</button><button class="small" data-iw-selclear>Clear selection</button><small class="muted">'+state.selection.size+' selected · maximum '+GROUP_MAX+' per group · approval is atomic: one failure changes nothing.</small></div>'+
+ return filterBox+'<div class="inline" style="margin:10px 0"><button class="small" data-iw-selall>Select all filtered — they will be grouped under ONE creator</button><button class="small" data-iw-selclear>Clear selection</button><small class="muted">'+state.selection.size+' selected · maximum '+GROUP_MAX+' per group · approval is atomic: one failure changes nothing.</small></div>'+
   tableWrap(["","External ID","Name / username","Status","Fetched"],rows);
 }
 function creatorName(id){const m=(state.masters||[]).find(x=>x.id===id);return m?m.display_name||m.id:id||'—'}
@@ -674,6 +728,7 @@ function confirmPanel(){
    return '<tr><td>'+esc(r.external_account_id)+'<br><small>'+esc(rowLabel(r))+'</small></td><td>'+current+'</td><td><select data-iw-type="'+esc(r.id)+'">'+ACCOUNT_TYPES.map(tp=>'<option value="'+tp+'" '+(type===tp?'selected':'')+'>'+tp+'</option>').join('')+'</select></td><td>'+conflict+'</td><td><button class="small" data-iw-remove="'+esc(r.id)+'">Remove</button></td></tr>';
   }).join('')+'</tbody></table></div>';
  if(state.groupError)h+='<div class="note warning"><strong>The group was not applied — nothing changed.</strong><p>'+esc(state.groupError)+'</p></div>';
+ h+='<div class="note warning"><strong>Before you confirm: every account listed above will be imported or linked under the ONE master creator “'+esc(d.action==='create'?(d.name||'(no name typed yet)'):creatorName(d.creatorId))+'”.</strong> Grouping unrelated creators here cannot be undone in this workspace — check each name and username individually.</div>';
  h+='<div class="inline" style="margin:10px 0"><button class="primary" data-iw-group-submit '+(state.groupBusy?'disabled':'')+'>'+(state.groupBusy?'Applying group…':'Confirm group decision')+'</button><button class="small" data-iw-group-cancel>Cancel decision</button><small class="muted">Explicit confirmation required. The whole group is applied atomically.</small></div>';
  return h;
 }
@@ -1035,7 +1090,7 @@ function recomputeMatches(){
 
 // --- Event delegation (document-level so it survives re-renders) ---
 document.addEventListener("click",e=>{
- let el=e.target.closest("[data-iw-test],[data-iw-reload-card],[data-iw-reload],[data-iw-next],[data-iw-cancel],[data-iw-stage-start],[data-iw-stage-next],[data-iw-stage-all],[data-iw-stage-cancel],[data-iw-stage-resume],[data-iw-resume],[data-iw-review-batch],[data-iw-review-open],[data-iw-select],[data-iw-selall],[data-iw-selclear],[data-iw-remove],[data-iw-suggest],[data-iw-target],[data-iw-group-submit],[data-iw-group-cancel],[data-iw-refresh],[data-iw-gexpand],[data-iw-greview],[data-iw-gact],[data-iw-gapprove],[data-iw-gsplit],[data-iw-gcombine],[data-iw-gdrop],[data-iw-gmove],[data-iw-gremove],[data-iw-gqueuegroup],[data-iw-groups-regen],[data-iw-gbulk-open],[data-iw-gbulk-run],[data-iw-gbulk-cancel]");
+ let el=e.target.closest("[data-iw-test],[data-iw-reload-card],[data-iw-reload],[data-iw-next],[data-iw-cancel],[data-iw-stage-start],[data-iw-stage-next],[data-iw-stage-all],[data-iw-stage-cancel],[data-iw-stage-resume],[data-iw-resume],[data-iw-review-batch],[data-iw-review-open],[data-iw-select],[data-iw-selall],[data-iw-selclear],[data-iw-remove],[data-iw-suggest],[data-iw-target],[data-iw-group-submit],[data-iw-group-cancel],[data-iw-refresh],[data-iw-gexpand],[data-iw-greview],[data-iw-gact],[data-iw-gapprove],[data-iw-gsplit],[data-iw-gcombine],[data-iw-gdrop],[data-iw-gmove],[data-iw-gremove],[data-iw-gqueuegroup],[data-iw-groups-regen],[data-iw-gbulk-open],[data-iw-gbulk-run],[data-iw-gbulk-cancel],[data-iw-gtab],[data-iw-batch-pick]");
  if(!el)return;
  const d=el.dataset;
  if(d.iwTest!==undefined){testConnection();return}
@@ -1074,6 +1129,8 @@ document.addEventListener("click",e=>{
  if(d.iwGbulkOpen!==undefined){gBulkOpen();return}
  if(d.iwGbulkRun!==undefined){gBulkRun();return}
  if(d.iwGbulkCancel!==undefined){gBulkCancel();return}
+ if(d.iwGtab!==undefined){gTab(d.iwGtab);return}
+ if(d.iwBatchPick!==undefined){pickBatch(el.value);return}
 });
 document.addEventListener("input",e=>{
  if(e.target.dataset.iwSearch!==undefined){setSearch(e.target.value);const el=document.querySelector("[data-iw-search]");if(el){const caret=el.selectionStart;R();const el2=document.querySelector("[data-iw-search]");if(el2){el2.focus();try{el2.setSelectionRange(caret,caret)}catch{}}}return}
@@ -1098,7 +1155,7 @@ document.addEventListener("change",e=>{
 
 export function createInflowwLive(ctx){
  hooks.render=ctx.render||null;hooks.toast=ctx.toast||null;
- return {ensure,reset,invalidate,loadCard,loadFirstPage,loadNextPage,loadAllPages,cancelLoading,testConnection,setSearch,getState,previewView,centreCard,startBatch,stageNextPage,stageAllPages,cancelStaging,resumeStaging,resumeBatch,loadBatches,openReview,openReviewBatch,toggleRow,selectAllFiltered,clearSelection,useSuggestion,setTarget,setName,setCreator,setReason,setType,submitGroup,refreshLinkedRow,gExpand,gSetReviewed,gSetAction,gSetCreator,gSetName,gSetReason,gSetType,gRegenerate,gSplit,gDrop,gRemove,gCombine,gMove,gQueueGroup,gApprove,gBulkOpen,gBulkCancel,gBulkRun};
+ return {ensure,reset,invalidate,loadCard,loadFirstPage,loadNextPage,loadAllPages,cancelLoading,testConnection,setSearch,getState,previewView,centreCard,startBatch,stageNextPage,stageAllPages,cancelStaging,resumeStaging,resumeBatch,loadBatches,openReview,openReviewBatch,toggleRow,selectAllFiltered,clearSelection,useSuggestion,setTarget,setName,setCreator,setReason,setType,submitGroup,refreshLinkedRow,gExpand,gSetReviewed,gSetAction,gSetCreator,gSetName,gSetReason,gSetType,gRegenerate,gSplit,gDrop,gRemove,gCombine,gMove,gQueueGroup,gApprove,gBulkOpen,gBulkCancel,gBulkRun,gTab,pickBatch};
 }
 function btn(txt,attr,cls=''){return '<button class="'+cls+'" '+attr+'>'+txt+'</button>'}
-export const __test={state:()=>state,applyPage,normalizeCreator,filteredCreators,recomputeMatches,cardView,previewView,resetState,PAGE_SIZE,MAX_LIMIT,COOLDOWN_SECONDS,MAX_PAGES,GROUP_MAX,ACCOUNT_TYPES,applyStagePage,classifyRow,rowFilter,pendingRows,suggestions,reviewView,stageView,confirmPanel,computeSummary,buildSuggestions,usernameRoot,nameTokens,detectType,isAmbiguousRow,groupView,groupCard,bulkPanel,bulkConfirmPanel,bulkResultView,openGroups,loadGroups,saveGroups,syncGroupState,bulkPlan,groupAccountTotals,gRegenerate,gExpand,gSetReviewed,gSetAction,gSetCreator,gSetName,gSetReason,gSetType,gSplit,gDrop,gRemove,gCombine,gMove,gQueueGroup,gApprove,gBulkOpen,gBulkCancel,gBulkRun};
+export const __test={state:()=>state,applyPage,normalizeCreator,filteredCreators,recomputeMatches,cardView,previewView,resetState,PAGE_SIZE,MAX_LIMIT,COOLDOWN_SECONDS,MAX_PAGES,GROUP_MAX,ACCOUNT_TYPES,applyStagePage,classifyRow,rowFilter,pendingRows,suggestions,reviewView,stageView,confirmPanel,computeSummary,buildSuggestions,usernameRoot,nameTokens,detectType,isAmbiguousRow,groupView,groupCard,bulkPanel,bulkConfirmPanel,bulkResultView,openGroups,loadGroups,saveGroups,syncGroupState,bulkPlan,groupAccountTotals,gRegenerate,gExpand,gSetReviewed,gSetAction,gSetCreator,gSetName,gSetReason,gSetType,gSplit,gDrop,gRemove,gCombine,gMove,gQueueGroup,gApprove,gBulkOpen,gBulkCancel,gBulkRun,gTab,pickBatch,batchSelectorView,batchLabel,manualReviewBody};

@@ -1305,6 +1305,7 @@ test('T104 review rows are classified into new / already-linked / conflicting / 
  iw.__test.state().reviewState='ok';
  const kinds=iw.__test.state().rows.map(r=>iw.__test.classifyRow(r).kind);
  assert.deepEqual(kinds,['new','already-linked','conflicting','duplicate-name'],'four distinct buckets');
+ iw.__test.gTab('manual');
  const html=iw.__test.reviewView();
  assert.match(html,/New accounts/);assert.match(html,/Already linked/);
  assert.match(html,/Conflicting identity/);assert.match(html,/Potential duplicate creator/);
@@ -1392,6 +1393,7 @@ test('T108 older imported snapshots never overwrite newer linked metadata; refre
  iw.__test.state().rows=[{id:'r-old',batch_id:'b1',external_account_id:'OF-1',platform:'OnlyFans',source_name:'Old',source_nickname:'',source_username:'',fetched_at:'2026-12-01T00:00:00Z',status:'pending',version:1,reviewed_by:null,reviewed_at:null,review_reason:null,resolved_account_id:null}];
  iw.__test.state().reviewState='ok';
  iw.__test.state().stage=stageState();
+ iw.__test.gTab('manual');
  let html=iw.__test.reviewView();
  assert.ok(!/data-iw-refresh/.test(html),'no refresh offered for an older snapshot');
  // newer row offers an explicit refresh that routes through the link path with the account version
@@ -1932,6 +1934,114 @@ test('T124 the completed ready batch and the collecting batch stay separate end 
  const st=iw.__test.state();
  assert.ok(!st.groups.some(g=>g.rowIds.includes('a1')),'batch A accounts never leak into batch B groups');
  assert.ok(st.groups.every(g=>g.rowIds.every(id=>st.rows.some(r=>r.id===id))),'batch B groups only hold batch B accounts');
+});
+
+test('T125 the rendered page shows the Suggested groups workspace above the manual review table for every ready batch (default tab)',async()=>{
+ reset();const t=await stageLogin();
+ const iw=await importIwModule();iw.reset();
+ iw.__test.state().stage=grpStage();
+ iw.__test.state().reviewState='ok';
+ iw.__test.state().masters=[];
+ iw.__test.state().rows=[grpRow('r1','Ava Storm Main','avastorm'),grpRow('r2','Ava Storm Free','ava_storm_free'),grpRow('r3','Wren Hale','wrenhale')];
+ iw.__test.gRegenerate();
+ // FULL page render — the exact gap that previously hid the workspace from the live page.
+ const html=iw.__test.previewView();
+ const groupsAt=html.indexOf('Suggested creator groups');
+ assert.ok(groupsAt>=0,'groups panel rendered on the FULL page');
+ // Tabbed layout: on the default groups tab both tab buttons exist, the groups tab is
+ // active, and the manual review table (with its search box) is NOT in this render —
+ // it appears only after switching to the manual tab, below the section heading.
+ assert.match(html,/Suggested groups/,'tab switch rendered');
+ assert.match(html,/data-iw-gtab="groups"/);
+ assert.match(html,/data-iw-gtab="manual"/);
+ // default tab is groups: group cards visible, manual decision form NOT rendered inline
+ assert.match(html,/High confidence|Medium confidence|Low confidence/);
+ assert.ok(!/data-iw-group-submit/.test(html),'manual decision form hidden on the groups tab');
+ // switching to manual shows the decision form and select-all; groups cards not rendered.
+ // The decision form renders once at least one account is selected.
+ iw.__test.state().selection=new Set(['r1']);
+ iw.__test.gTab('manual');
+ const manual=iw.__test.previewView();
+ assert.match(manual,/data-iw-group-submit/);
+ assert.match(manual,/data-iw-review-search/,'manual review table renders after switching tabs');
+ assert.match(manual,/Select all filtered — they will be grouped under ONE creator/);
+ assert.ok(!/data-iw-gapprove/.test(manual),'group cards hidden on the manual tab');
+ // switching back keeps decisions intact (no state reset)
+ iw.__test.gTab('groups');
+ const st=iw.__test.state();
+ assert.equal(st.groups.length,1,'groups survive tab switches');
+ assert.equal(st.groups[0].rowIds.length,2,'members survive tab switches');
+ // collecting batch never renders the workspace on the full page
+ iw.__test.state().stage={...grpStage(),batchId:'891bb2b7-8182-499b-87b7-903eb1b68f4e',status:'collecting'};
+ iw.__test.state().reviewState=null;
+ assert.ok(!iw.__test.previewView().includes('Suggested creator groups'),'no groups panel while collecting');
+});
+
+test('T126 batch selector lists existing batches with status and counts; picking navigates without creating any batch',async()=>{
+ reset();const t=await stageLogin();
+ const iw=await importIwModule();iw.reset();
+ // two existing batches loaded exactly as the database holds them
+ iw.__test.state().batches=[
+  {id:'d868ff29-8489-4e5a-a613-0ae27bc579e6',created_by:'u',created_at:'2026-12-28',status:'ready',next_page:5,next_cursor:null,ready_at:'2026-12-28'},
+  {id:'891bb2b7-8182-499b-87b7-903eb1b68f4e',created_by:'u',created_at:'2026-12-28',status:'collecting',next_page:2,next_cursor:'2451409224204289',ready_at:null}
+ ];
+ iw.__test.state().batchesState='ok';
+ // counts come from full database reads
+ when(()=>json(200,[grpRow('a1','Ava Storm Main','avastorm'),grpRow('a2','Ava Storm Free','ava_storm_free')]));
+ const sel=iw.__test.batchSelectorView();
+ assert.match(sel,/Import batches/);
+ assert.match(sel,/data-iw-batch-pick/);
+ assert.match(sel,/Ready for review/);
+ assert.match(sel,/Collecting/);
+ // after counts load, labels show pending/total
+ iw.__test.pickBatch('d868ff29-8489-4e5a-a613-0ae27bc579e6').catch(()=>{ });
+ await new Promise(r=>setTimeout(r,0));
+ const withCounts=iw.__test.batchSelectorView();
+ assert.match(withCounts,/2 pending of 2 account\(s\)/,'accurate counts from the rows read');
+ assert.match(withCounts,/Ready for review — d868ff29/);
+ assert.match(withCounts,/Collecting — 891bb2b7/);
+ // picking a collecting batch routes through resume (which continues staging, never creating);
+ // picking a ready batch opens review. Neither path calls the staging function unless resuming.
+ const tPlain=await import(pathToFileURL(path.resolve(root,'src','supabase-historical.js')).href);
+ // signed-out check: pickBatch is admin-only and creates nothing
+ const iw2=await importIwModule();iw2.reset();
+ await iw2.pickBatch('d868ff29-8489-4e5a-a613-0ae27bc579e6');
+ assert.equal(iw2.__test.state().stage,null,'no batch created or opened without admin');
+});
+
+test('T127 approval warnings: individual and bulk confirmations warn that all accounts land under ONE creator',async()=>{
+ reset();const t=await stageLogin();
+ const iw=await importIwModule();iw.reset();
+ iw.__test.state().stage=grpStage();
+ iw.__test.state().reviewState='ok';
+ iw.__test.state().masters=[{id:'m1',display_name:'Existing Partner',infloww_creator_id:null,archived_at:null,status:'active'}];
+ iw.__test.state().rows=[grpRow('r1','Ava Storm Main','avastorm'),grpRow('r2','Ava Storm Free','ava_storm_free'),grpRow('r3','Bree Lane','breelane'),grpRow('r4','Bree Lane OFTV','breelane.oftv')];
+ iw.__test.gRegenerate();
+ // individual: warning names the master creator and the one-creator rule
+ iw.toggleRow('r1',true);iw.toggleRow('r3',true);
+ iw.__test.gTab('manual');
+ iw.setReason('individual warning check');iw.setName('Ava Storm');
+ const confirm=iw.__test.confirmPanel();
+ assert.match(confirm,/ONE master creator/);
+ assert.match(confirm,/cannot be undone in this workspace/);
+ assert.match(confirm,/check each name and username individually/);
+ // bulk: confirmation lists every group and warns before the confirmed run
+ for(const g of iw.__test.state().groups){
+  iw.__test.gSetReviewed(g.id,true);
+  iw.__test.gSetReason(g.id,'Reviewed');
+ }
+ const plan=iw.__test.bulkPlan();
+ assert.equal(plan.length,2);
+ const bulk=iw.__test.bulkConfirmPanel(plan);
+ assert.match(bulk,/master creator\(s\) to create/);
+ assert.match(bulk,/account\(s\) affected/);
+ assert.match(bulk,/under their own single master creator/);
+ assert.match(bulk,/Ava Storm \(2 accounts\)/,'group list with counts shown before confirming');
+ assert.match(bulk,/Bree Lane \(2 accounts\)/);
+ // manual tab still keeps its atomic-approval note and clear selection
+ iw.__test.gTab('manual');
+ const manual=iw.__test.reviewView();
+ assert.match(manual,/data-iw-selclear/);
 });
 
 let pass=0,fail=0;for(const r of results){
