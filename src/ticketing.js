@@ -1,6 +1,7 @@
 // Live CCM ticketing on top of authenticated RPCs and RLS views.
 // Never writes ticket tables directly; department memberships are deactivated (enabled=false), never deleted.
 import * as t from './supabase-historical.js';
+import {createAttachments} from './attachments.js';
 
 const esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const fmt=v=>v?new Date(v).toLocaleString("en-GB",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"}):"—";
@@ -19,7 +20,7 @@ let state={
  loaded:false,loading:false,error:null,
  tickets:[],templates:[],departments:[],slaRules:[],members:[],staff:[],creators:[],notifications:[],portfolio:[],workload:[],recurring:[],
  filters:{q:"",creator:"",department:"",owner:"",status:"",priority:"",overdue:false,due:""},
- savedFilters:[],detailId:null,people:[],detailError:null,myDayScope:"My work",overviewMode:"kanban",busy:false
+ savedFilters:[],detailId:null,people:[],detailError:null,myDayScope:"My work",overviewMode:"kanban",busy:false,notifFilter:""
 };
 function perUserKey(){return "ccm-live-saved-filters-"+(t.currentUserId()||"anon")}
 function loadSavedFilters(){try{state.savedFilters=JSON.parse(localStorage.getItem(perUserKey())||"[]")}catch{state.savedFilters=[]}}
@@ -34,6 +35,8 @@ function genericError(err){
 function isOverdue(tk){return Boolean(tk&&(tk.overdue||(tk.due_at&&tk.status!=="Completed"&&new Date(tk.due_at)<new Date())))}
 function isFollowUpDue(tk){return Boolean(tk.follow_up_at&&tk.status!=="Completed"&&new Date(tk.follow_up_at)<=new Date())}
 
+let attachments=null;
+function att(){if(!attachments)attachments=createAttachments({toast:msg=>toastMsg(msg),onChange:()=>R(),getTicketVersion:tid=>{const tk=state.tickets.find(x=>x.id===tid);return tk?tk.version:null}});return attachments}
 async function refresh(){
  state.loading=true;state.error=null;
  try{
@@ -51,6 +54,7 @@ async function refresh(){
 async function loadDetail(id){
  state.detailId=id;state.detailError=null;state.people=[];
  try{state.people=await t.ticketPeople(id)||[]}catch(err){state.detailError=genericError(err)}
+ try{await att().load(id)}catch{}
  return state.people;
 }
 function staffName(id){if(!id)return "—";const s=state.staff.find(x=>x.user_id===id);return s?(s.display_name||String(id).slice(0,8)):String(id).slice(0,8)}
@@ -264,16 +268,38 @@ async function toggleMember(departmentId,userId,enable){
   await refresh();R();toastMsg(enable==="1"?"Member reinstated.":"Member deactivated. History is preserved.");
  }catch(err){toastMsg(genericError(err))}
 }
+function notificationKind(n){
+ // Classified from the ticket event this notification points at.
+ const ev=(n.events&&(n.events[0]||n.events))||null;
+ const type=ev&&ev.event_type;
+ if(!type)return "Other";
+ if(type==="assign"||type==="handover")return "Assignments";
+ if(type==="sla_overdue"||type==="sla")return "Overdue tickets";
+ if(type==="transition"){const after=ev.detail&&ev.detail.after&&ev.detail.after.status;
+  if(after==="Blocked")return "Blocked tickets";
+  if(after==="Ready for Review")return "Approvals";
+  if(after==="Completed")return "Completed tickets";}
+ if(type==="attachment_uploaded")return "Attachments";
+ if(type==="verify")return "Completed tickets";
+ return "Other";
+}
+function loadEventFor(n){return (n.events&&(Array.isArray(n.events)?n.events[0]:n.events))||null}
 function notificationItem(n){
+ const kind=notificationKind(n),ev=loadEventFor(n);
+ const label=ev&&ev.detail&&ev.detail.after&&ev.detail.after.status?ev.detail.after.status:kind;
  let tk=state.tickets.find(x=>x.id===n.ticket_id);
- return '<div class="listitem"><div>'+(!n.read_at?'<span class="dot"></span> ':"")+'<strong>'+esc(tk?("#"+tk.ticket_no+" · "+tk.title):"Ticket update")+'</strong><br><small>'+fmt(n.created_at)+'</small></div><div class="inline">'+(tk?btn("Open",'data-tk="'+esc(n.ticket_id)+'"',"small"):"")+(!n.read_at?btn("Mark read",'data-tk-notify-read="'+esc(n.id)+'"',"small"):"")+'</div></div>';
+ return '<div class="listitem"><div>'+(!n.read_at?'<span class="dot"></span> ':"")+'<strong>'+esc(tk?("#"+tk.ticket_no+" · "+tk.title):"Ticket update")+'</strong> <span class="badge '+(label==="Overdue tickets"||label==="Blocked"?"red":label==="Assignments"||label==="Approvals"?"amber":"")+'">'+esc(label)+'</span><br><small>'+fmt(n.created_at)+' · '+esc(kind)+'</small></div><div class="inline">'+(tk?btn("Open",'data-tk="'+esc(n.ticket_id)+'"',"small"):"")+(!n.read_at?btn("Mark read",'data-tk-notify-read="'+esc(n.id)+'"',"small"):"")+'</div></div>';
 }
 function notificationsView(){
  const uid=t.currentUserId();
+ if(!state.notifFilter)state.notifFilter="";
  let mine=state.notifications.filter(n=>n.recipient_id===uid&&!n.read_at);
+ let mineFiltered=mine.filter(n=>!state.notifFilter||notificationKind(n)===state.notifFilter);
  let read=state.notifications.filter(n=>n.recipient_id===uid&&n.read_at).slice(0,30);
- return head("Notifications","Live notifications for your account.",btn("Scan SLA escalations now",'data-tk-scan',"primary"))+
-  '<section class="panel"><h2>Unread ('+mine.length+')</h2>'+(mine.length?mine.map(notificationItem).join(""):'<p class="muted">Nothing unread.</p>')+'</section>'+
+ const kinds=["Assignments","Overdue tickets","Blocked tickets","Approvals","Completed tickets","Attachments"];
+ return head("Notifications","Live notifications for your account. Email delivery is disabled — no provider configured.",btn("Mark all read",'data-tk-notify-all',"")+btn("Scan SLA escalations now",'data-tk-scan',"primary"))+
+  '<div class="kan-filters" style="margin-bottom:12px"><select data-tk-notif-filter aria-label="Filter notifications by type"><option value="">All types</option>'+kinds.map(k=>'<option value="'+esc(k)+'" '+(state.notifFilter===k?"selected":"")+'>'+esc(k)+'</option>').join("")+'</select></div>'+
+  '<section class="panel"><h2>Unread ('+(state.notifFilter?mineFiltered.length+" of "+mine.length:mine.length)+')</h2>'+(mineFiltered.length?mineFiltered.map(notificationItem).join(""):'<p class="muted">Nothing unread'+(state.notifFilter?" in this category":"")+'.</p>')+'</section>'+
   '<section class="panel" style="margin-top:16px"><h2>Recently read</h2>'+(read.length?read.map(notificationItem).join(""):'<p class="muted">No recently read notifications.</p>')+'</section>';
 }
 function creatorProfile(cid){
@@ -300,6 +326,8 @@ function detail(){
  if(tk.template_data&&Object.keys(tk.template_data).length)body+='<h3>Template values</h3>'+Object.entries(tk.template_data).map(([k,v])=>'<div class="listitem"><small>'+esc(k)+'</small><span>'+esc(typeof v==="object"?JSON.stringify(v):String(v))+'</span></div>').join("");
  if(evidence.length)body+='<h3>Evidence / resource links</h3><div class="taglinks">'+evidence.map(s=>/^https?:\/\//i.test(s)?'<a target="_blank" rel="noreferrer" href="'+safeURL(s)+'">'+esc(s)+'</a>':'<span>'+esc(s)+'</span>').join(" · ")+'</div>';
  if(tk.waiting_reason)body+='<div class="note warning">Waiting / blocked reason: '+esc(tk.waiting_reason)+'</div>';
+ const canUpload=isRequester||isOwner||hod||isAdmin||isOwnerDepartment(tk.department_id);
+ if(canUpload)body+=att().panel();
  body+='<h3>SLA tracking</h3><div class="grid3">'+
   '<div class="note"><small>Acknowledge</small><br><strong class="'+(tk.ack_overdue?"danger":"good")+'">'+(tk.acknowledged_at?fmt(tk.acknowledged_at):"pending")+'</strong><br><small>Due '+fmt(tk.ack_due_at)+'</small></div>'+
   '<div class="note"><small>Action</small><br><strong class="'+(tk.action_overdue?"danger":"good")+'">'+(tk.actioned_at?fmt(tk.actioned_at):"pending")+'</strong><br><small>Due '+fmt(tk.action_due_at)+'</small></div>'+
@@ -351,10 +379,11 @@ function newTicketForm(prefill={}){
   '<label class="full">Request description *<textarea name="description" required placeholder="Context, expected outcome and evidence"></textarea></label>'+
   '<div id="tk-template-fields" class="full fieldgrid"></div>'+
   '<label class="full">Evidence / resource links (one per line, http/https only)<textarea name="resource_links" placeholder="https://…"></textarea></label>'+
+  '<label class="full">Files to attach after creation<input type="file" name="attachments" multiple accept=".jpg,.jpeg,.png,.webp,.gif,.pdf,.txt,.csv,.xlsx,.docx,.mp4,.mov" ></label>'+
   '<label>Required deadline *<input name="due_at" type="datetime-local" required></label>'+
   '<label>Next follow-up *<input name="follow_up_at" type="datetime-local" required></label>'+
   '<label class="check full"><input type="checkbox" name="approval_required">Creator approval required before CCM verification</label>'+
-  '<div class="note full">File attachments stay disabled pending a storage access review. Links are validated before submission. All fields are re-validated by the database.</div>'+
+  '<div class="note full">The ticket is created first; chosen files upload afterwards against it. If an upload fails the ticket is preserved and only the file retries — no duplicate tickets. Attachments cannot be deleted or overwritten once finalized. All fields are re-validated by the database.</div>'+
   '</form></div><div class="modalfoot"><button data-act="close">Cancel</button><button class="primary" type="submit" form="tk-new-form">Submit live request</button></div>';
  if(!modal.open)modal.showModal();
  const f=document.querySelector("#tk-new-form");
@@ -408,11 +437,18 @@ function newTicketForm(prefill={}){
    approval_required:!!d.approval_required
   };
   if(isAdmin&&d.requester_id)payload.requester_id=d.requester_id;
+  const files=[...((f.elements.attachments&&f.elements.attachments.files)||[])];
+  for(const file of files){const invalid=att().validate(file);if(invalid){toastMsg(invalid+" ("+file.name+")");return}}
   try{
    const id=await t.ticketCreate(payload);
    modal.close();await refresh();await loadDetail(id);
    if(hooks.navigate)hooks.navigate("Ticket detail");else R();
    toastMsg("Live request submitted.");
+   if(files.length){
+    const created=state.tickets.find(x=>x.id===id);
+    const version=created?created.version:null;
+    if(version!=null)await att().uploadFiles(id,version,files,"internal");
+   }
   }catch(err){toastMsg(genericError(err))}
  };
 }
@@ -533,16 +569,33 @@ export function createLiveTicketing(ctx){
   removeSavedView(id){
    state.savedFilters=state.savedFilters.filter(x=>x.id!==id);persistSavedFilters();R();
   },
-  async markRead(id){try{await t.markNotificationRead(id);await refresh();R()}catch(err){toastMsg(genericError(err))}},
+  async markRead(id){try{await t.markNotificationRead(id);await refresh();R()}catch(err){toastMsg(genericError(err))}},  async markAllRead(){
+   try{
+    await t.markNotificationsRead(null);
+    await refresh();R();toastMsg("All accessible unread notifications marked read.");
+   }catch(err){toastMsg(genericError(err))}
+  },
+  setNotifFilter(v){state.notifFilter=v;R()},
+  unreadCount(){const uid=t.currentUserId();return state.notifications.filter(n=>n.recipient_id===uid&&!n.read_at).length},
+  async refreshNotifications(){
+   if(!t.signedIn()||!state.loaded)return false;
+   try{
+    const rows=await t.loadTicketNotifications();
+    const changed=JSON.stringify(rows)!==JSON.stringify(state.notifications);
+    state.notifications=rows;return changed;
+   }catch{return false}
+  },
+  clearFilters(){state.filters={q:"",creator:"",department:"",owner:"",status:"",priority:"",overdue:false,due:""};R()},
   async retry(){state.loaded=false;await refresh();R()},
   async scan(){try{const n=await t.scanSla();await refresh();R();toastMsg("SLA scan complete. Escalations created: "+(n??0))}catch(err){toastMsg(genericError(err))}},
   handleCommand,
+  attachments:()=>att(),
   reset(){
    state.loaded=false;state.loading=false;state.error=null;
    state.tickets=[];state.templates=[];state.departments=[];state.slaRules=[];state.members=[];state.staff=[];state.creators=[];
    state.notifications=[];state.portfolio=[];state.workload=[];state.recurring=[];
    state.filters={q:"",creator:"",department:"",owner:"",status:"",priority:"",overdue:false,due:""};
-   state.savedFilters=[];state.detailId=null;state.people=[];state.detailError=null;
+   state.savedFilters=[];state.detailId=null;state.people=[];state.detailError=null;state.notifFilter="";
   },
   getState:()=>state
  };

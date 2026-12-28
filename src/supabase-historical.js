@@ -157,6 +157,71 @@ export async function loadTicketNotifications(){
 export async function markNotificationRead(id){
  return restUpdate('ccm_ticket_notifications',id,{read_at:new Date().toISOString()});
 }
+// Phase 4: notifications bulk/all mark-read via authenticated RPC (null marks all accessible unread).
+export async function markNotificationsRead(ids){
+ return rpc('ccm_notifications_mark_read',{p_ids:ids===null?null:(ids||[])});
+}
+// Phase 4: secure attachments — private ccm-ticket-evidence bucket, reservation + finalize RPCs.
+export const ATTACHMENT_TYPES={
+ 'image/jpeg':['jpg','jpeg'],'image/png':['png'],'image/webp':['webp'],'image/gif':['gif'],
+ 'application/pdf':['pdf'],'text/plain':['txt'],'text/csv':['csv'],
+ 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':['xlsx'],
+ 'application/vnd.openxmlformats-officedocument.wordprocessingml.document':['docx'],
+ 'video/mp4':['mp4'],'video/quicktime':['mov']
+};
+export const ATTACHMENT_MAX_BYTES=52428800;
+export function attachmentTypeFor(file){
+ const type=file.type||'';
+ if(ATTACHMENT_TYPES[type])return type;
+ const ext=(file.name||'').split('.').pop().toLowerCase();
+ for(const [mime,exts] of Object.entries(ATTACHMENT_TYPES))if(exts.includes(ext))return mime;
+ return null;
+}
+export async function attachmentReserve(p_ticket,p_expected_version,p_filename,p_mime_type,p_size_bytes,p_visibility){
+ const r=await rpc('ccm_attachment_reserve',{p_ticket,p_expected_version,p_filename,p_mime_type,p_size_bytes,p_visibility});
+ return r;
+}
+export async function attachmentFinalize(p_attachment){
+ const r=await rpc('ccm_attachment_finalize',{p_attachment});
+ return r;
+}
+export async function loadTicketAttachments(ticketId){
+ const qs={select:'id,ticket_id,uploader_id,object_path,original_name,mime_type,size_bytes,visibility,created_at,expires_at,uploaded_at',ticket_id:'eq.'+ticketId,order:'created_at.asc'};
+ const r=await fetch(config.url+'/rest/v1/ccm_ticket_attachments?'+new URLSearchParams(qs),{headers:headers({apikey:config.key})});
+ if(!r.ok){const b=await r.text();throw Error('Attachment read failed ('+r.status+'). '+b.slice(0,160))}
+ return await r.json();
+}
+export async function attachmentUpload(record,file,onProgress){
+ // Uploads to the exact reserved object_path with the caller's own session; overwrite disabled.
+ const url=config.url+'/storage/v1/object/'+encodeURIComponent('ccm-ticket-evidence')+'/'+record.object_path.split('/').map(encodeURIComponent).join('/');
+ if(onProgress)return new Promise((resolve,reject)=>{
+  const xhr=new XMLHttpRequest();
+  xhr.open('POST',url);
+  xhr.setRequestHeader('apikey',config.key);
+  xhr.setRequestHeader('Authorization','Bearer '+token);
+  xhr.setRequestHeader('Content-Type',record.mime_type);
+  xhr.setRequestHeader('x-upsert','false');
+  xhr.upload.onprogress=e=>{if(e.lengthComputable)onProgress(Math.round(e.loaded/e.total*100))};
+  xhr.onload=()=>xhr.status<300?resolve():reject(Error('Upload failed ('+xhr.status+').'));
+  xhr.onerror=()=>reject(Error('Upload failed. Check your connection and retry.'));
+  xhr.send(file);
+ });
+ const r=await fetch(url,{method:'POST',headers:headers({apikey:config.key,'Content-Type':record.mime_type,'x-upsert':'false'}),body:file});
+ if(!r.ok){const b=await r.text();throw Error('Upload failed ('+r.status+'). '+b.slice(0,160))}
+ return true;
+}
+export async function attachmentDownload(objectPath){
+ // Authenticated private download; caller receives a short-lived object URL to revoke after use.
+ const r=await fetch(config.url+'/storage/v1/object/'+encodeURIComponent('ccm-ticket-evidence')+'/'+objectPath.split('/').map(encodeURIComponent).join('/'),{headers:headers({apikey:config.key})});
+ if(!r.ok)throw Error('Download failed ('+r.status+').');
+ return await r.blob();
+}
+export async function loadTicketEvents(ticketId){
+ const qs=new URLSearchParams({select:'id,ticket_id,actor_id,event_type,detail,created_at',ticket_id:'eq.'+ticketId,order:'created_at.desc'});
+ const r=await fetch(config.url+'/rest/v1/ccm_ticket_events?'+qs,{headers:{apikey:config.key,Authorization:'Bearer '+token}});
+ if(!r.ok)throw Error('Could not load ticket events ('+r.status+').');
+ return await r.json();
+}
 export async function loadMasterCreators(){
  return all('ccm_creators','id,display_name,fin_creator_id,infloww_creator_id,status,archived_at,created_at,updated_at','display_name');
 }

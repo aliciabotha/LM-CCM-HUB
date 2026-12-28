@@ -17,6 +17,8 @@ configMod.config.key='sb_publishable_testkey_123';
 
 const results=[];
 function test(name,fn){results.push({name,run:fn})}
+// Minimal document stub: attachments.js registers delegated DOM listeners at import time.
+globalThis.document={addEventListener(){},removeEventListener(){},querySelector:()=>null,createElement:()=>({})};
 
 let calls=[],responder=null,queue=[];
 globalThis.fetch=async (url,opts={})=>{
@@ -264,6 +266,170 @@ test('T25 ticketing view loaders hit the RLS-protected views',async()=>{
  when(()=>json(200,[]));await t.loadTicketRecurring();
  assert.ok(last().url.includes('/rest/v1/ccm_ticket_recurring'));
 });
+
+// --- Phase 4 attachments + notification centre tests ---
+const respBlob=()=>({ok:true,status:200,blob:async()=>Symbol('blob'),text:async()=>'',json:async()=>({})});
+
+test('T26 attachmentReserve posts ticket, version, filename, mime, size and visibility',async()=>{
+ reset();loginDefault();when(()=>json(200,{id:'att-1',object_path:'tk1/att-1'}));
+ const t=await importTransport();await t.login('a@b.c','pw');
+ const rec=await t.attachmentReserve('tk1',7,'evidence.png','image/png',1234,'internal');
+ assert.equal(rec.id,'att-1');
+ assert.match(last().url,/\/rpc\/ccm_attachment_reserve/);
+ assert.deepEqual(last().body,{p_ticket:'tk1',p_expected_version:7,p_filename:'evidence.png',p_mime_type:'image/png',p_size_bytes:1234,p_visibility:'internal'});
+});
+
+test('T27 attachmentFinalize posts the attachment id and returns the row (idempotent shape)',async()=>{
+ reset();loginDefault();
+ const t=await importTransport();await t.login('a@b.c','pw');
+ const row={id:'att-1',uploaded_at:'2026-01-01T00:00:00Z'};
+ when(()=>json(200,row));
+ const first=await t.attachmentFinalize('att-1');
+ assert.equal(first.uploaded_at,'2026-01-01T00:00:00Z');
+ assert.deepEqual(last().body,{p_attachment:'att-1'});
+ when(()=>json(200,row));
+ const second=await t.attachmentFinalize('att-1');
+ assert.deepEqual(second,first);
+});
+
+test('T28 upload posts to the exact object path with upsert disabled and own bearer token',async()=>{
+ reset();loginDefault();when(()=>respBlob());
+ const t=await importTransport();await t.login('a@b.c','pw');
+ await t.attachmentUpload({object_path:'tk 1/att-1',mime_type:'image/png'},'"BIN"');
+ assert.match(last().url,/\/storage\/v1\/object\/ccm-ticket-evidence\/tk%201\/att-1$/);
+ assert.equal(last().method,'POST');
+ assert.equal(last().headers['x-upsert'],'false');
+ assert.equal(last().headers['Content-Type'],'image/png');
+ assert.ok(last().headers.Authorization.startsWith('Bearer '));
+ assert.equal(last().body,'BIN');
+});
+
+test('T29 authenticated download fetches the private object and returns a blob',async()=>{
+ reset();loginDefault();
+ const t=await importTransport();await t.login('a@b.c','pw');
+ when(()=>respBlob());
+ const blob=await t.attachmentDownload('tk1/att-1');
+ assert.ok(blob&&typeof blob==='symbol');
+ assert.match(last().url,/\/storage\/v1\/object\/ccm-ticket-evidence\/tk1\/att-1$/);
+ assert.ok(last().headers.Authorization.startsWith('Bearer '));
+});
+
+test('T30 attachment type allowlist, extension fallback and rejection',async()=>{
+ const t=await importTransport();
+ assert.equal(t.attachmentTypeFor({type:'image/jpeg',name:'a.jpg'}),'image/jpeg');
+ assert.equal(t.attachmentTypeFor({type:'',name:'report.XLSX'}),'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+ assert.equal(t.attachmentTypeFor({type:'application/x-msdownload',name:'virus.exe'}),null);
+ assert.equal(t.attachmentTypeFor({type:'',name:'noext'}),null);
+ assert.equal(t.ATTACHMENT_MAX_BYTES,52428800);
+});
+
+test('T31 markNotificationsRead sends null for mark-all and id arrays for individual',async()=>{
+ reset();loginDefault();when(()=>json(200,'2'));
+ const t=await importTransport();await t.login('a@b.c','pw');
+ await t.markNotificationsRead(null);
+ assert.deepEqual(last().body,{p_ids:null});
+ assert.match(last().url,/\/rpc\/ccm_notifications_mark_read/);
+ when(()=>json(200,'1'));
+ await t.markNotificationsRead(['n-1','n-2']);
+ assert.deepEqual(last().body,{p_ids:['n-1','n-2']});
+});
+
+test('T32 attachment list is filtered to one ticket and ordered by created date',async()=>{
+ reset();loginDefault();when(()=>json(200,[]));
+ const t=await importTransport();await t.login('a@b.c','pw');
+ await t.loadTicketAttachments('tk-abc');
+ assert.ok(last().url.includes('/rest/v1/ccm_ticket_attachments?'));
+ assert.ok(last().url.includes('ticket_id=eq.tk-abc'));
+ assert.ok(last().url.includes('order=created_at.asc'));
+ assert.ok(last().url.includes('select=id%2Cticket_id')||last().url.includes('select=id,ticket_id'));
+});
+
+test('T33 attachment validation rejects unsupported types and oversize files',async()=>{
+ const t=await importTransport();
+ const {createAttachments}=await import(pathToFileURL(path.resolve(root,'src','attachments.js')).href);
+ const api=createAttachments({toast:()=>{},onChange:()=>{},getTicketVersion:()=>'1'});
+ assert.equal(api.validate({name:'ok.png',type:'image/png',size:1000}),null);
+ assert.equal(api.validate({name:'bad.exe',type:'application/x-msdownload',size:10}),'This file type is not allowed.');
+ assert.equal(api.validate({name:'big.png',type:'image/png',size:t.ATTACHMENT_MAX_BYTES+1}),'Files must be 50 MB or smaller.');
+ assert.equal(api.validate({name:'empty.png',type:'image/png',size:0}),'Files must be 50 MB or smaller.');
+});
+
+test('T34 database attachment errors map to plain-language messages',async()=>{
+ const {__test}=await import(pathToFileURL(path.resolve(root,'src','attachments.js')).href);
+ assert.equal(__test._friendly(Error('Upload not found; upload the reserved file first')),'The file never reached storage. Retry the upload.');
+ assert.equal(__test._friendly(Error('Uploaded file size or content type does not match reservation')),'The stored file does not match the reservation. Retry.');
+ assert.equal(__test._friendly(Error('permission denied for table ccm_ticket_attachments')),'Your role does not allow this action.');
+});
+
+test('T35 filenames and sizes render safely (no HTML injection)',async()=>{
+ const {__test}=await import(pathToFileURL(path.resolve(root,'src','attachments.js')).href);
+ assert.equal(__test._esc('<script>alert(1)</script>.png'),'&lt;script&gt;alert(1)&lt;/script&gt;.png');
+ assert.equal(__test._fmtSize(52428800),'50.0 MB');
+ assert.equal(__test._fmtSize(2048),'2.0 KB');
+ assert.equal(__test._typeLabel('video/quicktime'),'Video');
+});
+
+test('T36 retry of an expired reservation finalizes first instead of re-uploading',async()=>{
+ reset();
+ // Attachments.js must share the un-busted transport instance, so log in through it.
+ const hist=await import(pathToFileURL(path.resolve(root,'src','supabase-historical.js')).href);
+ const attMod=await import(pathToFileURL(path.resolve(root,'src','attachments.js')).href);
+ when(()=>json(200,{access_token:jwtWith({sub:'uid-1',role:'authenticated'})}));
+ when(()=>json(200,[{user_id:'uid-1',role:'admin',enabled:true}]));
+ await hist.login('a@b.c','pw');
+ reset();
+ const api=attMod.createAttachments({toast:()=>{},onChange:()=>{},getTicketVersion:()=>'7'});
+ const st=attMod.__test._attState;
+ st.uploads.unshift({id:'e1',ticketId:'tk1',name:'a.png',size:5,mime:'image/png',file:{name:'a.png',type:'image/png',size:5},visibility:'internal',progress:0,status:'error',error:'Upload failed (500).',reservation:{id:'att-1',expires_at:new Date(Date.now()-60000).toISOString()},busy:false});
+ when(()=>json(200,{id:'att-1',uploaded_at:'2026-01-01T00:00:00Z'}));
+ await api.retry('e1');
+ assert.equal(st.uploads[0].status,'done');
+ assert.ok(!calls.some(c=>c.url.includes('/storage/v1/object/')),'expired reservation must not re-upload before finalize check');
+ assert.ok(calls.some(c=>c.url.includes('/rpc/ccm_attachment_finalize')));
+});
+
+test('T37 busy entry is never re-submitted (double-click guard)',async()=>{
+ reset();
+ const hist=await import(pathToFileURL(path.resolve(root,'src','supabase-historical.js')).href);
+ const attMod=await import(pathToFileURL(path.resolve(root,'src','attachments.js')).href);
+ when(()=>json(200,{access_token:jwtWith({sub:'uid-1',role:'authenticated'})}));
+ when(()=>json(200,[{user_id:'uid-1',role:'admin',enabled:true}]));
+ await hist.login('a@b.c','pw');
+ reset();
+ const api=attMod.createAttachments({toast:()=>{},onChange:()=>{},getTicketVersion:()=>'7'});
+ const st=attMod.__test._attState;
+ st.uploads.unshift({id:'e2',ticketId:'tk1',name:'b.png',size:5,mime:'image/png',file:{name:'b.png',type:'image/png',size:5},visibility:'internal',progress:0,status:'uploading',error:null,reservation:null,busy:true});
+ await api.retry('e2');
+ assert.equal(calls.length,0,'no reserve/upload/finalize while an upload is already in flight');
+});
+
+test('T38 cleanup revokes tracked blob URLs and clears pending state',async()=>{
+ const attMod=await import(pathToFileURL(path.resolve(root,'src','attachments.js')).href);
+ const api=attMod.createAttachments({toast:()=>{},onChange:()=>{},getTicketVersion:()=>'1'});
+ const st=attMod.__test._attState;
+ const revoked=[];
+ const realRevoke=URL.revokeObjectURL;
+ URL.revokeObjectURL=u=>revoked.push(u);
+ st.blobs.push('blob:one');st.uploads.push({id:'x'});st.pendingPick.push({name:'f'});
+ api.cleanup();
+ URL.revokeObjectURL=realRevoke;
+ assert.deepEqual(revoked,['blob:one']);
+ assert.equal(st.blobs.length,0);assert.equal(st.uploads.length,0);assert.equal(st.pendingPick.length,0);
+});
+
+test('T39 unread count counts only the signed-in user and only unread rows',async()=>{
+ reset();
+ const hist=await import(pathToFileURL(path.resolve(root,'src','supabase-historical.js')).href);
+ const tk=await import(pathToFileURL(path.resolve(root,'src','ticketing.js')).href);
+ when(()=>json(200,{access_token:jwtWith({sub:'uid-1',role:'authenticated'})}));
+ when(()=>json(200,[{user_id:'uid-1',role:'admin',enabled:true}]));
+ await hist.login('a@b.c','pw');
+ const live=tk.createLiveTicketing({render:()=>{},toast:()=>{},navigate:()=>{}});
+ live.getState().notifications=[
+  {recipient_id:'uid-1',read_at:null},{recipient_id:'uid-1',read_at:'2026-01-01T00:00:00Z'},{recipient_id:'uid-9',read_at:null}];
+ assert.equal(live.unreadCount(),1);
+});
+
 
 let pass=0,fail=0;
 for(const r of results){
