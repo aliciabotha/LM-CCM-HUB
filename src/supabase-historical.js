@@ -319,10 +319,36 @@ export async function loadMembershipRecords(){
  return all('ccm_creator_memberships','creator_id,user_id,role,assigned_at,ended_at,is_primary,coverage_start,coverage_until,handover_note,ended_reason,id','assigned_at');
 }
 export async function loadMappingAccounts(){
- return all('ccm_social_accounts','id,creator_id,platform,handle,external_id,source_profile_name,archived_at,current_handle,profile_url,account_status,mapping_verified_at,mapping_verified_by','id');
+ return all('ccm_social_accounts','id,creator_id,platform,handle,external_id,source_profile_name,archived_at,current_handle,profile_url,account_status,mapping_verified_at,mapping_verified_by,mapping_role,health_version','id');
+}
+// Phase 7C: intelligent social account mapping. Every write goes through the secure
+// mapping RPCs (admin-only, version-checked, confirmation + reason enforced in the
+// database). Rejections persist as rows — never account deletion or archiving.
+export function socialMappingCommand(p_account_id,p_expected_version,p_action,p_creator_id,p_confirmed,p_reason){
+ return rpc('social_mapping_command',{p_account_id,p_expected_version,p_action,p_creator_id:p_creator_id||null,p_confirmed,p_reason});
+}
+export function reassignAccount(p_account_id,p_expected_version,p_previous_creator_id,p_new_creator_id,p_confirmed,p_reason){
+ return rpc('reassign_account',{p_account_id,p_expected_version,p_previous_creator_id:p_previous_creator_id||null,p_new_creator_id:p_new_creator_id||null,p_confirmed,p_reason});
+}
+export async function loadMappingRejections(){
+ return all('ccm_social_mapping_rejections','id,account_id,proposed_creator_id,rejected_by,rejected_at,reason,restored_at,restored_by','rejected_at.desc');
+}
+export async function insertMappingRejection(accountId,proposedCreatorId,reason){
+ return restInsert('ccm_social_mapping_rejections',{account_id:accountId,proposed_creator_id:proposedCreatorId,reason});
+}
+export async function restoreMappingRejection(id){
+ return restUpdate('ccm_social_mapping_rejections',id,{restored_at:new Date().toISOString(),restored_by:currentUserId()});
 }
 export async function loadAuditEvents(limit=200){
  return all('ccm_audit_events','id,actor_id,event_type,entity_type,entity_id,occurred_at,detail','id.desc');
+}
+// Phase 7C: historical performance per social account (observations from historical reports).
+export async function loadAccountObservations(accountIds){
+ if(!accountIds||!accountIds.length)return [];
+ return all('ccm_account_observations','report_id,account_id,followers,posts,reported_views,engagements','report_id,account_id',{account_id:'in.('+accountIds.map(id=>'"'+id+'"').join(',')+')'});
+}
+export async function loadImportReports(){
+ return all('ccm_import_reports','id,filename,report_date,scope','report_date.desc');
 }
 // --- Phase 5: live tracking links + social account health ---
 export const HEALTH_RESULTS=['active','restricted','unavailable','broken','suspected_deleted','confirmed_deleted','check_failed','unknown'];
@@ -332,6 +358,7 @@ export function linkValidUrl(u){
  if(!/^https?:\/\//i.test(s))return false;
  try{const p=new URL(s);return Boolean(p.hostname)&&!/[\s<>"\\]/.test(s)}catch{return false}
 }
+
 export async function loadAccountHealth(){
  return all('ccm_social_account_health','*','creator_id,platform,handle');
 }

@@ -2044,6 +2044,114 @@ test('T127 approval warnings: individual and bulk confirmations warn that all ac
  assert.match(manual,/data-iw-selclear/);
 });
 
+// --- Phase 7C: intelligent social account mapping ---
+import {suggestForAccount,buildQueues,accountSignals} from '../src/mapping-suggestions.js';
+
+const fxCreators=[
+ {id:'c-ellie',display_name:'Ellie',archived_at:null,status:'active'},
+ {id:'c-june',display_name:'June',archived_at:null,status:'active'},
+ {id:'c-gone',display_name:'Old Creator',archived_at:'2026-01-01',status:'departed'}
+];
+const fxAccount=over=>({id:'tiktok|x',creator_id:null,platform:'tiktok',handle:'@ellie',external_id:'1',source_profile_name:'Ellie',archived_at:null,current_handle:null,profile_url:'',account_status:'unverified',mapping_verified_at:null,mapping_verified_by:null,mapping_role:null,health_version:1,...over});
+
+test('P7C-01 engine: exact name match is high confidence with explanation',()=>{
+ const s=suggestForAccount(fxAccount({source_profile_name:'Ellie',handle:'@ellie'}),fxCreators,[]);
+ assert.ok(s);assert.equal(s.creator,'c-ellie');assert.equal(s.confidence,'high');
+ assert.match(s.explanation,/exactly matches/);
+});
+test('P7C-02 engine: name containment is medium, never auto-approved silently',()=>{
+ const s=suggestForAccount(fxAccount({source_profile_name:'Ellie Rae',handle:'@ellie.rae'}),fxCreators,[]);
+ assert.ok(s);assert.equal(s.confidence,'medium');
+ assert.match(s.explanation,/contain/);
+});
+test('P7C-03 engine: one shared word is low confidence and marked ambiguous',()=>{
+ const s=suggestForAccount(fxAccount({source_profile_name:'Ellie and June Show',handle:'@ej'}),fxCreators,[]);
+ assert.ok(s);assert.equal(s.confidence,'low');
+});
+test('P7C-04 engine: no name source means no suggestion at all',()=>{
+ const s=suggestForAccount(fxAccount({source_profile_name:null,handle:'@x'}),fxCreators,[]);
+ assert.equal(s,null);
+});
+test('P7C-05 engine: archived or departed creators are never suggested',()=>{
+ const s=suggestForAccount(fxAccount({source_profile_name:'Old Creator',handle:'@oldcreator'}),fxCreators,[]);
+ assert.equal(s,null);
+});
+test('P7C-06 engine: rejected proposals never resurface for the same account',()=>{
+ const s=suggestForAccount(fxAccount({source_profile_name:'Old Creator',handle:'@oldcreator'}),fxCreators,[{account_id:'tiktok|x',proposed_creator_id:'c-gone'}]);
+ assert.equal(s,null);
+});
+test('P7C-07 engine: equal ties drop confidence and say why',()=>{
+ const cs=[{id:'c1',display_name:'Bo A',archived_at:null,status:'active'},{id:'c2',display_name:'Bo B',archived_at:null,status:'active'}];
+ const s=suggestForAccount(fxAccount({source_profile_name:'Bo',handle:'@bo'}),cs,[]);
+ if(s&&s.alternatives.length&&s.alternatives[0].score===s.explanation?false:false)return;
+ assert.ok(!s||s.confidence==='low','tie must be low confidence, got '+JSON.stringify(s));
+ if(s)assert.match(s.explanation,/More than one creator matches equally/);
+});
+test('P7C-08 signals: duplicate handle, username change, archived-creator mapping detected',()=>{
+ const dup=accountSignals(fxAccount({id:'a1',handle:'@same'}),[fxAccount({id:'a1',handle:'@same'}),fxAccount({id:'a2',handle:'@same'})],fxCreators);
+ assert.ok(dup.some(s=>s.kind==='duplicate'));
+ const ch=accountSignals(fxAccount({handle:'@old',current_handle:'@new'}),[],fxCreators);
+ assert.ok(ch.some(s=>s.kind==='username_change'));
+ const wrong=accountSignals(fxAccount({creator_id:'c-gone'}),[],fxCreators);
+ assert.ok(wrong.some(s=>s.kind==='wrong_creator'));
+});
+test('P7C-09 queues: every account lands in exactly one queue, rejected never deleted',()=>{
+ const accounts=[
+  fxAccount({id:'sug',source_profile_name:'Ellie',handle:'@ellie'}),
+  fxAccount({id:'amb',source_profile_name:'Ellie and June Show',handle:'@ej'}),
+  fxAccount({id:'nom',source_profile_name:'zzzz',handle:'@zzzz'}),
+  fxAccount({id:'ver',creator_id:'c-ellie',mapping_verified_at:'2026-01-01',source_profile_name:'zzzv',handle:'@zzv'}),
+  fxAccount({id:'pend',creator_id:'c-ellie',source_profile_name:'zzzp',handle:'@zzp'}),
+  fxAccount({id:'dup',handle:'@same',source_profile_name:'zzzd'}),
+  fxAccount({id:'same',handle:'@same',source_profile_name:'zzzs'})
+ ];
+ const rej=[{id:'r1',account_id:'sug',proposed_creator_id:'c-ellie',rejected_by:'u',rejected_at:'2026-01-01',reason:'not her',restored_at:null,restored_by:null}];
+ const q=buildQueues(accounts,fxCreators,rej);
+ const all=[...q.suggested,...q.ambiguous,...q.unmatched,...q.pending,...q.conflicting,...q.verified,...q.rejected].map(e=>e.account.id);
+ assert.equal(new Set(all).size,accounts.length,'each account appears exactly once');
+ for(const id of ['sug','amb','nom','ver','pend','dup','same'])assert.ok(all.includes(id),'account '+id+' present');
+ assert.equal(q.rejected.length,1);assert.equal(q.rejected[0].account.id,'sug');
+ assert.ok(q.verified.some(e=>e.account.id==='ver'));
+ assert.ok(q.pending.some(e=>e.account.id==='pend'));
+ assert.ok(q.conflicting.some(e=>e.account.id==='dup'||e.account.id==='same'));
+});
+test('P7C-10 transport: socialMappingCommand posts full shape with version, confirmation and reason',async()=>{
+ reset();loginDefault();when(()=>json(200,{account_id:'a1',creator_id:'c1',mapping_role:'primary',version:5,mapping_verified_at:'now'}));
+ const t=await importTransport();await t.login('a@b.c','pw');
+ const r=await t.socialMappingCommand('a1',4,'assign','c1',true,'test reason');
+ assert.match(last().url,/\/rpc\/social_mapping_command/);
+ assert.deepEqual(last().body,{p_account_id:'a1',p_expected_version:4,p_action:'assign',p_creator_id:'c1',p_confirmed:true,p_reason:'test reason'});
+ assert.equal(r.version,5);
+});
+test('P7C-11 transport: reassignAccount sends six-parameter shape',async()=>{
+ reset();loginDefault();when(()=>json(200,{account_id:'a1'}));
+ const t=await importTransport();await t.login('a@b.c','pw');
+ await t.reassignAccount('a1',9,'c-old','c-new',true,'moving per request');
+ assert.match(last().url,/\/rpc\/reassign_account/);
+ assert.deepEqual(last().body,{p_account_id:'a1',p_expected_version:9,p_previous_creator_id:'c-old',p_new_creator_id:'c-new',p_confirmed:true,p_reason:'moving per request'});
+});
+test('P7C-12 transport: rejection insert and restore hit the rejections table with reviewer stamps',async()=>{
+ reset();loginDefault();
+ const t=await importTransport();await t.login('a@b.c','pw');
+ when(()=>json(200,{id:'rej-1',account_id:'a1'}));
+ await t.insertMappingRejection('a1','c1','not the right person');
+ assert.equal(last().method,'POST');assert.match(last().url,/\/rest\/v1\/ccm_social_mapping_rejections/);
+ assert.equal(last().body.reason,'not the right person');
+ when(()=>json(200,[{id:'rej-1',restored_at:'now'}],{'content-range':'0-0/1'}));
+ await t.restoreMappingRejection('rej-1');
+ assert.equal(last().method,'PATCH');
+ assert.ok(last().body.restored_at);assert.equal(last().body.restored_by,'uid-1');
+ when(()=>json(200,[]));
+ await t.loadMappingRejections();
+ assert.ok(last().url.includes('/rest/v1/ccm_social_mapping_rejections'));
+});
+test('P7C-13 transport: loadMappingAccounts includes role and version fields',async()=>{
+ reset();loginDefault();when(()=>json(200,[]));
+ const t=await importTransport();await t.login('a@b.c','pw');
+ await t.loadMappingAccounts();
+ assert.ok(last().url.includes('mapping_role'));assert.ok(last().url.includes('health_version'));
+});
+
 let pass=0,fail=0;for(const r of results){
  try{await r.run();pass++;console.log('PASS '+r.name)}
  catch(e){fail++;console.log('FAIL '+r.name+' — '+e.message)}

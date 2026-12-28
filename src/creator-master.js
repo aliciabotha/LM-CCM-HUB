@@ -1,5 +1,6 @@
-import {configured,signedIn,currentRole,currentUserId,login,logout,disconnect,acceptInvite,inviteRefFromHash,clearInviteRef,setPassword,staffAdmin,loadStaffDirectory,loadMasterCreators,loadMembershipRecords,loadMappingAccounts,loadAuditEvents,restInsert,restUpdate,rpc,loadInflowwAccounts,inflowwAccountCommand} from './supabase-historical.js';
+import {configured,signedIn,currentRole,currentUserId,login,logout,disconnect,acceptInvite,inviteRefFromHash,clearInviteRef,setPassword,staffAdmin,loadStaffDirectory,loadMasterCreators,loadMembershipRecords,loadMappingAccounts,loadMappingRejections,loadAuditEvents,restInsert,restUpdate,rpc,socialMappingCommand,reassignAccount,insertMappingRejection,restoreMappingRejection,loadInflowwAccounts,inflowwAccountCommand,loadAccountObservations,loadImportReports} from './supabase-historical.js';
 import {config} from './supabase-config.js';
+import {buildQueues,suggestForAccount,accountSignals} from './mapping-suggestions.js';
 /* Live Creator Master Database module. Fictional demo data lives only in the existing prototype screens and never mixes with these records. */
 const esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const fmt=v=>v==null||v===""?"—":new Date(v).toLocaleString("en-GB",{day:"2-digit",month:"short",year:"numeric",hour:"2-digit",minute:"2-digit"});
@@ -11,7 +12,9 @@ const accountStatusLabels={unverified:"Unverified",active:"Active",restricted:"R
 export function createCreatorMaster({render,head,button,kpi,table,toast,showModal,modal,label,input,area,select,btn}){
  let booted=false,mode=null,staff=[],creators=[],memberships=[],accounts=[],audit=[],directoryError="",loading=false;
  let iwAccounts=[],iwAccountsError="";
- let tab="Creators",creatorFilter={q:"",status:"",archive:"active"},mappingFilter={q:"",platform:"",status:"",mapped:"unmapped",includeMapped:false},selected=new Set(),confirmState=null,results=null,expandedCreator=null;
+ let tab="Creators",creatorFilter={q:"",status:"",archive:"active"},mappingFilter={q:"",platform:"",status:"",queue:"suggested"},selected=new Set(),confirmState=null,results=null,expandedCreator=null;
+ let rejections=[],rejectionsError="";
+ let accountObservations=[],importReports=[];
  let mappingPage=0;const MAPPING_PAGE_SIZE=100;
  let invite=null,staffDir=[],staffError="",staffBusy=false;
  const production=Boolean(config.production);
@@ -36,32 +39,6 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
    if(creatorFilter.archive==="active"&&archived)return false;
    if(creatorFilter.archive==="archived"&&!archived)return false;
    return !q||[c.display_name,c.fin_creator_id,c.infloww_creator_id].join(" ").toLowerCase().includes(q);
-  });
- }
- function suggestion(account){
-  if(account.creator_id)return null;
-  const source=(account.source_profile_name||"").toLowerCase().trim();
-  if(!source||source.length<3)return null;
-  const exact=creators.find(c=>c.display_name.toLowerCase()===source);
-  if(exact)return {creator:exact.id,kind:"exact"};
-  const partial=creators.find(c=>c.display_name.toLowerCase().includes(source)||source.includes(c.display_name.toLowerCase()));
-  return partial?{creator:partial.id,kind:"similar"}:null;
- }
- function mappedFilter(a){
-  if(mappingFilter.mapped==="unmapped")return !a.creator_id;
-  if(mappingFilter.mapped==="mapped")return Boolean(a.creator_id);
-  return true;
- }
- function filterAccounts(){
-  const q=mappingFilter.q.toLowerCase();
-  return accounts.filter(a=>{
-   if(!mappedFilter(a))return false;
-   if(!mappingFilter.includeMapped&&a.creator_id)return false;
-   if(mappingFilter.platform&&a.platform!==mappingFilter.platform)return false;
-   if(mappingFilter.status&&a.account_status!==mappingFilter.status)return false;
-   const archived=Boolean(a.archived_at);
-   if(creatorFilter.archive==="active"&&archived)return false;
-   return !q||[a.handle,a.current_handle,a.external_id,a.source_profile_name,cname(a.creator_id),a.platform].join(" ").toLowerCase().includes(q);
   });
  }
  function statusPill(s){const cls={active:"green",inactive:"amber",departed:"gray"}[s]||"";return '<span class="badge '+cls+'">'+esc(s)+'</span>'}
@@ -97,38 +74,92 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   let h='<div class="pane"><div class="filters"><label>Find<input data-cm-cfilter="q" value="'+esc(creatorFilter.q)+'" placeholder="Name or ID"></label><label>Status<select data-cm-cfilter="status">'+["","active","inactive","departed"].map(s=>'<option value="'+esc(s)+'" '+(creatorFilter.status===s?"selected":"")+'>'+esc(s||"All statuses")+'</option>').join("")+'</select></label><label>Archived<select data-cm-cfilter="archive"><option value="active" '+(creatorFilter.archive==="active"?"selected":"")+'>Not archived</option><option value="archived" '+(creatorFilter.archive==="archived"?"selected":"")+'>Archived only</option><option value="all" '+(creatorFilter.archive==="all"?"selected":"")+'>All</option></select></label>'+(isAdmin()?button("＋ New creator",'data-cm-action="newcreator"',"primary"):"")+'</div></div>';
   h+='<div class="kpis">'+kpi("Creators shown",rows.length,creators.length+" total in live database")+kpi("Mapped accounts",accounts.filter(a=>a.creator_id).length,"of "+accounts.length+" source accounts")+kpi("Unmapped",unmapped().length,"Awaiting review")+'</div>';
   if(!rows.length)return h+'<div class="pane">No creators match. '+(creators.length?"Adjust the filters.":"Create the first creator record.")+'</div>';
-  return h+table(["Creator","Status","FIN ID","Infloww ID","CCMs","Accounts",""],rows.map(c=>{
+  return h+table(["Creator","Status","FIN ID","Infloww ID","Infloww accounts","Social accounts","CCMs",""],rows.map(c=>{
    const ms=activeMembershipsFor(c.id);
-   return '<tr data-cm-expand="'+c.id+'"><td><strong>'+esc(c.display_name)+'</strong>'+(c.archived_at?' <span class="badge gray">Archived '+dayOnly(c.archived_at)+'</span>':"")+'</td><td>'+statusPill(c.status)+'</td><td>'+esc(c.fin_creator_id||"—")+'</td><td>'+esc(c.infloww_creator_id||"—")+'</td><td>'+esc(ms.map(m=>staffName(m.user_id)+(m.is_primary?" (primary)":"")).join(", ")||"—")+'</td><td>'+accountsFor(c.id).length+'</td><td class="si-actions">'+button("Open profile",'data-cm-open="'+c.id+'"',"small")+'</td></tr>';
+   return '<tr data-cm-expand="'+c.id+'"><td><strong>'+esc(c.display_name)+'</strong>'+(c.archived_at?' <span class="badge gray">Archived '+dayOnly(c.archived_at)+'</span>':"")+'</td><td>'+statusPill(c.status)+'</td><td>'+esc(c.fin_creator_id||"—")+'</td><td>'+esc(c.infloww_creator_id||"—")+'</td><td>'+iwFor(c.id).length+'</td><td>'+accountsFor(c.id).length+'</td><td>'+esc(ms.map(m=>staffName(m.user_id)+(m.is_primary?" (primary)":"")).join(", ")||"—")+'</td><td class="si-actions">'+button("Open profile",'data-cm-open="'+c.id+'"',"small")+'</td></tr>';
   }));
  }
  function creatorProfile(id){
   const c=creator(id);if(!c)return creatorsView();
-  const ms=membershipsFor(id),acs=accountsFor(id),events=audit.filter(e=>e.entity_type==='creator'&&e.entity_id===id||e.entity_type==='membership'&&JSON.stringify(e.detail||{}).creator_id===id||e.entity_type==='account'&&acs.some(a=>a.id===e.entity_id));
+  const ms=membershipsFor(id),acs=accountsFor(id),iws=iwFor(id),events=audit.filter(e=>e.entity_type==='creator'&&e.entity_id===id||e.entity_type==='membership'&&JSON.stringify(e.detail||{}).creator_id===id||e.entity_type==='account'&&acs.some(a=>a.id===e.entity_id));
   expandedCreator=id;
-  let h=head(c.display_name,[c.status,"FIN "+(c.fin_creator_id||"—"),"Infloww "+(c.infloww_creator_id||"—")].join(" · "),button("Back to creators",'data-cm-action="back"'));
-  h+='<div class="kpis">'+kpi("Status",c.status,"Archived: "+(c.archived_at?dayOnly(c.archived_at):"no"))+kpi("Assigned CCMs",ms.filter(m=>!m.ended_at).length,ms.filter(m=>m.is_primary&&!m.ended_at).length+" primary")+kpi("Mapped accounts",acs.length,acs.filter(a=>!a.archived_at).length+" not archived")+'</div>';
+  const ccmsActive=ms.filter(m=>!m.ended_at);
+  const primaryPrimary=ccmsActive.filter(m=>m.is_primary).length;
+  let h=head(c.display_name+" — Creator 360",[c.status,"FIN "+(c.fin_creator_id||"—"),"Infloww "+(c.infloww_creator_id||"—")].join(" · "),button("Back to creators",'data-cm-action="back"'));
+  h+='<div class="kpis">'+kpi("Infloww accounts",iws.length,iws.filter(a=>!a.archived_at).length+" active · "+iws.filter(a=>a.archived_at).length+" archived")+kpi("Social accounts",acs.length,acs.filter(a=>a.mapping_role==="primary").length+" primary · "+acs.filter(a=>a.mapping_role==="secondary").length+" secondary")+kpi("Assigned CCMs",ccmsActive.length,primaryPrimary+" primary")+'</div>';
   if(isAdmin())h+='<div class="actions">'+button("Edit creator",'data-cm-edit="'+c.id+'"')+button(c.archived_at?"Restore":"Archive",'data-cm-archive="'+c.id+'"')+(c.archived_at?"":button("Assign CCM",'data-cm-assign="'+c.id+'"')+button("Transfer primary",'data-cm-transfer="'+c.id+'"')+button("Map accounts",'data-cm-map="'+c.id+'"'))+'</div>';
   h+='<div class="split"><section class="panel"><h2>CCM assignments</h2>'+(ms.length?table(["CCM","Role","Primary","Assigned","Coverage","Ended","Reason",""],ms.map(m=>'<tr><td>'+esc(staffName(m.user_id))+'</td><td>'+esc(m.role)+'</td><td>'+(m.is_primary?"Yes":"")+'</td><td>'+dayOnly(m.assigned_at)+'</td><td>'+(m.role==='covering'?dayOnly(m.coverage_start)+" – "+dayOnly(m.coverage_until):"—")+'</td><td>'+(m.ended_at?dayOnly(m.ended_at):"Active")+'</td><td>'+esc(m.ended_reason||(m.handover_note?"Note: "+m.handover_note:"—"))+'</td><td class="si-actions">'+(isAdmin()&&!m.ended_at?button("End",'data-cm-end="'+m.id+'" data-cm-creator="'+c.id+'"',"small"):"")+'</td></tr>')):'<p class="muted">No CCM assignments.</p>')+'</section>';
-  h+='<section class="panel"><h2>Mapped social accounts</h2>'+(acs.length?table(["Platform","Handle (current)","Status","Verified"],acs.map(a=>{const u=safe(a.profile_url);return '<tr><td>'+esc(a.platform)+'</td><td>'+(u?'<a href="'+esc(u)+'" target="_blank" rel="noopener noreferrer">'+esc(a.current_handle||a.handle)+'</a>':esc(a.current_handle||a.handle))+'</td><td>'+accPill(a.account_status)+'</td><td>'+dayOnly(a.mapping_verified_at)+'</td></tr>'})):'<p class="muted">No accounts mapped.</p>')+'</section></div>';
+  h+='<section class="panel"><h2>Mapped social accounts</h2>'+(acs.length?table(["Platform","Handle (current)","Class","Status","Verified","History",""],acs.map(a=>{const u=safe(a.profile_url);return '<tr><td>'+esc(a.platform)+'</td><td>'+(u?'<a href="'+esc(u)+'" target="_blank" rel="noopener noreferrer">'+esc(a.current_handle||a.handle)+'</a>':esc(a.current_handle||a.handle))+'</td><td>'+(a.mapping_role?'<span class="badge '+(a.mapping_role==="primary"?"green":"gray")+'">'+esc(a.mapping_role)+'</span>':'—')+'</td><td>'+accPill(a.account_status)+'</td><td>'+dayOnly(a.mapping_verified_at)+'</td><td>'+histSummary(a.id)+'</td><td class="si-actions">'+(isAdmin()?button("History",'data-cm-hist="'+a.id+'"',"small"):"")+'</td></tr>'})):'<p class="muted">No accounts mapped.</p>')+'</section></div>';
   h+=iwPanel(id);
   h+='<section class="panel"><h2>Audit history (recorded by the database)</h2>'+(events.length?table(["When","Event","Detail"],events.slice(0,50).map(e=>'<tr><td>'+fmt(e.occurred_at)+'</td><td>'+esc(e.event_type)+'</td><td class="audit-detail">'+esc(JSON.stringify(e.detail||{}).slice(0,180))+'</td></tr>')):'<p class="muted">No recorded changes yet.</p>')+'</section>';
   return h;
  }
+ function obsFor(accountId){return accountObservations.filter(o=>o.account_id===accountId)}
+ function histSummary(accountId){
+  const rows=obsFor(accountId);
+  if(!rows.length)return '<span class="muted">Unavailable</span>';
+  const latest=rows[0],rep=importReports.find(r=>r.id===latest.report_id);
+  return '<small>Followers '+(latest.followers==null?"Unavailable":latest.followers.toLocaleString())+' · '+(rep?dayOnly(rep.report_date):"unknown date")+'</small>';
+ }
+ function histPanel(accountId){
+  const rows=obsFor(accountId);
+  let h='<section class="panel"><h2>Historical performance · '+esc((accounts.find(a=>a.id===accountId)||{}).handle||accountId)+'</h2>';
+  if(!rows.length)return h+'<p class="muted">Unavailable. No historical report covers this account yet.</p></section>';
+  h+=table(["Report","Observation date","Source","Followers","Posts","Reported views","Engagements"],rows.slice(0,24).map(o=>{
+   const rep=importReports.find(r=>r.id===o.report_id);
+   const num=v=>v==null?"Unavailable":v.toLocaleString();
+   return '<tr><td>'+esc(rep?rep.filename:o.report_id)+'</td><td>'+(rep?dayOnly(rep.report_date):"Unavailable")+'</td><td>'+esc(rep?rep.scope||"historical report":"historical report")+'</td><td>'+num(o.followers)+'</td><td>'+num(o.posts)+'</td><td>'+num(o.reported_views)+'</td><td>'+num(o.engagements)+'</td></tr>';
+  }));
+  return h+'</section>';
+ }
+ const QUEUE_LABELS={suggested:"Suggested",ambiguous:"Ambiguous",unmatched:"Unmatched",pending:"Pending verification",conflicting:"Conflicting",verified:"Verified",rejected:"Rejected"};
+ const CONF_BADGE={high:"green",medium:"amber",low:"red"};
+ function queuesFor(){return buildQueues(accounts,creators,rejections)}
  function mappingView(){
-  const rows=filterAccounts();
-  const totalPages=Math.max(1,Math.ceil(rows.length/MAPPING_PAGE_SIZE));
+  const queues=queuesFor();
+  const queue=QUEUE_LABELS[mappingFilter.queue]?mappingFilter.queue:"suggested";
+  const entries=queues[queue];
+  const qFiltered=entries.filter(e=>{
+   const a=e.account;
+   if(mappingFilter.platform&&a.platform!==mappingFilter.platform)return false;
+   if(mappingFilter.status&&a.account_status!==mappingFilter.status)return false;
+   const q=mappingFilter.q.toLowerCase();
+   return !q||[a.handle,a.current_handle,a.external_id,a.source_profile_name,a.creator_id?cname(a.creator_id):"",e.suggestion?e.suggestion.creatorName:"",e.signals.map(s=>s.detail).join(" ")].join(" ").toLowerCase().includes(q);
+  });
+  const totalPages=Math.max(1,Math.ceil(qFiltered.length/MAPPING_PAGE_SIZE));
   if(mappingPage>=totalPages)mappingPage=totalPages-1;
-  const pageRows=rows.slice(mappingPage*MAPPING_PAGE_SIZE,(mappingPage+1)*MAPPING_PAGE_SIZE);
+  const pageRows=qFiltered.slice(mappingPage*MAPPING_PAGE_SIZE,(mappingPage+1)*MAPPING_PAGE_SIZE);
   const platforms=[...new Set(accounts.map(a=>a.platform))].sort();
-  const creatorOpts=creators.map(c=>({value:c.id,label:c.display_name}));
-  let h='<div class="pane"><div class="filters"><label>Find<input data-cm-mfilter="q" value="'+esc(mappingFilter.q)+'" placeholder="Handle, ID or creator"></label><label>Platform<select data-cm-mfilter="platform">'+['',...platforms].map(p=>'<option value="'+esc(p)+'" '+(mappingFilter.platform===p?"selected":"")+'>'+esc(p||"All platforms")+'</option>').join("")+'</select></label><label>Status<select data-cm-mfilter="status">'+['',...accountStatuses].map(s=>'<option value="'+esc(s)+'" '+(mappingFilter.status===s?"selected":"")+'>'+esc(s?accountStatusLabels[s]:"All statuses")+'</option>').join("")+'</select></label><label>Mapping<select data-cm-mfilter="mapped"><option value="unmapped" '+(mappingFilter.mapped==="unmapped"?"selected":"")+'>Unmapped only</option><option value="mapped" '+(mappingFilter.mapped==="mapped"?"selected":"")+'>Mapped only</option><option value="all" '+(mappingFilter.mapped==="all"?"selected":"")+'>All</option></select></label><label class="check"><input type="checkbox" data-cm-mapped-toggle '+(mappingFilter.includeMapped?"checked":"")+'>Include mapped accounts</label></div></div>';
-  h+='<div class="pane"><div class="actions"><span>'+selected.size+' selected · '+rows.length+' matching · page '+(mappingPage+1)+' of '+totalPages+'</span>'+button("‹ Prev",'data-cm-action="prevpage" '+(mappingPage===0?"disabled":""),"small")+button("Next ›",'data-cm-action="nextpage" '+(mappingPage>=totalPages-1?"disabled":""),"small")+button("Select page",'data-cm-action="selectpage"',"small")+button("Clear selection",'data-cm-action="clearsel"',"small")+(isAdmin()?button("Assign to creator",'data-cm-action="bulkassign"',"primary"):"")+'</div></div>';
-  if(!rows.length)return h+'<div class="pane">'+(accounts.length?"No accounts match these filters.":"No social accounts are visible to your role yet.")+'</div>';
-  return h+table(["","Platform","Original handle","Current handle","Suggested creator","Assigned creator","Status","Profile",""],pageRows.map(a=>{
-   const sug=suggestion(a),u=safe(a.profile_url);
-   return '<tr><td><input type="checkbox" data-cm-select="'+a.id+'" '+(selected.has(a.id)?"checked":"")+' aria-label="Select '+esc(a.handle)+'"></td><td>'+esc(a.platform)+'</td><td><code>'+esc(a.handle)+'</code><br><small>Imported: '+esc(a.source_profile_name||"—")+'</small></td><td>'+esc(a.current_handle||"—")+'</td><td>'+(sug?'<span class="badge amber">'+esc(cname(sug.creator))+' · '+sug.kind+'</span>':"")+'</td><td>'+(a.creator_id?esc(cname(a.creator_id)):'<span class="badge gray">Unmapped</span>')+'</td><td>'+accPill(a.account_status)+'</td><td>'+(u?'<a href="'+esc(u)+'" target="_blank" rel="noopener noreferrer">Open</a>':"—")+'</td><td class="si-actions">'+(isAdmin()?button("Edit mapping",'data-cm-editmap="'+a.id+'"',"small")+(a.creator_id?button("Correct assignment",'data-cm-editmap="'+a.id+'" data-cm-correct="1"',"small"):""):"")+'</td></tr>';
-  }))+(rows.length>MAPPING_PAGE_SIZE?'<div class="pane"><small class="muted">Showing '+pageRows.length+' of '+rows.length+' matching accounts. Use the pagination buttons; your selection is kept across pages.</small></div>':"");
+  const tabBtns=Object.keys(QUEUE_LABELS).map(k=>button(QUEUE_LABELS[k]+" ("+queues[k].length+')','data-cm-queue="'+k+'"',queue===k?"active":"")).join("");
+  let h='<div class="tabs queue-tabs">'+tabBtns+'</div>';
+  h+='<div class="pane"><div class="filters"><label>Find<input data-cm-mfilter="q" value="'+esc(mappingFilter.q)+'" placeholder="Handle, ID or creator"></label><label>Platform<select data-cm-mfilter="platform">'+['',...platforms].map(p=>'<option value="'+esc(p)+'" '+(mappingFilter.platform===p?"selected":"")+'>'+esc(p||"All platforms")+'</option>').join("")+'</select></label><label>Status<select data-cm-mfilter="status">'+['',...accountStatuses].map(s=>'<option value="'+esc(s)+'" '+(mappingFilter.status===s?"selected":"")+'>'+esc(s?accountStatusLabels[s]:"All statuses")+'</option>').join("")+'</select></label></div></div>';
+  if(queue==="suggested"&&isAdmin())h+='<div class="pane"><div class="actions"><span>'+selected.size+' selected · '+qFiltered.length+' in queue · page '+(mappingPage+1)+' of '+totalPages+'</span>'+button("‹ Prev",'data-cm-action="prevpage" '+(mappingPage===0?"disabled":""),"small")+button("Next ›",'data-cm-action="nextpage" '+(mappingPage>=totalPages-1?"disabled":""),"small")+button("Select page",'data-cm-action="selectpage"',"small")+button("Clear selection",'data-cm-action="clearsel"',"small")+button("Assign to creator",'data-cm-action="bulkassign"',"primary")+'</div><p class="muted">Suggestions come from name and handle similarity only. High and medium confidence can be bulk-assigned after your explicit confirmation; ambiguous matches must be reviewed one by one.</p></div>';
+  else h+='<div class="pane"><div class="actions"><span>'+qFiltered.length+' in queue · page '+(mappingPage+1)+' of '+totalPages+'</span>'+button("‹ Prev",'data-cm-action="prevpage" '+(mappingPage===0?"disabled":""),"small")+button("Next ›",'data-cm-action="nextpage" '+(mappingPage>=totalPages-1?"disabled":""),"small")+'</div></div>';
+  if(!qFiltered.length)return h+'<div class="pane">The '+esc(QUEUE_LABELS[queue])+' queue is empty.</div>';
+  return h+table(queueRows(queue,pageRows));
+ }
+ function queueRows(queue,pageRows){
+  if(queue==="rejected"){
+   if(!pageRows.length)return [];
+   return [["Account","Platform","Proposed creator","Rejected by","When","Reason",""],pageRows.map(e=>{
+    const r=e.rejection;
+    return '<tr><td><code>'+esc(e.account.handle)+'</code></td><td>'+esc(e.account.platform)+'</td><td>'+esc(cname(r.proposed_creator_id))+'</td><td>'+esc(staffName(r.rejected_by))+'</td><td>'+fmt(r.rejected_at)+'</td><td>'+esc(r.reason)+'</td><td class="si-actions">'+(isAdmin()&&!r.restored_at?button("Restore",'data-cm-restore="'+r.id+"|"+e.account.id+'"',"small"):r.restored_at?'<span class="badge gray">Restored</span>':"")+'</td></tr>';
+   })];
+  }
+  return [["","Platform","Original handle","Current handle","Match","Assigned creator","Signals","Profile",""],pageRows.map(e=>mappingRow(queue,e))];
+ }
+ function mappingRow(queue,e){
+  const a=e.account,u=safe(a.profile_url);
+  const match=queue==="suggested"||queue==="ambiguous"?'<span class="badge '+CONF_BADGE[e.suggestion.confidence]+'">'+esc(cname(e.suggestion.creator))+' · '+e.suggestion.confidence+'</span><br><small class="muted">'+esc(e.suggestion.explanation)+'</small>':a.creator_id?esc(cname(a.creator_id)):'—';
+  const sig=e.signals.map(s=>'<span class="badge '+(s.kind==="conflict"?"red":"amber")+'">'+esc(s.detail)+'</span>').join(" ")||"—";
+  return '<tr><td>'+(queue==="suggested"?'<input type="checkbox" data-cm-select="'+a.id+'" '+(selected.has(a.id)?"checked":"")+' aria-label="Select '+esc(a.handle)+'">':"")+'</td><td>'+esc(a.platform)+'</td><td><code>'+esc(a.handle)+'</code><br><small>Imported: '+esc(a.source_profile_name||"—")+'</small></td><td>'+esc(a.current_handle||"—")+'</td><td>'+match+'</td><td>'+(a.creator_id?esc(cname(a.creator_id)):'<span class="badge gray">Unmapped</span>')+'</td><td>'+sig+'</td><td>'+(u?'<a href="'+esc(u)+'" target="_blank" rel="noopener noreferrer">Open</a>':"—")+'</td><td class="si-actions">'+(isAdmin()?mappingActions(queue,e):"")+'</td></tr>';
+ }
+ function mappingActions(queue,e){
+  const a=e.account,v=a.health_version;
+  if(queue==="suggested")return button("Assign",'data-cm-mapact="assign|'+a.id+"|"+v+"|"+e.suggestion.creator+'"',"small")+button("Reject",'data-cm-mapact="reject|'+a.id+"|"+v+"|"+e.suggestion.creator+'"',"small");
+  if(queue==="ambiguous")return button("Review",'data-cm-mapact="manual|'+a.id+"|"+v+'"',"small")+button("Reject",'data-cm-mapact="reject|'+a.id+"|"+v+"|"+(e.suggestion?e.suggestion.creator:"")+'"',"small");
+  if(queue==="rejected"||queue==="conflicting"||queue==="pending"||queue==="verified")return button("Review",'data-cm-mapact="manual|'+a.id+"|"+v+'"',"small");
+  return button("Review",'data-cm-mapact="manual|'+a.id+"|"+v+'"',"small");
  }
  function portfolioView(){
   const mine=memberships.filter(m=>!m.ended_at&&(m.role==='ccm'||m.role==='covering')&&(m.role!=='covering'||(m.coverage_start&&m.coverage_until&&new Date(m.coverage_start)<=new Date()&&new Date(m.coverage_until)>new Date()))).map(m=>m.creator_id).filter((v,i,arr)=>arr.indexOf(v)===i);
@@ -179,6 +210,8 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
    if(!staff.length)staff=await loadStaffDirectory();
    const [cs,ms,acs]=await Promise.all([loadMasterCreators(),loadMembershipRecords(),loadMappingAccounts()]);
    creators=cs;memberships=ms;accounts=acs;
+   try{rejections=await loadMappingRejections();rejectionsError=""}catch(e){rejections=[];rejectionsError=e.message||"Rejected suggestions could not be loaded."}
+   try{importReports=await loadImportReports();accountObservations=await loadAccountObservations(accounts.map(a=>a.id).slice(0,500))}catch{importReports=[];accountObservations=[]}
    try{audit=await loadAuditEvents()}catch{audit=[]}
    try{iwAccounts=await loadInflowwAccounts();iwAccountsError=""}catch(e){iwAccounts=[];iwAccountsError=e.message||"Infloww accounts could not be read."}
    directoryError="";
@@ -258,21 +291,43 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   });
  }
  function editMapping(accountId,correctMode){
-  const a=accounts.find(x=>x.id===accountId),creatorOpts=[{value:"",label:"— Unassigned —"},...creators.map(c=>({value:c.id,label:c.display_name}))];
-  const reassign=correctMode&&a.creator_id;
-  openForm(reassign?"Correct assignment · "+a.handle:"Edit mapping · "+a.handle,
-   (reassign?'<div class="note warning">This account is currently assigned to <strong>'+esc(cname(a.creator_id))+'</strong>. Transferring it to another creator requires your explicit confirmation below and will be recorded in the audit trail.</div>':"")+
-   label("Assigned creator",select("creator_id",creatorOpts,a.creator_id||""))+label("Current handle (correction)",input("current_handle",a.current_handle||""))+label("Profile URL",input("profile_url",a.profile_url||"","url"))+label("Account status",select("account_status",accountStatuses,a.account_status))+
-   (reassign?label("Confirm transfer",' <input type="checkbox" name="confirm_transfer" required> I confirm moving this account from '+esc(cname(a.creator_id))+' to the creator chosen above.',"full"):""),
-  async d=>{
+  const a=accounts.find(x=>x.id===accountId);
+  if(!a)return toast("This account could not be found. Refresh the page.");
+  const activeCreators=creators.filter(c=>!c.archived_at&&c.status==="active");
+  const reassign=Boolean(a.creator_id);
+  const primaryElsewhere=activeCreators.filter(c=>c.id!==a.creator_id);
+  const body=
+   (reassign?'<div class="note warning">This account is currently assigned to <strong>'+esc(cname(a.creator_id))+'</strong>.'+(a.mapping_role?' Classification: <strong>'+esc(a.mapping_role)+'</strong>.':"")+' Any change requires your explicit confirmation and a reason, and is recorded in the audit trail.</div>':"")+
+   label("Assigned creator",select("creator_id",[{value:"",label:"— Unassigned —"},...activeCreators.map(c=>({value:c.id,label:c.display_name}))],a.creator_id||""))+
+   label("Classification",select("mapping_role",[{value:"",label:"No classification"},{value:"primary",label:"Primary account for this platform"},{value:"secondary",label:"Secondary account"}],a.mapping_role||""))+
+   label("Current handle (correction)",input("current_handle",a.current_handle||""))+
+   label("Profile URL",input("profile_url",a.profile_url||"","url"))+
+   label("Account status",select("account_status",accountStatuses,a.account_status))+
+   label("Reason for this mapping decision *",area("reason","","required"),"full")+
+   label("Confirm",'<input type="checkbox" name="confirm_mapping" required> I confirm the mapping decision above.','full');
+  openForm(reassign?"Correct assignment · "+a.handle:"Edit mapping · "+a.handle,body,async d=>{
+   if(!d.reason.trim())return toast("A reason is required for every mapping decision.");
+   if(!d.confirm_mapping)return toast("Explicit confirmation is required for every mapping decision.");
    if(d.profile_url&&!safe(d.profile_url))return toast("Profile URL must be a valid http(s) address.");
-   const target=d.creator_id||null;
-   if(target!==(a.creator_id||null)){
-    if(reassign&&!target)return toast("Correcting an assignment requires choosing a different creator. Use Edit mapping to unassign a stale mapping via the confirmation flow.");
-    await rpc('reassign_account',{p_account_id:accountId,p_previous_creator_id:a.creator_id||null,p_new_creator_id:target,p_confirmed:Boolean(a.creator_id)});
-   }
+   const target=d.creator_id||null,role=d.mapping_role||null;
+   if(role==="primary"&&!target)return toast("Choose a creator before marking an account primary.");
+   try{
+    if(target!==(a.creator_id||null)){
+     if(target&&a.creator_id)await socialMappingCommand(a.id,a.health_version,"reassign",target,true,d.reason.trim());
+     else if(target)await socialMappingCommand(a.id,a.health_version,"assign",target,true,d.reason.trim());
+     else await socialMappingCommand(a.id,a.health_version,"unassign",null,true,d.reason.trim());
+    }
+    const after=accounts.find(x=>x.id===accountId)||a;
+    const fresh=after.health_version;
+    if(role!==(a.mapping_role||null)){
+     if(role==="primary")await socialMappingCommand(a.id,fresh,"set_primary",null,true,d.reason.trim());
+     else if(role==="secondary"&&a.mapping_role==="primary")await socialMappingCommand(a.id,fresh,"unset_primary",null,true,d.reason.trim());
+     // plain 'secondary' with no prior primary does not need the guard: direct column write is blocked,
+     // so a secondary selection on an unmapped account travels with the assign/reassign above.
+    }
+   }catch(e){return toast(friendlyError(e))}
    const patch={current_handle:d.current_handle.trim()||null,profile_url:d.profile_url.trim()||null,account_status:d.account_status};
-   await restUpdate('ccm_social_accounts',accountId,patch);
+   try{await restUpdate('ccm_social_accounts',accountId,patch)}catch(e){return toast(friendlyError(e))}
    await refreshData();toast("Mapping saved.");
   });
  }
@@ -325,36 +380,51 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   });
  }
  function pageRowsIds(){
-  const rows=filterAccounts();
-  const totalPages=Math.max(1,Math.ceil(rows.length/MAPPING_PAGE_SIZE));
+  const queues=queuesFor();
+  const queue=QUEUE_LABELS[mappingFilter.queue]?mappingFilter.queue:"suggested";
+  const entries=queues[queue].filter(e=>{
+   const a=e.account;
+   if(mappingFilter.platform&&a.platform!==mappingFilter.platform)return false;
+   if(mappingFilter.status&&a.account_status!==mappingFilter.status)return false;
+   const q=mappingFilter.q.toLowerCase();
+   return !q||[a.handle,a.current_handle,a.external_id,a.source_profile_name,a.creator_id?cname(a.creator_id):"",e.suggestion?e.suggestion.creatorName:""].join(" ").toLowerCase().includes(q);
+  });
+  const totalPages=Math.max(1,Math.ceil(entries.length/MAPPING_PAGE_SIZE));
   const page=Math.min(mappingPage,totalPages-1);
-  return rows.slice(page*MAPPING_PAGE_SIZE,(page+1)*MAPPING_PAGE_SIZE).map(a=>a.id);
+  return entries.slice(page*MAPPING_PAGE_SIZE,(page+1)*MAPPING_PAGE_SIZE).map(e=>e.account.id);
  }
  function bulkAssign(){
   if(!selected.size)return toast("Select at least one account first.");
   const ids=[...selected].map(id=>accounts.find(a=>a.id===id)).filter(Boolean);
-  const conflicts=ids.filter(a=>a.creator_id);
-  confirmState={ids,target:null,confirmed:false};
-  renderConfirm(ids,conflicts);
+  const mapped=ids.filter(a=>a.creator_id);
+  if(mapped.length)return toast("Only unmapped accounts from the Suggested queue can be bulk-assigned. Review mapped accounts individually.");
+  const blocked=ids.filter(a=>{const s=suggestForAccount(a,creators,rejections);return !s||s.confidence==="low"});
+  if(blocked.length===ids.length)return toast("None of the selected accounts has a high or medium confidence suggestion. Review ambiguous matches individually.");
+  confirmState={ids,target:null};
+  renderConfirm(ids);
  }
- function renderConfirm(ids,conflicts){
+ function renderConfirm(ids){
   const creatorOpts=creators.map(c=>({value:c.id,label:c.display_name}));
   let body='<p><strong>'+ids.length+'</strong> account(s) selected.</p><label>Proposed creator'+select("target",[{value:"",label:"— Choose creator —"},...creatorOpts],"")+'</label>';
-  body+='<div class="bulk-review"><table><thead><tr><th>Account</th><th>Platform</th><th>Current creator</th><th>Proposed</th></tr></thead><tbody>'+ids.map(a=>'<tr data-confirm-row="'+a.id+'"><td>'+esc(a.handle)+'</td><td>'+esc(a.platform)+'</td><td>'+(a.creator_id?esc(cname(a.creator_id)):'<span class="badge gray">Unmapped</span>')+'</td><td class="proposed">—</td></tr>').join("")+'</tbody></table></div>';
-  if(conflicts.length)body+='<div class="note warning"><strong>'+conflicts.length+' account(s) already mapped.</strong> Transferring them to a different creator requires explicit confirmation below.</div><label class="check full"><input type="checkbox" name="confirm_transfer"> I confirm reassigning the already-mapped account(s) listed above</label>';
+  body+='<label class="check full"><input type="checkbox" name="confirm_assign" required> I confirm assigning the selected account(s) to the chosen creator.</label>';
+  body+='<label class="full">Reason for this mapping decision *<textarea name="reason" required maxlength="4000" placeholder="Recorded with the audit trail"></textarea></label>';
+  body+='<div class="bulk-review"><table><thead><tr><th>Account</th><th>Platform</th><th>Suggested creator</th><th>Proposed</th><th>Match</th></tr></thead><tbody>'+ids.map(a=>{const s=suggestForAccount(a,creators,rejections);return '<tr data-confirm-row="'+a.id+'"><td>'+esc(a.handle)+'</td><td>'+esc(a.platform)+'</td><td>'+(s?esc(cname(s.creator))+' ('+s.confidence+')':'—')+'</td><td class="proposed">—</td><td class="match-kind">'+(s?esc(s.confidence):"none")+'</td></tr>'}).join("")+'</tbody></table></div>';
   showModal("Bulk assignment confirmation",body,button("Cancel",'data-act="close"')+'<button class="primary" data-cm-action="confirmbulk">Confirm assignment</button>');
   const sel=document.querySelector('#modal select[name="target"]');
-  sel.addEventListener("change",()=>{document.querySelectorAll("#modal [data-confirm-row]").forEach(tr=>{tr.querySelector(".proposed").textContent=sel.value?cname(sel.value):"—";tr.classList.toggle("conflict",sel.value&&conflicts.some(c=>c.id===tr.dataset.confirmRow&&cname(c.creator_id)!==cname(sel.value)))})});
+  sel.addEventListener("change",()=>{document.querySelectorAll("#modal [data-confirm-row]").forEach(tr=>{tr.querySelector(".proposed").textContent=sel.value?cname(sel.value):"—"})});
  }
  async function applyBulk(target){
   if(!target)return toast("Choose a creator first.");
-  const conflicts=confirmState.ids.filter(a=>a.creator_id);
-  const transferBox=document.querySelector('#modal input[name="confirm_transfer"]');
-  if(conflicts.length&&(!transferBox||!transferBox.checked))return toast("Explicit confirmation is required to reassign already-mapped accounts.");
+  const reason=(document.querySelector('#modal textarea[name="reason"]')||{}).value||"";
+  if(!reason.trim())return toast("A reason is required for every mapping decision.");
+  const confirmBox=document.querySelector('#modal input[name="confirm_assign"]');
+  if(!confirmBox||!confirmBox.checked)return toast("Explicit confirmation is required for every mapping decision.");
   modal.close();
   const outcomes=[];
   for(const a of confirmState.ids){
-   try{await rpc('reassign_account',{p_account_id:a.id,p_previous_creator_id:a.creator_id||null,p_new_creator_id:target,p_confirmed:Boolean(a.creator_id)});outcomes.push({id:a.id,handle:a.handle,ok:true})}
+   const sug=suggestForAccount(a,creators,rejections);
+   if(!sug||sug.confidence==="low"){outcomes.push({id:a.id,handle:a.handle,ok:false,error:"Suggestion withdrawn — review individually."});continue}
+   try{const r=await socialMappingCommand(a.id,a.health_version,"assign",target,true,reason.trim());outcomes.push({id:a.id,handle:a.handle,ok:true,result:r})}
    catch(e){outcomes.push({id:a.id,handle:a.handle,ok:false,error:friendlyError(e)})}
   }
   selected.clear();confirmState=null;
@@ -366,8 +436,55 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
  function friendlyError(e){
   const msg=e.message||"Operation failed.";
   if(/42501|permission denied|row-level security/i.test(msg))return "Not permitted for your role.";
-  if(/Conflict|conflict|does not match|changed/i.test(msg))return "Conflict: the assignment changed meanwhile. Reload and retry.";
+  if(/Conflict|conflict|changed since it was loaded/i.test(msg))return "Conflict: the account changed meanwhile. Reload and retry — nothing was modified.";
+  if(/already mapped|use reassign/i.test(msg))return "This account was assigned by someone else meanwhile. Reload and review it again.";
+  if(/inactive or archived/i.test(msg))return "That creator is inactive or archived. Choose an active creator.";
   return msg.slice(0,160);
+ }
+ function mappingActionForm(action,accountId,expectedVersion,proposedCreator){
+  const a=accounts.find(x=>x.id===accountId);
+  if(!a)return toast("This account could not be found. Refresh the page.");
+  if(action==="reject")return rejectForm(a,proposedCreator);
+  const activeCreators=creators.filter(c=>!c.archived_at&&c.status==="active");
+  const proposed=proposedCreator&&creator(proposedCreator)?creator(proposedCreator):null;
+  const needsCreator=["assign","reassign"].includes(action);
+  const body=
+   '<div class="note">Account <strong>'+esc(a.handle)+'</strong> on '+esc(a.platform)+'.'+(proposed?' Suggested for <strong>'+esc(proposed.display_name)+'</strong>.':"")+'</div>'+
+   (needsCreator?label((action==="assign"?"Assign to":"Reassign to")+" *",'<select name="creator_id" required>'+activeCreators.map(c=>'<option value="'+c.id+'" '+(proposedCreator===c.id?"selected":"")+'>'+esc(c.display_name)+'</option>').join("")+'</select>'):"")+
+   '<div class="note warning">Mapping a verified account enrols it for API collection eligibility. This decision is recorded with your name and reason.</div>'+
+   label("Reason * (required, max 4000 characters)",area("reason","","required maxlength=\"4000\""),"full")+
+   label("Confirm",'<input type="checkbox" name="confirm_mapping" required> I confirm this mapping decision.','full');
+  openForm({assign:"Assign account",reassign:"Reassign account",unassign:"Unassign account",set_primary:"Mark as primary",unset_primary:"Remove primary",manual:"Review mapping"}[action]||"Mapping decision",body,async d=>{
+   if(!d.reason.trim())return toast("A reason is required for every mapping decision.");
+   if(!d.confirm_mapping)return toast("Explicit confirmation is required for every mapping decision.");
+   try{
+    await socialMappingCommand(a.id,expectedVersion,action,d.creator_id||proposedCreator||null,true,d.reason.trim());
+    await refreshData();toast("Mapping decision saved.");
+   }catch(e){toast(friendlyError(e))}
+  });
+ }
+ function rejectForm(a,proposedCreator){
+  openForm("Reject mapping suggestion",
+   '<div class="note warning">Rejecting hides the suggestion for account <strong>'+esc(a.handle)+'</strong>'+(proposedCreator&&creator(proposedCreator)?' toward <strong>'+esc(creator(proposedCreator).display_name)+'</strong>':"")+'. The account is never deleted or archived, and you can restore the suggestion later.</div>'+
+   label("Proposed creator",'<div class="note">'+esc(proposedCreator&&creator(proposedCreator)?creator(proposedCreator).display_name:"No specific suggestion")+'</div>')+
+   label("Rejection reason *",area("reason","","required"),"full"),
+  async d=>{
+   if(!d.reason.trim())return toast("A rejection reason is required.");
+   try{await insertMappingRejection(a.id,proposedCreator||null,d.reason.trim());await refreshData();toast("Suggestion rejected. It stays hidden after refresh.")}
+   catch(e){toast(friendlyError(e))}
+  });
+ }
+ function restoreForm(rejectionId){
+  const r=rejections.find(x=>x.id===rejectionId);
+  if(!r)return toast("This rejection record could not be found. Refresh the page.");
+  openForm("Restore rejected suggestion",
+   '<div class="note">Restore the suggestion for account <strong>'+esc(r.account_id)+'</strong>? It returns to the suggestion queues with its original match.</div>'+
+   label("Restoration reason *",area("reason","","required"),"full"),
+  async d=>{
+   if(!d.reason.trim())return toast("A restoration reason is required.");
+   try{await restoreMappingRejection(rejectionId);await refreshData();toast("Suggestion restored.")}
+   catch(e){toast(friendlyError(e))}
+  });
  }
  function openForm(title,body,onSave){
   showModal(title,'<form id="cm-form" class="fieldgrid">'+body+'</form>',button("Cancel",'data-act="close"')+'<button class="primary" type="submit" form="cm-form">Save</button>');
@@ -385,16 +502,20 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   const demo=e.target.closest("[data-gate-demo]");
   if(demo){mode="demo";render();return}
   if(e.target.closest("[data-cm-exitdemo]")){mode=null;render();return}
-  const el=e.target.closest("[data-cm-tab],[data-cm-action],[data-cm-cfilter],[data-cm-mfilter],[data-cm-select],[data-cm-open],[data-cm-edit],[data-cm-archive],[data-cm-assign],[data-cm-editmap],[data-cm-expand],[data-cm-map],[data-cm-end],[data-cm-transfer],[data-cm-staffresend],[data-cm-staffrevoke],[data-cm-staffreinstate],[data-cm-staffrole],[data-cm-iw]");
+  const el=e.target.closest("[data-cm-tab],[data-cm-action],[data-cm-cfilter],[data-cm-mfilter],[data-cm-select],[data-cm-open],[data-cm-edit],[data-cm-archive],[data-cm-assign],[data-cm-editmap],[data-cm-expand],[data-cm-map],[data-cm-end],[data-cm-transfer],[data-cm-staffresend],[data-cm-staffrevoke],[data-cm-staffreinstate],[data-cm-staffrole],[data-cm-iw],[data-cm-queue],[data-cm-mapact],[data-cm-restore],[data-cm-hist]");
   if(!el)return;
   const d=el.dataset;
+  if(d.cmQueue){mappingFilter.queue=d.cmQueue;mappingPage=0;selected.clear();render();return}
+  if(d.cmMapact){const [action,id,ver,proposed]=d.cmMapact.split("|");mappingActionForm(action,id,Number(ver),proposed||null);return}
+  if(d.cmRestore){const [rejectionId]=d.cmRestore.split("|");restoreForm(rejectionId);return}
+  if(d.cmHist){const h=histPanel(d.cmHist);document.querySelector(".content").innerHTML=creatorProfile(expandedCreator)+h;return}
   if(d.cmTab){tab=d.cmTab;expandedCreator=null;render();return}
-  if(d.cmSelect!==undefined){d.cmSelect?selected.add(d.cmSelect):selected.delete(d.cmSelect);const counter=document.querySelector(".actions span");if(counter&&document.querySelector("[data-cm-select]"))counter.textContent=selected.size+" selected · "+filterAccounts().length+" matching · page "+(mappingPage+1);return}
+  if(d.cmSelect!==undefined){d.cmSelect?selected.add(d.cmSelect):selected.delete(d.cmSelect);const counter=document.querySelector(".actions span");if(counter&&document.querySelector("[data-cm-select]")){const q=queuesFor()[mappingFilter.queue]||[];counter.textContent=selected.size+" selected · "+q.length+" in queue · page "+(mappingPage+1)}return}
   if(d.cmOpen){const h=creatorProfile(d.cmOpen);document.querySelector(".content").innerHTML=h;return}
   if(d.cmExpand){const h=creatorProfile(d.cmExpand);document.querySelector(".content").innerHTML=h;return}
   if(d.cmCfilter!==undefined){creatorFilter[d.cmCfilter]=el.value;render();return}
   if(d.cmMfilter!==undefined){mappingFilter[d.cmMfilter]=el.value;render();return}
-  if(d.cmAction==="signout"){const b=el;b.disabled=true;logout().finally(()=>{disconnect();mode=null;booted=false;loading=false;creators=[];accounts=[];memberships=[];staff=[];audit=[];iwAccounts=[];iwAccountsError="";selected.clear();mappingPage=0;expandedCreator=null;results=null;confirmState=null;staffDir=[];staffError="";document.dispatchEvent(new Event("ccm-signedout"));render()});return}
+  if(d.cmAction==="signout"){const b=el;b.disabled=true;logout().finally(()=>{disconnect();mode=null;booted=false;loading=false;creators=[];accounts=[];memberships=[];staff=[];audit=[];iwAccounts=[];iwAccountsError="";rejections=[];rejectionsError="";selected.clear();mappingPage=0;expandedCreator=null;results=null;confirmState=null;staffDir=[];staffError="";document.dispatchEvent(new Event("ccm-signedout"));render()});return}
   if(d.cmAction==="reload"){refreshData();return}
   if(!signedIn())return;
   if(d.cmAction==="staffreload"){loadStaffDir();return}
@@ -413,15 +534,13 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   if(d.cmIw){const [action,id,ver,cr]=d.cmIw.split("|");iwCommandForm(action,id,Number(ver),cr);return}
   if(d.cmMap){tab="Account mapping";mappingFilter.q=creator(d.cmMap)?.display_name||"";render();return}
   if(d.cmAction==="prevpage"){if(mappingPage>0){mappingPage--;render()}return}
-  if(d.cmAction==="nextpage"){const rows=filterAccounts();if((mappingPage+1)*MAPPING_PAGE_SIZE<rows.length){mappingPage++;render()}return}
-  if(d.cmAction==="selectall"){filterAccounts().forEach(a=>selected.add(a.id));render();return}
+  if(d.cmAction==="nextpage"){const queues=queuesFor();const queue=QUEUE_LABELS[mappingFilter.queue]?mappingFilter.queue:"suggested";const n=queues[queue].length;if((mappingPage+1)*MAPPING_PAGE_SIZE<n){mappingPage++;render()}return}
+  if(d.cmAction==="selectall"){queuesFor().suggested.forEach(e=>selected.add(e.account.id));render();return}
   if(d.cmAction==="selectpage"){pageRowsIds().forEach(id=>selected.add(id));render();return}
   if(d.cmAction==="clearsel"){selected.clear();render();return}
   if(d.cmAction==="bulkassign"){bulkAssign();return}
   if(d.cmAction==="confirmbulk"){const target=document.querySelector('#modal select[name="target"]')?.value;applyBulk(target);return}
  });
- document.addEventListener("change",e=>{
-  if(e.target.matches("[data-cm-mapped-toggle]")){mappingFilter.includeMapped=e.target.checked;if(!mappingFilter.includeMapped)mappingFilter.mapped="unmapped";selected.clear();render()}
- });
+ document.addEventListener("change",e=>{});
  return {view,isDemo:()=>mode==="demo",exitDemo(){mode=null;render()}};
 }
