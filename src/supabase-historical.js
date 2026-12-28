@@ -57,7 +57,7 @@ export function disconnect(){token=null;uid=null;role=null}
 async function detectRole(){
  const r=await fetch(config.url+'/rest/v1/ccm_staff?select=role,enabled&user_id=eq.'+uid,{headers:{apikey:config.key,Authorization:'Bearer '+token}});
  if(!r.ok)return null;const rows=await r.json();
- for(const wanted of ['admin','management','ccm'])if(rows.some(x=>x.enabled&&x.role===wanted))return wanted;
+ for(const wanted of ['admin','management','ccm','department'])if(rows.some(x=>x.enabled&&x.role===wanted))return wanted;
  return null;
 }
 async function all(table,columns,order){
@@ -101,6 +101,61 @@ export async function restUpdate(table,id,patch){
 }
 export async function loadStaffDirectory(){
  return all('ccm_staff','user_id,role,enabled,display_name','role');
+}
+export async function ticketCreate(p){return rpc('ccm_ticket_create',{p})}
+export async function ticketCommand(p_ticket,p_expected_version,p_action,p){
+ const r=await rpc('ccm_ticket_command',{p_ticket,p_expected_version,p_action,p:p||{}});
+ return typeof r==='string'?Number(r):r;
+}
+export async function ticketPeople(p_ticket){return rpc('ccm_ticket_people',{p_ticket})}
+export async function ticketDepartmentRoster(p_department){return rpc('ccm_ticket_department_roster',{p_department})}
+export async function scanSla(){const r=await rpc('ccm_ticket_scan_sla',{});return typeof r==='string'?Number(r):r}
+export async function loadTicketMetrics(){
+ return all('ccm_ticket_metrics','*','ticket_no');
+}
+export async function loadTicketWorkload(){
+ return all('ccm_ticket_workload','*','department_id');
+}
+export async function loadTicketPortfolio(){
+ return all('ccm_ticket_portfolio','*','requester_id');
+}
+export async function loadTicketRecurring(){
+ return all('ccm_ticket_recurring','*','last_requested_at');
+}
+export async function loadTicketTemplates(){
+ return all('ccm_ticket_templates','id,department_id,code,name,required_keys,field_definitions,approval_required,enabled','department_id,code');
+}
+export async function loadDepartments(){
+ return all('ccm_departments','id,name,enabled','id');
+}
+export async function loadSlaRules(){
+ return all('ccm_ticket_sla_rules','priority,acknowledge_minutes,action_minutes,resolution_minutes,escalation_minutes,criteria,provisional,approved_at,approved_by,updated_at','priority');
+}
+export async function slaRuleUpdate(priority,patch){
+ const r=await fetch(config.url+'/rest/v1/ccm_ticket_sla_rules?priority=eq.'+encodeURIComponent(priority),{method:'PATCH',headers:headers({'Content-Type':'application/json',Prefer:'return=representation'}),body:JSON.stringify(patch)});
+ if(!r.ok){const body=await r.text();throw Error('SLA update failed ('+r.status+'). '+body.slice(0,200))}
+ const rows=await r.json();
+ if(!rows.length)throw Error('SLA update rejected by database permissions.');
+ return rows[0];
+}
+export async function loadDepartmentMembers(){
+ return all('ccm_department_members','department_id,user_id,role,enabled','department_id,user_id');
+}
+export async function departmentMemberInsert(record){
+ return restInsert('ccm_department_members',record);
+}
+export async function departmentMemberUpdate(departmentId,userId,patch){
+ const r=await fetch(config.url+'/rest/v1/ccm_department_members?department_id=eq.'+encodeURIComponent(departmentId)+'&user_id=eq.'+encodeURIComponent(userId),{method:'PATCH',headers:headers({'Content-Type':'application/json',Prefer:'return=representation'}),body:JSON.stringify(patch)});
+ if(!r.ok){const body=await r.text();throw Error('Membership update failed ('+r.status+'). '+body.slice(0,200))}
+ const rows=await r.json();
+ if(!rows.length)throw Error('Membership update rejected by database permissions.');
+ return rows[0];
+}
+export async function loadTicketNotifications(){
+ return all('ccm_ticket_notifications','id,ticket_id,recipient_id,event_id,created_at,read_at','id.desc');
+}
+export async function markNotificationRead(id){
+ return restUpdate('ccm_ticket_notifications',id,{read_at:new Date().toISOString()});
 }
 export async function loadMasterCreators(){
  return all('ccm_creators','id,display_name,fin_creator_id,infloww_creator_id,status,archived_at,created_at,updated_at','display_name');

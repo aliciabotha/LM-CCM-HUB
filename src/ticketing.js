@@ -1,0 +1,554 @@
+// Live CCM ticketing on top of authenticated RPCs and RLS views.
+// Never writes ticket tables directly; department memberships are deactivated (enabled=false), never deleted.
+import * as t from './supabase-historical.js';
+
+const esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmt=v=>v?new Date(v).toLocaleString("en-GB",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"}):"—";
+const dateKey=v=>v?new Date(v).toISOString().slice(0,10):"";
+const STATUS_LANES=["New","Acknowledged","In Progress","Waiting on Creator","Waiting on Department","Blocked","Ready for Review","Completed"];
+const PRIORITIES=["Critical","High","Normal","Low"];
+const PRIORITY_INFO={Critical:"Severe creator or revenue impact; act immediately.",High:"Time-sensitive; resolve within the day.",Normal:"Standard operational request.",Low:"Convenience request; no deadline risk."};
+const safeURL=s=>/^https?:\/\//i.test(s)?esc(s):"#";
+
+const hooks={render:null,toast:null,navigate:null};
+function R(){if(hooks.render)hooks.render()}
+function toastMsg(msg){if(hooks.toast)hooks.toast(msg);else toastFallback(msg)}
+function toastFallback(msg){let el=document.querySelector("#toast");if(el){el.textContent=msg;el.style.display="block";setTimeout(()=>el.style.display="none",3500)}}
+
+let state={
+ loaded:false,loading:false,error:null,
+ tickets:[],templates:[],departments:[],slaRules:[],members:[],staff:[],creators:[],notifications:[],portfolio:[],workload:[],recurring:[],
+ filters:{q:"",creator:"",department:"",owner:"",status:"",priority:"",overdue:false,due:""},
+ savedFilters:[],detailId:null,people:[],detailError:null,myDayScope:"My work",overviewMode:"kanban",busy:false
+};
+function perUserKey(){return "ccm-live-saved-filters-"+(t.currentUserId()||"anon")}
+function loadSavedFilters(){try{state.savedFilters=JSON.parse(localStorage.getItem(perUserKey())||"[]")}catch{state.savedFilters=[]}}
+function persistSavedFilters(){try{localStorage.setItem(perUserKey(),JSON.stringify(state.savedFilters))}catch{}}
+
+function genericError(err){
+ let m=String(err&&err.message||err||"Request failed");
+ if(/Conflict: reload/.test(m))return "Someone updated this ticket first. Reload the ticket and try again.";
+ if(/row-level security|permission denied|42501/i.test(m))return "Your role does not allow this action.";
+ return "The request could not be completed. Please try again.";
+}
+function isOverdue(tk){return Boolean(tk&&(tk.overdue||(tk.due_at&&tk.status!=="Completed"&&new Date(tk.due_at)<new Date())))}
+function isFollowUpDue(tk){return Boolean(tk.follow_up_at&&tk.status!=="Completed"&&new Date(tk.follow_up_at)<=new Date())}
+
+async function refresh(){
+ state.loading=true;state.error=null;
+ try{
+  const [tickets,templates,departments,slaRules,staff,creators,notifications,portfolio,workload,recurring]=await Promise.all([
+   t.loadTicketMetrics(),t.loadTicketTemplates(),t.loadDepartments(),t.loadSlaRules(),t.loadStaffDirectory(),t.loadMasterCreators(),t.loadTicketNotifications(),t.loadTicketPortfolio(),t.loadTicketWorkload(),t.loadTicketRecurring()
+  ]);
+  if(!Array.isArray(tickets)||!Array.isArray(templates)||!Array.isArray(departments))throw Error("Unexpected database response.");
+  state.tickets=tickets;state.templates=templates.filter(x=>x.enabled);state.departments=departments;state.slaRules=slaRules;state.staff=staff;state.creators=creators;
+  state.notifications=notifications;state.portfolio=portfolio;state.workload=workload;state.recurring=recurring;
+  try{state.members=await t.loadDepartmentMembers()}catch{state.members=[]}
+  state.loaded=true;
+ }catch(err){state.error=genericError(err)}
+ state.loading=false;
+}
+async function loadDetail(id){
+ state.detailId=id;state.detailError=null;state.people=[];
+ try{state.people=await t.ticketPeople(id)||[]}catch(err){state.detailError=genericError(err)}
+ return state.people;
+}
+function staffName(id){if(!id)return "—";const s=state.staff.find(x=>x.user_id===id);return s?(s.display_name||String(id).slice(0,8)):String(id).slice(0,8)}
+function creatorName(id){const c=state.creators.find(x=>x.id===id);return c?(c.display_name||"Creator "+String(id).slice(0,8)):String(id||"").slice(0,8)}
+function departmentName(id){const d=state.departments.find(x=>x.id===id);return d?d.name:(id||"—")}
+function myMembership(){const uid=t.currentUserId();return state.members.find(m=>m.user_id===uid&&m.enabled)}
+function canManageDepartments(){return t.currentRole()==="admin"}
+function isHod(departmentId){const m=myMembership();return Boolean(m&&m.department_id===departmentId&&m.role==="hod")}
+function isOwnerDepartment(departmentId){const m=myMembership();return Boolean(m&&m.department_id===departmentId)}
+function badge(s,kind){return '<span class="badge '+kind+'">'+esc(s)+'</span>'}
+function statusBadge(s){const kind=s==="Completed"?"green":s==="Blocked"?"red":["Ready for Review","Waiting on Creator","Waiting on Department"].includes(s)?"amber":["New"].includes(s)?"gray":"";return badge(s,kind)}
+function priorityBadge(p){return badge(p,{Critical:"red",High:"amber",Normal:"",Low:"gray"}[p]||"")}
+function overdueBadge(tk){return isOverdue(tk)?badge("Overdue","red"):""}
+
+function filtered(){
+ let q=(state.filters.q||"").toLowerCase().trim();
+ return state.tickets.filter(tk=>{
+  if(state.filters.creator&&String(tk.creator_id)!==state.filters.creator)return false;
+  if(state.filters.department&&tk.department_id!==state.filters.department)return false;
+  if(state.filters.owner&&tk.owner_id!==state.filters.owner)return false;
+  if(state.filters.status&&tk.status!==state.filters.status)return false;
+  if(state.filters.priority&&tk.priority!==state.filters.priority)return false;
+  if(state.filters.overdue&&!isOverdue(tk))return false;
+  if(state.filters.due&&!(tk.due_at&&dateKey(tk.due_at)<=state.filters.due))return false;
+  return !q||[tk.ticket_no,tk.title,tk.description,tk.creator_name,tk.request_type,departmentName(tk.department_id),staffName(tk.requester_id),staffName(tk.owner_id)].join(" ").toLowerCase().includes(q);
+ });
+}
+function detailTicket(){return state.tickets.find(x=>x.id===state.detailId)||null}
+
+function head(title,sub,actions=""){return '<div class="header"><div><h1>'+esc(title)+'</h1><p>'+esc(sub)+'</p></div><div class="actions">'+actions+'</div></div>'}
+function btn(txt,action,cls=""){return '<button class="'+cls+'" '+action+'>'+txt+'</button>'}
+const kpi=(l,v,s,i="")=>'<div class="kpi"><div class="cap">'+esc(l)+'<span>'+i+'</span></div><div class="value">'+v+'</div><small>'+esc(s)+'</small></div>';
+function table(headers,rows){return '<div class="tablewrap"><table><thead><tr>'+headers.map(x=>'<th>'+x+'</th>').join("")+'</tr></thead><tbody>'+rows.join("")+'</tbody></table>'+(!rows.length?'<div class="empty">No matching records.</div>':"")+'</div>'}
+function ticketTable(ts,title){
+ return '<div class="panel" style="padding:0;overflow:hidden"><div class="tablehead"><h2>'+esc(title)+'</h2><span class="muted">'+ts.length+' live records</span></div>'+table(
+  ["Ticket","Creator","Requesting CCM","Department / owner","Priority","Status","Due / follow-up"],
+  ts.map(tk=>'<tr data-tk="'+esc(tk.id)+'"><td><strong>'+esc(tk.title)+'</strong><small>#'+esc(tk.ticket_no)+' · '+esc(tk.request_type)+'</small></td><td>'+esc(tk.creator_name||creatorName(tk.creator_id))+'</td><td>'+esc(staffName(tk.requester_id))+'</td><td>'+esc(departmentName(tk.department_id))+'<br><small>'+esc(staffName(tk.owner_id))+'</small></td><td>'+priorityBadge(tk.priority)+'</td><td>'+statusBadge(tk.status)+(isOverdue(tk)?" "+badge("Overdue","red"):"")+'</td><td class="'+(isOverdue(tk)?"danger":"")+'">'+fmt(tk.due_at)+'<br><small>Follow-up '+fmt(tk.follow_up_at)+'</small></td></tr>')
+ )+'</div>';
+}
+function boardCard(tk){
+ return '<article class="kanban-card '+(isOverdue(tk)?"late":"")+'"><div class="kan-card-top"><small>#'+esc(tk.ticket_no)+'</small>'+priorityBadge(tk.priority)+overdueBadge(tk)+'</div><button class="kan-title" data-tk="'+esc(tk.id)+'">'+esc(tk.title)+'</button><div class="kan-creator"><span class="kan-avatar">'+esc((tk.creator_name||creatorName(tk.creator_id)).split(" ").map(n=>n[0]).slice(0,2).join(""))+'</span><strong>'+esc(tk.creator_name||creatorName(tk.creator_id))+'</strong></div><div class="kan-team">'+esc(departmentName(tk.department_id))+' · '+esc(tk.request_type)+'</div><div class="kan-owners"><div><span>CCM</span><b>'+esc(staffName(tk.requester_id))+'</b></div><div><span>Owner</span><b>'+esc(staffName(tk.owner_id))+'</b></div></div><div class="kan-dates"><div><span>Due</span><b class="'+(isOverdue(tk)?"danger":"")+'">'+fmt(tk.due_at)+'</b></div><div><span>Follow-up</span><b>'+fmt(tk.follow_up_at)+'</b></div></div><div class="kan-card-actions">'+btn("Open ticket",'data-tk="'+esc(tk.id)+'"',"small")+'</div></article>';
+}
+function boardLanes(rows){
+ return '<div class="kanban-scroll" tabindex="0" role="region" aria-label="Live kanban board"><div class="kanban-lanes">'+STATUS_LANES.map(status=>{
+  let list=rows.filter(x=>x.status===status);
+  return '<section class="kanban-lane" data-lane="'+esc(status)+'"><div class="kan-lane-head"><div><span class="lane-dot"></span><h2>'+esc(status)+'</h2><span class="lane-count">'+list.length+'</span></div></div><div class="kan-lane-cards">'+(list.length?list.map(boardCard).join(""):'<div class="kan-empty">No live tickets in this stage</div>')+'</div></section>';
+ }).join("")+'</div></div>';
+}
+function boardSummary(rows){let open=rows.filter(x=>x.status!=="Completed");return '<div class="kan-summary"><div><span>Live tickets</span><strong>'+rows.length+'</strong></div><div><span>Open</span><strong>'+open.length+'</strong></div><div><span>Overdue</span><strong class="danger">'+open.filter(isOverdue).length+'</strong></div><div><span>Ready for review</span><strong class="good">'+rows.filter(x=>x.status==="Ready for Review").length+'</strong></div></div>'}
+function filterBar(){
+ const f=state.filters;
+ const sel=(key,options,label)=>{
+  let value=f[key]||"";
+  return '<select data-tk-filter="'+key+'" aria-label="Filter by '+esc(label)+'"><option value="">All '+esc(label)+'s</option>'+options.map(o=>'<option value="'+esc(o.value)+'" '+(String(o.value)===String(value)?"selected":"")+'>'+esc(o.label)+'</option>').join("")+'</select>';
+ };
+ return '<section class="panel"><div class="kan-filters">'+
+  '<input type="search" placeholder="Search live tickets…" aria-label="Search live tickets" data-tk-filter="q" value="'+esc(f.q)+'">'+
+  sel("creator",state.creators.map(c=>({value:c.id,label:c.display_name})),"creator")+
+  sel("department",state.departments.map(d=>({value:d.id,label:d.name})),"department")+
+  sel("owner",state.staff.map(s=>({value:s.user_id,label:s.display_name||s.user_id})),"owner")+
+  sel("status",STATUS_LANES.map(s=>({value:s,label:s})),"status")+
+  sel("priority",PRIORITIES.map(p=>({value:p,label:p})),"priority")+
+  '<label class="check"><input type="checkbox" data-tk-filter="overdue" '+(f.overdue?"checked":"")+'>Overdue only</label>'+
+  '<label>Due by<input type="date" data-tk-filter="due" value="'+esc(f.due)+'"></label>'+
+  '<button class="small" data-tk-clear>Clear</button></div>'+savedViewsBar()+'</section>';
+}
+function savedViewsBar(){
+ let views=state.savedFilters;
+ return '<div class="savedviews"><small>Saved filters · only visible to your account</small>'+
+  views.map(v=>'<div class="savedview"><button data-tk-view-load="'+esc(v.id)+'">'+esc(v.name)+'</button><button data-tk-view-remove="'+esc(v.id)+'" aria-label="Remove '+esc(v.name)+'">×</button></div>').join("")+
+  btn("＋ Save current filters",'data-tk-save-view',"small")+'</div>';
+}
+function overview(){
+ if(state.loading&&!state.loaded)return head("Operations overview","Loading live tickets from the database.")+'<div class="empty">Loading live tickets…</div>';
+ if(state.error&&!state.loaded)return head("Operations overview","Live ticket data could not be loaded.",btn("Retry",'data-tk-retry',"primary"))+'<div class="empty">Could not load live tickets. '+esc(state.error)+'<br><small class="muted">No fictional data is shown instead; retry when ready.</small></div>';
+ if(!state.tickets.length)return head("Operations overview","Live CCM ticketing. Kanban, table and dashboards read the same database records.",btn("＋ New live request",'data-tk-new',"primary"))+'<div class="empty">No live tickets yet. Submitted requests appear here for every ticketing screen.<br><small class="muted">Kanban, table view and dashboards all read these same records.</small></div>';
+ let rows=filtered();
+ return head("Operations overview","Live CCM ticketing. Kanban, table and dashboards read the same database records.",btn("＋ New live request",'data-tk-new',"primary"))+
+  '<span id="tk-summary">'+boardSummary(rows)+'</span>'+filterBar()+
+  '<div class="overview-switch" role="group" aria-label="Overview layout"><button data-tk-overview="kanban" aria-pressed="'+(state.overviewMode!=="table")+'" class="'+(state.overviewMode!=="table"?"selected":"")+'">Kanban</button><button data-tk-overview="table" aria-pressed="'+(state.overviewMode==="table")+'" class="'+(state.overviewMode==="table"?"selected":"")+'">Table</button></div>'+
+  '<div id="tk-results">'+(state.overviewMode==="table"?ticketTable(rows,"Live tickets"):boardLanes(rows))+'</div>';
+}
+function ticketsPage(){
+ if(state.error&&!state.loaded)return overview();
+ if(!state.tickets.length)return head("All tickets","Every live request in one table.")+'<div class="empty">No live tickets yet.</div>';
+ return head("All tickets","Search, filter and manage live requests.",btn("＋ New live request",'data-tk-new',"primary")+btn("Paste WhatsApp",'data-tk-whatsapp'))+filterBar()+'<div id="tk-results">'+ticketTable(filtered(),"Live tickets")+'</div>';
+}
+function myTicketsPage(){
+ if(state.error&&!state.loaded)return overview();
+ const uid=t.currentUserId();
+ let mine=state.tickets.filter(tk=>tk.requester_id===uid||tk.owner_id===uid);
+ if(!mine.length)return head("My tickets","Requests you submitted or own.")+'<div class="empty">No live tickets involve your account yet.</div>';
+ return head("My tickets","Requests you submitted or own — your personal portfolio.")+'<div id="tk-results">'+ticketTable(mine,"My live tickets")+'</div>';
+}
+function approvalsPage(){
+ if(state.error&&!state.loaded)return overview();
+ let rows=state.tickets.filter(x=>x.status==="Ready for Review");
+ return head("Approvals","Department outcomes awaiting CCM verification.")+'<div id="tk-results">'+(rows.length?ticketTable(rows,"Ready for review"):'<div class="empty">No live tickets are waiting for verification.</div>')+'</div>';
+}
+function refreshResults(){
+ let el=document.getElementById("tk-results");
+ if(!el){R();return}
+ el.innerHTML=state.overviewMode==="table"?ticketTable(filtered(),"Live tickets"):boardLanes(filtered());
+ let sum=document.getElementById("tk-summary");if(sum)sum.outerHTML=boardSummary(filtered());
+}
+function myDay(){
+ if(state.error&&!state.loaded)return overview();
+ const uid=t.currentUserId();
+ let scope=state.myDayScope;
+ let scoped=state.tickets.filter(tk=>{
+  if(scope==="All tickets")return true;
+  if(scope==="My portfolio")return tk.requester_id===uid;
+  if(scope==="Assigned to me")return tk.owner_id===uid;
+  return tk.requester_id===uid||tk.owner_id===uid;
+ }).filter(tk=>tk.status!=="Completed");
+ let late=scoped.filter(isOverdue),follow=scoped.filter(isFollowUpDue),review=scoped.filter(x=>x.status==="Ready for Review"),ackLate=scoped.filter(x=>x.ack_overdue),blocked=scoped.filter(x=>["Blocked","Waiting on Creator","Waiting on Department"].includes(x.status));
+ let panel=(title,list,message)=>'<section class="panel day-panel"><div class="day-panel-title"><h2>'+esc(title)+'</h2><span class="lane-count">'+list.length+'</span></div>'+list.map(tk=>'<div class="day-task"><div class="day-task-main"><button class="ticket-title" data-tk="'+esc(tk.id)+'">'+esc(tk.title)+'</button><div class="muted">#'+esc(tk.ticket_no)+' · '+esc(tk.creator_name||creatorName(tk.creator_id))+' · '+esc(staffName(tk.owner_id))+'</div><small>'+esc(message(tk))+'</small></div><div class="day-task-end">'+priorityBadge(tk.priority)+statusBadge(tk.status)+overdueBadge(tk)+'</div></div>').join("")+(!list.length?'<p class="empty compact">Nothing to action here.</p>':"")+'</section>';
+ return head("My Day","Overdue work, follow-ups, deadlines and approvals from the live records.")+
+  '<div class="kan-scope" role="group" aria-label="Scope">'+["My work","My portfolio","Assigned to me","All tickets"].map(s=>btn(s,'data-tk-day-scope="'+s+'" aria-pressed="'+(scope===s)+'"',scope===s?"selected":"")).join("")+'</div>'+
+  '<div class="kpis">'+kpi("Overdue",late.length,"Past required deadline")+kpi("Follow-ups due",follow.length,"Due or missed")+kpi("Awaiting verification",review.length,"CCM action")+kpi("Acknowledgement overdue",ackLate.length,"SLA")+'</div>'+
+  '<div class="grid">'+panel("Overdue requests",late,tk=>"Deadline: "+fmt(tk.due_at))+panel("Follow-ups due",follow,tk=>"Follow-up: "+fmt(tk.follow_up_at))+panel("Ready for verification",review,tk=>"CCM: "+staffName(tk.requester_id))+panel("Waiting or blocked",blocked,tk=>tk.waiting_reason||"Reason not recorded")+'</div>';
+}
+function dashboards(){
+ if(state.error&&!state.loaded)return overview();
+ let a=state.tickets.filter(x=>x.status!=="Completed");
+ let maxOpen=Math.max(1,...state.workload.map(x=>x.open_count||0));
+ let pendingApprovals=state.tickets.filter(x=>x.approval_required&&x.status==="Ready for Review"&&!x.creator_approved_at);
+ return head("Dashboards","Role-based reporting drawn from the same live ticket records.")+
+  '<div class="kpis">'+kpi("Open tickets",a.length,"Across all departments")+kpi("Overdue",a.filter(isOverdue).length,"Requires follow-up")+kpi("Ready for review",a.filter(x=>x.status==="Ready for Review").length,"Awaiting CCM verification")+kpi("Completed",state.tickets.filter(x=>x.status==="Completed").length,"Verified outcomes")+'</div>'+
+  '<div class="split"><section class="panel"><h2>Department workload</h2>'+(state.workload.length?state.workload.map(w=>'<div class="barrow"><span>'+esc(departmentName(w.department_id))+'</span><div class="bar"><i style="width:'+Math.min(100,(w.open_count||0)/maxOpen*100)+'%"></i></div><strong>'+(w.open_count||0)+'</strong></div>').join(""):'<p class="muted">No live workload rows yet.</p>')+'</section>'+
+  '<section class="panel"><h2>My portfolio (CCM)</h2>'+(state.portfolio.length?state.portfolio.map(p=>'<div class="listitem"><span>'+(p.requester_id===t.currentUserId()?"<strong>You</strong>":esc(staffName(p.requester_id)))+'</span><span>'+esc(p.open_count||0)+' open · '+esc(p.overdue_count||0)+' overdue · '+esc(p.review_count||0)+' review</span></div>').join(""):'<p class="muted">No portfolio rows are visible to you yet.</p>')+'</section></div>'+
+  '<div class="split"><section class="panel"><h2>Recurring requests</h2>'+(state.recurring.length?state.recurring.map(r=>'<div class="listitem"><span>'+esc(r.creator_name||creatorName(r.creator_id))+' · '+esc(departmentName(r.department_id))+' · '+esc(r.request_type||"")+'</span>'+badge((r.times_seen||0)+'x',"amber")+'</div>').join(""):'<p class="muted">No recurring patterns detected.</p>')+'</section>'+
+  '<section class="panel"><h2>Pending approvals</h2>'+(pendingApprovals.length?pendingApprovals.map(tk=>'<div class="listitem"><button class="ticket-title" data-tk="'+esc(tk.id)+'">'+esc(tk.title)+'</button>'+statusBadge(tk.status)+'</div>').join(""):'<p class="muted">No creator approvals pending.</p>')+'</section></div>';
+}
+function runGlobalSearch(q){
+ let results=document.querySelector("#tk-global-results");if(!results)return;
+ q=q.trim().toLowerCase();
+ if(!q){results.innerHTML='<p class="muted">Type to search live tickets and creators.</p>';return}
+ let ts=state.tickets.filter(tk=>[tk.ticket_no,tk.title,tk.description,tk.creator_name,tk.request_type,departmentName(tk.department_id),staffName(tk.requester_id),staffName(tk.owner_id)].join(" ").toLowerCase().includes(q));
+ let cs=state.creators.filter(c=>(c.display_name||"").toLowerCase().includes(q));
+ results.innerHTML='<h3>Live tickets · '+ts.length+'</h3>'+ts.slice(0,15).map(tk=>'<div class="day-task"><div class="day-task-main"><button class="ticket-title" data-tk="'+esc(tk.id)+'">'+esc(tk.title)+'</button><div class="muted">#'+esc(tk.ticket_no)+' · '+esc(tk.creator_name||creatorName(tk.creator_id))+' · '+esc(departmentName(tk.department_id))+'</div></div>'+statusBadge(tk.status)+'</div>').join("")+'<h3>Creators · '+cs.length+'</h3>'+cs.slice(0,10).map(c=>'<div class="listitem"><strong>'+esc(c.display_name)+'</strong>'+btn("Open creator profile",'data-tk-creator="'+esc(c.id)+'"',"small")+'</div>').join("")+(!ts.length&&!cs.length?'<p class="muted">No results.</p>':"");
+}
+function globalSearch(){
+ return head("Global search","Search live tickets and creators across the whole workspace.")+
+  '<div class="panel"><input type="search" id="tk-global-search" placeholder="Ticket, creator, owner, type…" aria-label="Global search" style="width:100%"><div id="tk-global-results" style="margin-top:12px"><p class="muted">Type to search live tickets and creators.</p></div></div>';
+}
+function slaRulesView(){
+ return head("SLA settings","Targets in minutes. Provisional targets never apply until an administrator approves them.")+
+  '<div class="note warning" style="margin-bottom:12px">Provisional SLA targets are shown for review only. They take effect for new tickets only after an administrator explicitly approves them.</div>'+
+  '<div class="note" style="margin-bottom:12px">SLA escalation scan: '+btn("Run SLA scan now",'data-tk-scan',"small")+' <span class="muted">Creates overdue escalations for eligible tickets.</span></div>'+
+  table(["Priority","Acknowledge","Action","Resolve","Escalation","Criteria","Status",""],state.slaRules.map(r=>'<tr><td>'+priorityBadge(r.priority)+'</td><td>'+esc(r.acknowledge_minutes)+'m</td><td>'+esc(r.action_minutes)+'m</td><td>'+esc(r.resolution_minutes)+'m</td><td>'+esc(r.escalation_minutes)+'m</td><td><small>'+esc(r.criteria||"—")+'</small></td><td>'+(r.provisional?badge("Provisional — awaiting approval","amber"):badge("Approved","green"))+'</td><td>'+(t.currentRole()==="admin"?btn("Edit",'data-tk-sla-edit="'+esc(r.priority)+'"',"small")+(r.provisional?" "+btn("Approve",'data-tk-sla-approve="'+esc(r.priority)+'"',"small primary"):""):"")+'</td></tr>'));
+}
+function editSla(priority){
+ const r=state.slaRules.find(x=>x.priority===priority);if(!r)return;
+ const modal=document.querySelector("#modal");
+ modal.innerHTML='<div class="modalhead"><h2>Edit SLA targets · '+esc(priority)+'</h2><button data-act="close" aria-label="Close">×</button></div><div class="modalbody"><form id="tk-sla-form" class="fieldgrid">'+
+  [["acknowledge_minutes","Acknowledge (minutes)"],["action_minutes","Action (minutes)"],["resolution_minutes","Resolve (minutes)"],["escalation_minutes","Escalation (minutes)"]].map(([k,l])=>'<label>'+esc(l)+'<input name="'+k+'" type="number" min="1" step="1" value="'+esc(r[k])+'" required></label>').join("")+
+  '<div class="note full">Saving keeps these targets provisional. To activate them, use the separate Approve action after review. Only administrators can change SLA rules.</div></form></div><div class="modalfoot"><button data-act="close">Cancel</button><button class="primary" type="submit" form="tk-sla-form">Save as provisional</button></div>';
+ if(!modal.open)modal.showModal();
+ document.querySelector("#tk-sla-form").onsubmit=async e=>{
+  e.preventDefault();
+  const d=Object.fromEntries(new FormData(e.target));
+  try{
+   await t.slaRuleUpdate(priority,{acknowledge_minutes:+d.acknowledge_minutes,action_minutes:+d.action_minutes,resolution_minutes:+d.resolution_minutes,escalation_minutes:+d.escalation_minutes,provisional:true});
+   modal.close();await refresh();R();toastMsg("SLA targets saved as provisional.");
+  }catch(err){toastMsg(genericError(err))}
+ };
+}
+async function approveSla(priority){
+ try{
+  await t.slaRuleUpdate(priority,{provisional:false});
+  await refresh();R();toastMsg("SLA targets for "+priority+" approved and now active.");
+ }catch(err){toastMsg(genericError(err))}
+}
+function departmentsView(){
+ if(!canManageDepartments())return head("Departments","Department configuration is restricted to administrators.")+'<div class="empty">Your role does not allow department management. Contact an administrator.</div>';
+ let departments=state.departments.filter(d=>d.enabled);
+ return head("Department management","Members, heads of department and owners. Members are deactivated, never deleted.",btn("＋ Add member",'data-tk-dept-add',"primary"))+
+  '<div class="note" style="margin-bottom:12px">Removing a member switches them off (deactivate). Their history stays in the database; use Reinstate to switch them back on.</div>'+
+  (departments.length?departments.map(d=>{
+   let members=state.members.filter(m=>m.department_id===d.id);
+   if(!members.length)return '<section class="panel"><h2>'+esc(d.name)+'</h2><p class="muted">No members configured yet for this department. Add members so requests can be assigned.</p></section>';
+   return '<section class="panel"><h2>'+esc(d.name)+'</h2><div class="tablewrap"><table><thead><tr><th>Member</th><th>Role</th><th>Status</th><th></th></tr></thead><tbody>'+
+    members.map(m=>'<tr><td>'+esc(staffName(m.user_id))+'</td><td>'+esc(m.role==="hod"?"Head of department":"Member")+'</td><td>'+(m.enabled?badge("Active","green"):badge("Deactivated","gray"))+'</td><td>'+btn(m.enabled?"Deactivate":"Reinstate",'data-tk-member-toggle="'+esc(d.id)+'|'+esc(m.user_id)+'|'+(m.enabled?"0":"1")+'"',"small")+'</td></tr>').join("")+
+    '</tbody></table></div></section>';
+  }).join(""):'<p class="muted">No enabled departments found.</p>');
+}
+function addDepartmentMemberForm(){
+ const modal=document.querySelector("#modal");
+ const departments=state.departments.filter(d=>d.enabled);
+ const candidates=state.staff.filter(s=>s.enabled);
+ modal.innerHTML='<div class="modalhead"><h2>Add department member</h2><button data-act="close" aria-label="Close">×</button></div><div class="modalbody"><form id="tk-dept-form" class="fieldgrid">'+
+  '<label>Department<select name="department_id" required>'+departments.map(d=>'<option value="'+esc(d.id)+'">'+esc(d.name)+'</option>').join("")+'</select></label>'+
+  '<label>Member<select name="user_id" required>'+candidates.map(s=>'<option value="'+esc(s.user_id)+'">'+esc(s.display_name||s.user_id)+'</option>').join("")+'</select></label>'+
+  '<label>Role<select name="role" required><option value="member">Member</option><option value="hod">Head of department</option></select></label>'+
+  '<div class="note full">Members can be deactivated later without deleting their history.</div></form></div>'+
+  '<div class="modalfoot"><button data-act="close">Cancel</button><button class="primary" type="submit" form="tk-dept-form">Add member</button></div>';
+ if(!modal.open)modal.showModal();
+ document.querySelector("#tk-dept-form").onsubmit=async e=>{
+  e.preventDefault();
+  const d=Object.fromEntries(new FormData(e.target));
+  try{
+   await t.departmentMemberInsert({department_id:d.department_id,user_id:d.user_id,role:d.role,enabled:true});
+   modal.close();await refresh();R();toastMsg("Member added.");
+  }catch(err){toastMsg(genericError(err))}
+ };
+}
+async function toggleMember(departmentId,userId,enable){
+ try{
+  await t.departmentMemberUpdate(departmentId,userId,{enabled:enable==="1"});
+  await refresh();R();toastMsg(enable==="1"?"Member reinstated.":"Member deactivated. History is preserved.");
+ }catch(err){toastMsg(genericError(err))}
+}
+function notificationItem(n){
+ let tk=state.tickets.find(x=>x.id===n.ticket_id);
+ return '<div class="listitem"><div>'+(!n.read_at?'<span class="dot"></span> ':"")+'<strong>'+esc(tk?("#"+tk.ticket_no+" · "+tk.title):"Ticket update")+'</strong><br><small>'+fmt(n.created_at)+'</small></div><div class="inline">'+(tk?btn("Open",'data-tk="'+esc(n.ticket_id)+'"',"small"):"")+(!n.read_at?btn("Mark read",'data-tk-notify-read="'+esc(n.id)+'"',"small"):"")+'</div></div>';
+}
+function notificationsView(){
+ const uid=t.currentUserId();
+ let mine=state.notifications.filter(n=>n.recipient_id===uid&&!n.read_at);
+ let read=state.notifications.filter(n=>n.recipient_id===uid&&n.read_at).slice(0,30);
+ return head("Notifications","Live notifications for your account.",btn("Scan SLA escalations now",'data-tk-scan',"primary"))+
+  '<section class="panel"><h2>Unread ('+mine.length+')</h2>'+(mine.length?mine.map(notificationItem).join(""):'<p class="muted">Nothing unread.</p>')+'</section>'+
+  '<section class="panel" style="margin-top:16px"><h2>Recently read</h2>'+(read.length?read.map(notificationItem).join(""):'<p class="muted">No recently read notifications.</p>')+'</section>';
+}
+function creatorProfile(cid){
+ let ts=state.tickets.filter(x=>x.creator_id===cid);
+ let c=state.creators.find(x=>x.id===cid);
+ return head(c?(c.display_name||"Creator"):"Creator 360","Live ticket history for this creator.",btn("Back to Creators",'data-tk-back',""))+
+  '<div class="kpis">'+kpi("Open requests",ts.filter(x=>x.status!=="Completed").length,"Portfolio")+kpi("Overdue",ts.filter(isOverdue).length,"Needs attention")+kpi("Completed",ts.filter(x=>x.status==="Completed").length,"Verified")+kpi("Recurring patterns",state.recurring.filter(r=>r.creator_id===cid).length,"Detected")+'</div>'+ticketTable(ts,"Creator ticket history");
+}
+function detail(){
+ const tk=detailTicket();
+ if(!tk)return head("Ticket","This ticket is no longer visible in your view.")+'<div class="empty">Ticket not found or not permitted for your role.</div>';
+ const uid=t.currentUserId(),role=t.currentRole();
+ const isRequester=tk.requester_id===uid,isOwner=tk.owner_id===uid,hod=isHod(tk.department_id),isAdmin=role==="admin";
+ const canAction=isAdmin||isOwner||hod||isOwnerDepartment(tk.department_id);
+ const evidence=(tk.resource_links||[]).map(l=>typeof l==="string"?l:(l&&l.url)||"").filter(Boolean);
+ let body='<div class="detailtop"><div><div class="inline">'+statusBadge(tk.status)+priorityBadge(tk.priority)+overdueBadge(tk)+(tk.ack_overdue?badge("Ack overdue","red"):"")+(tk.action_overdue?badge("Action overdue","red"):"")+(tk.resolution_overdue?badge("Resolution overdue","red"):"")+(tk.follow_up_due?badge("Follow-up due","amber"):"")+'</div><h2>'+esc(tk.title)+'</h2><small>#'+esc(tk.ticket_no)+' · '+esc(tk.creator_name||creatorName(tk.creator_id))+' · '+esc(tk.request_type)+'</small></div>'+
+  btn("Open creator profile",'data-tk-creator="'+esc(tk.creator_id)+'"',"small")+'</div>';
+ body+='<div class="grid" style="margin-top:16px">'+
+  '<div class="note"><small>Requesting CCM</small><br><strong>'+esc(staffName(tk.requester_id))+'</strong></div>'+
+  '<div class="note"><small>Action owner · '+esc(departmentName(tk.department_id))+'</small><br><strong>'+esc(staffName(tk.owner_id))+'</strong></div>'+
+  '<div class="note"><small>Submitted · Deadline</small><br>'+fmt(tk.submitted_at)+' · <strong>'+fmt(tk.due_at)+'</strong></div>'+
+  '<div class="note"><small>Next follow-up</small><br><strong>'+fmt(tk.follow_up_at)+'</strong></div></div>';
+ body+='<h3>Request context</h3><p style="white-space:pre-wrap">'+esc(tk.description||"")+'</p>';
+ if(tk.template_data&&Object.keys(tk.template_data).length)body+='<h3>Template values</h3>'+Object.entries(tk.template_data).map(([k,v])=>'<div class="listitem"><small>'+esc(k)+'</small><span>'+esc(typeof v==="object"?JSON.stringify(v):String(v))+'</span></div>').join("");
+ if(evidence.length)body+='<h3>Evidence / resource links</h3><div class="taglinks">'+evidence.map(s=>/^https?:\/\//i.test(s)?'<a target="_blank" rel="noreferrer" href="'+safeURL(s)+'">'+esc(s)+'</a>':'<span>'+esc(s)+'</span>').join(" · ")+'</div>';
+ if(tk.waiting_reason)body+='<div class="note warning">Waiting / blocked reason: '+esc(tk.waiting_reason)+'</div>';
+ body+='<h3>SLA tracking</h3><div class="grid3">'+
+  '<div class="note"><small>Acknowledge</small><br><strong class="'+(tk.ack_overdue?"danger":"good")+'">'+(tk.acknowledged_at?fmt(tk.acknowledged_at):"pending")+'</strong><br><small>Due '+fmt(tk.ack_due_at)+'</small></div>'+
+  '<div class="note"><small>Action</small><br><strong class="'+(tk.action_overdue?"danger":"good")+'">'+(tk.actioned_at?fmt(tk.actioned_at):"pending")+'</strong><br><small>Due '+fmt(tk.action_due_at)+'</small></div>'+
+  '<div class="note"><small>Resolve</small><br><strong class="'+(tk.resolution_overdue?"danger":"good")+'">'+(tk.resolved_at?fmt(tk.resolved_at):"pending")+'</strong><br><small>Due '+fmt(tk.resolution_due_at)+'</small></div></div>';
+ body+='<h3>Resolution & verification</h3><p>'+esc(tk.resolution||"No resolution submitted.")+'</p><p class="muted">Measured result: '+esc(tk.result_impact||"Not recorded")+'</p>';
+ body+='<div class="inline">'+(tk.status==="Completed"?badge("Completed","green"):"")+(tk.approval_required?badge(tk.creator_approved_at?"Creator approval recorded":"Creator approval required",tk.creator_approved_at?"green":"amber"):"")+(tk.verified_at?badge("Verified "+fmt(tk.verified_at),"green"):"")+'</div>';
+ const actions=[];
+ if(canAction&&tk.status!=="Completed"){
+  if(tk.status==="New")actions.push(btn("Acknowledge",'data-tk-cmd="transition|Acknowledged"',"primary"));
+  if(["New","Acknowledged"].includes(tk.status))actions.push(btn("Start work",'data-tk-cmd="transition|In Progress"',""));
+  if(["In Progress","Waiting on Creator","Waiting on Department","Blocked"].includes(tk.status))actions.push(btn("Submit for review",'data-tk-cmd="review"',"primary"));
+  actions.push(btn("Add comment",'data-tk-cmd="comment"',""));
+  actions.push(btn("Add evidence link",'data-tk-cmd="evidence"',""));
+  if(["In Progress","Waiting on Creator","Waiting on Department","Blocked","Acknowledged"].includes(tk.status))actions.push(btn("Set follow-up",'data-tk-cmd="follow_up"',""));
+  if(["In Progress","Acknowledged"].includes(tk.status))actions.push(btn("Flag waiting / blocked",'data-tk-cmd="waitflag"',""));
+  if(isAdmin||hod)actions.push(btn("Reassign owner",'data-tk-cmd="assign"',""));
+ }
+ if(tk.status==="Ready for Review"){
+  if(tk.approval_required&&!tk.creator_approved_at&&isRequester)actions.push(btn("Record creator approval",'data-tk-cmd="creator_approval"',"primary"));
+  if(isRequester&&!isOwner){
+   actions.push(btn("Verify & close",'data-tk-cmd="verify"',"primary"));
+   actions.push(btn("Return for changes",'data-tk-cmd="return"',""));
+  }
+ }
+ if((isAdmin||isRequester)&&["New","Acknowledged"].includes(tk.status))actions.push(btn("Handover to another CCM",'data-tk-cmd="handover"',""));
+ if(actions.length)body+='<div class="actions" style="margin:16px 0">'+actions.join(" ")+'</div>';
+ if(state.detailError)body+='<div class="note warning">'+esc(state.detailError)+'</div>';
+ body+='<h3>People on this ticket</h3>'+(state.people.length?'<div class="taglinks">'+state.people.map(p=>'<span>'+esc(p.display_name||p.user_id)+' · '+esc(p.staff_role)+'</span>').join(" · ")+'</div>':'<p class="muted">No participant records returned.</p>');
+ return head("Ticket #"+tk.ticket_no,"Live record · version "+tk.version+" · every action is validated by the database.",btn("Back to overview",'data-tk-back',""))+'<section class="panel">'+body+'</section>';
+}
+function templateFieldInputs(template,values={}){
+ const defs=(template&&template.field_definitions)||[];
+ return defs.map(d=>'<label class="full">'+esc(d.label||d.key)+(d.required?" *":"")+'<input name="field_'+esc(d.key)+'" type="text" value="'+esc(values[d.key]||"")+'" '+(d.required?"required":"")+'></label>').join("");
+}
+function newTicketForm(prefill={}){
+ const modal=document.querySelector("#modal");
+ const isAdmin=t.currentRole()==="admin";
+ const creators=state.creators.filter(c=>!c.archived_at&&c.status!=="archived");
+ const departments=state.departments.filter(d=>d.enabled);
+ const myDepts=[...new Set(state.members.filter(m=>m.user_id===t.currentUserId()&&m.enabled).map(m=>m.department_id))];
+ const deptOptions=departments.filter(d=>isAdmin||myDepts.includes(d.id));
+ modal.innerHTML='<div class="modalhead"><h2>New live CCM request</h2><button data-act="close" aria-label="Close">×</button></div><div class="modalbody"><form id="tk-new-form" class="fieldgrid">'+
+  '<label>Creator / model *<select name="creator_id" required>'+creators.map(c=>'<option value="'+esc(c.id)+'">'+esc(c.display_name)+'</option>').join("")+'</select></label>'+
+  (isAdmin?'<label>On behalf of CCM (admin only)<select name="requester_id"><option value="">Myself</option>'+state.staff.filter(s=>s.enabled).map(s=>'<option value="'+esc(s.user_id)+'">'+esc(s.display_name||s.user_id)+'</option>').join("")+'</select></label>':"")+
+  '<label>Department *<select name="department_id" id="tk-new-dept" required>'+deptOptions.map(d=>'<option value="'+esc(d.id)+'">'+esc(d.name)+'</option>').join("")+'</select></label>'+
+  '<label>Request type *<select name="template_id" id="tk-new-template" required></select></label>'+
+  '<label>Priority *<select name="priority" id="tk-new-priority" required></select><small id="tk-priority-help">'+esc(PRIORITY_INFO.Normal)+'</small></label>'+
+  '<label class="full">Title *<input name="title" type="text" maxlength="150" required></label>'+
+  '<label class="full">Request description *<textarea name="description" required placeholder="Context, expected outcome and evidence"></textarea></label>'+
+  '<div id="tk-template-fields" class="full fieldgrid"></div>'+
+  '<label class="full">Evidence / resource links (one per line, http/https only)<textarea name="resource_links" placeholder="https://…"></textarea></label>'+
+  '<label>Required deadline *<input name="due_at" type="datetime-local" required></label>'+
+  '<label>Next follow-up *<input name="follow_up_at" type="datetime-local" required></label>'+
+  '<label class="check full"><input type="checkbox" name="approval_required">Creator approval required before CCM verification</label>'+
+  '<div class="note full">File attachments stay disabled pending a storage access review. Links are validated before submission. All fields are re-validated by the database.</div>'+
+  '</form></div><div class="modalfoot"><button data-act="close">Cancel</button><button class="primary" type="submit" form="tk-new-form">Submit live request</button></div>';
+ if(!modal.open)modal.showModal();
+ const f=document.querySelector("#tk-new-form");
+ const syncPriority=()=>{
+  document.querySelector("#tk-new-priority").innerHTML=PRIORITIES.map(p=>'<option value="'+p+'">'+p+'</option>').join("");
+ };
+ const syncFields=()=>{
+  const tpl=state.templates.find(x=>x.id===f.elements.template_id.value);
+  document.querySelector("#tk-template-fields").innerHTML=templateFieldInputs(tpl);
+ };
+ const syncTemplates=()=>{
+  const dept=f.elements.department_id.value;
+  const list=state.templates.filter(x=>x.department_id===dept);
+  f.elements.template_id.innerHTML=list.map(x=>'<option value="'+esc(x.id)+'">'+esc(x.name)+'</option>').join("");
+  syncFields();
+ };
+ f.elements.department_id.onchange=syncTemplates;
+ f.elements.template_id.onchange=syncFields;
+ f.elements.priority.onchange=()=>{document.querySelector("#tk-priority-help").textContent=PRIORITY_INFO[f.elements.priority.value]||""};
+ syncPriority();syncTemplates();
+ if(prefill){
+  if(prefill.creator_id)f.elements.creator_id.value=prefill.creator_id;
+  if(prefill.template_id){
+   const tpl=state.templates.find(x=>x.id===prefill.template_id);
+   if(tpl){f.elements.department_id.value=tpl.department_id;syncTemplates();f.elements.template_id.value=tpl.id;syncFields()}
+  }
+  if(prefill.title)f.elements.title.value=prefill.title;
+  if(prefill.description)f.elements.description.value=prefill.description;
+  if(prefill.priority){f.elements.priority.value=prefill.priority;document.querySelector("#tk-priority-help").textContent=PRIORITY_INFO[prefill.priority]||""}
+  if(prefill.resource_links)f.elements.resource_links.value=prefill.resource_links.join("\n");
+ }
+ f.onsubmit=async e=>{
+  e.preventDefault();
+  const d=Object.fromEntries(new FormData(e.target));
+  const links=String(d.resource_links||"").split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+  const bad=links.find(s=>!/^https?:\/\//i.test(s));
+  if(bad){toastMsg("Evidence links must start with http:// or https:// — rejected: "+bad);return}
+  const tpl=state.templates.find(x=>x.id===d.template_id);
+  const template_data={};
+  for(const def of (tpl&&tpl.field_definitions)||[]){
+   const v=String(d["field_"+def.key]??"").trim();
+   if(def.required&&!v){toastMsg("Complete template field: "+(def.label||def.key));return}
+   template_data[def.key]=v;
+  }
+  const payload={
+   creator_id:d.creator_id,department_id:d.department_id,template_id:d.template_id,
+   priority:d.priority,title:d.title.trim(),description:d.description.trim(),
+   template_data,resource_links:links,
+   due_at:d.due_at?new Date(d.due_at).toISOString():null,
+   follow_up_at:d.follow_up_at?new Date(d.follow_up_at).toISOString():null,
+   approval_required:!!d.approval_required
+  };
+  if(isAdmin&&d.requester_id)payload.requester_id=d.requester_id;
+  try{
+   const id=await t.ticketCreate(payload);
+   modal.close();await refresh();await loadDetail(id);
+   if(hooks.navigate)hooks.navigate("Ticket detail");else R();
+   toastMsg("Live request submitted.");
+  }catch(err){toastMsg(genericError(err))}
+ };
+}
+function whatsappForm(){
+ const modal=document.querySelector("#modal");
+ modal.innerHTML='<div class="modalhead"><h2>Paste WhatsApp message</h2><button data-act="close" aria-label="Close">×</button></div><div class="modalbody"><p class="muted">Paste the message; a draft is extracted for your review. Nothing is submitted until you check and confirm every field.</p><form id="tk-wa-form"><label class="full">Message<textarea name="message" required rows="6" placeholder="Paste the WhatsApp text here"></textarea></label></form></div><div class="modalfoot"><button data-act="close">Cancel</button><button class="primary" type="submit" form="tk-wa-form">Extract draft</button></div>';
+ if(!modal.open)modal.showModal();
+ document.querySelector("#tk-wa-form").onsubmit=e=>{
+  e.preventDefault();
+  const s=e.target.elements.message.value,l=s.toLowerCase();
+  const creator=state.creators.find(c=>(c.display_name||"").toLowerCase().split(" ")[0]&&l.includes((c.display_name||"").toLowerCase()));
+  const tpl=state.templates.find(x=>l.includes((x.name||"").toLowerCase()))||null;
+  const urgent=/urgent|asap|immediately|emergency/.test(l);
+  const url=(s.match(/https?:\/\/[^\s]+/)||[])[0];
+  const prefill={title:s.slice(0,80),description:s,priority:urgent?"High":"Normal",resource_links:url?[url]:[]};
+  if(creator)prefill.creator_id=creator.id;
+  if(tpl)prefill.template_id=tpl.id;
+  newTicketForm(prefill);
+  toastMsg("Draft extracted — review every field before submitting.");
+ };
+}
+async function handleCommand(action){
+ const tk=detailTicket();if(!tk)return;
+ const command=(p_action,p)=>t.ticketCommand(tk.id,tk.version,p_action,p||{});
+ try{
+  if(action==="transition|Acknowledged")await command("transition",{status:"Acknowledged"});
+  else if(action==="transition|In Progress")await command("transition",{status:"In Progress"});
+  else if(action==="review"){
+   const resolution=window.prompt("Resolution / delivered outcome (required)");if(!resolution||!resolution.trim())return;
+   const result=window.prompt("Measured result / impact (optional)")||"";
+   await command("transition",{status:"Ready for Review",resolution:resolution.trim(),result_impact:result});
+  }
+  else if(action==="comment"){
+   const body=window.prompt("Comment");if(!body||!body.trim())return;
+   await command("comment",{body:body.trim(),visibility:"internal"});
+  }
+  else if(action==="evidence"){
+   const label=window.prompt("Evidence label");if(!label)return;
+   const url=window.prompt("Evidence URL (http/https)");if(!url)return;
+   if(!/^https?:\/\//i.test(url)){toastMsg("URL must start with http:// or https://.");return}
+   await command("evidence",{label,url,visibility:"internal"});
+  }
+  else if(action==="follow_up"){
+   const when=window.prompt("Next follow-up (YYYY-MM-DD HH:MM, in the future)");if(!when)return;
+   const whenIso=new Date(when.replace(" ","T")+":00");
+   if(isNaN(whenIso)||whenIso<=new Date()){toastMsg("Follow-up must be in the future.");return}
+   await command("follow_up",{follow_up_at:whenIso.toISOString()});
+  }
+  else if(action==="waitflag"){
+   const status=window.prompt("Status to set: Waiting on Creator, Waiting on Department or Blocked");if(!status)return;
+   if(!["Waiting on Creator","Waiting on Department","Blocked"].includes(status)){toastMsg("Invalid status.");return}
+   const reason=window.prompt("Reason (required)");if(!reason||!reason.trim()){toastMsg("A reason is required.");return}
+   const when=window.prompt("Next follow-up (YYYY-MM-DD HH:MM, in the future)");
+   const whenIso=when?new Date(when.replace(" ","T")+":00"):null;
+   if(!whenIso||isNaN(whenIso)||whenIso<=new Date()){toastMsg("A future follow-up is required for waiting or blocked status.");return}
+   await command("transition",{status,reason:reason.trim(),follow_up_at:whenIso.toISOString()});
+  }
+  else if(action==="assign"){
+   const roster=await t.ticketDepartmentRoster(tk.department_id)||[];
+   if(!roster.length){toastMsg("No enabled members on this department roster yet. Configure department members first.");return}
+   const pick=window.prompt("Choose the new owner — paste a user id from this roster:\n"+roster.map(r=>staffName(r.user_id)+" ("+r.department_role+"): "+r.user_id).join("\n"));if(!pick)return;
+   await command("assign",{owner_id:pick.trim()});
+  }
+  else if(action==="creator_approval"){
+   const ev=window.prompt("Creator approval evidence (message or link)");if(!ev||!ev.trim())return;
+   await command("creator_approval",{evidence:ev.trim()});
+  }
+  else if(action==="verify"){
+   await command("verify",{confirmed:true});
+  }
+  else if(action==="return"){
+   const reason=window.prompt("Reason for returning for changes (required)");if(!reason||!reason.trim()){toastMsg("A reason is required.");return}
+   await command("return",{reason:reason.trim()});
+  }
+  else if(action==="handover"){
+   const staff=state.staff.filter(s=>s.enabled&&s.user_id!==t.currentUserId());
+   const pick=window.prompt("Hand over to — paste a user id:\n"+staff.map(s=>staffName(s.user_id)+": "+s.user_id).join("\n"));if(!pick)return;
+   const starts=window.prompt("Coverage starts (YYYY-MM-DD HH:MM)");
+   const ends=window.prompt("Coverage ends (YYYY-MM-DD HH:MM)");
+   const sIso=starts?new Date(starts.replace(" ","T")+":00"):null,eIso=ends?new Date(ends.replace(" ","T")+":00"):null;
+   if(!sIso||!eIso||isNaN(sIso)||isNaN(eIso)){toastMsg("Coverage start and end are required.");return}
+   const note=window.prompt("Handover note (optional)")||"";
+   await command("handover",{to_user_id:pick.trim(),starts_at:sIso.toISOString(),ends_at:eIso.toISOString(),note});
+  }
+  else return;
+  await refresh();await loadDetail(tk.id);R();
+ }catch(err){
+  state.detailError=genericError(err);
+  try{await refresh();await loadDetail(tk.id)}catch{}
+  R();
+ }
+}
+export function createLiveTicketing(ctx){
+ hooks.render=ctx.render||null;hooks.toast=ctx.toast||null;hooks.navigate=ctx.navigate||null;
+ async function boot(){
+  if(state.loaded||state.loading)return;
+  loadSavedFilters();
+  await refresh();
+  R();
+ }
+ return {
+  boot,ensure:boot,overview,ticketsPage,myTicketsPage,approvalsPage,myDay,dashboards,globalSearch,runGlobalSearch,slaRulesView,editSla,approveSla,
+  refreshResults,
+  setFilterQuiet:(k,v)=>{state.filters[k]=v;refreshResults()},
+  departmentsView,addDepartmentMemberForm,toggleMember,notificationsView,creatorProfile,detail,newTicketForm,whatsappForm,
+  openTicket:loadDetail,clearDetail:()=>{state.detailId=null},
+  setFilter:(k,v)=>{state.filters[k]=v;R()},
+  setOverviewMode:m=>{state.overviewMode=m;R()},
+  setDayScope:s=>{state.myDayScope=s;R()},
+  saveCurrentView(name){
+   state.savedFilters.push({id:crypto.randomUUID(),name:name.trim(),filters:{...state.filters}});
+   persistSavedFilters();R();
+  },
+  applySavedView(id){
+   const v=state.savedFilters.find(x=>x.id===id);if(!v)return;
+   state.filters={...state.filters,...v.filters};R();
+  },
+  removeSavedView(id){
+   state.savedFilters=state.savedFilters.filter(x=>x.id!==id);persistSavedFilters();R();
+  },
+  async markRead(id){try{await t.markNotificationRead(id);await refresh();R()}catch(err){toastMsg(genericError(err))}},
+  async retry(){state.loaded=false;await refresh();R()},
+  async scan(){try{const n=await t.scanSla();await refresh();R();toastMsg("SLA scan complete. Escalations created: "+(n??0))}catch(err){toastMsg(genericError(err))}},
+  handleCommand,
+  reset(){
+   state.loaded=false;state.loading=false;state.error=null;
+   state.tickets=[];state.templates=[];state.departments=[];state.slaRules=[];state.members=[];state.staff=[];state.creators=[];
+   state.notifications=[];state.portfolio=[];state.workload=[];state.recurring=[];
+   state.filters={q:"",creator:"",department:"",owner:"",status:"",priority:"",overdue:false,due:""};
+   state.savedFilters=[];state.detailId=null;state.people=[];state.detailError=null;
+  },
+  getState:()=>state
+ };
+}
+export const __test={
+ _state:state,_esc:esc,_fmt:fmt,_safeURL:safeURL,_isOverdue:isOverdue,_isFollowUpDue:isFollowUpDue,
+ _STATUS_LANES:STATUS_LANES,_PRIORITIES:PRIORITIES,_genericError:genericError,_perUserKey:perUserKey,
+ _loadSavedFilters:loadSavedFilters,_persistSavedFilters:persistSavedFilters,_filtered:()=>filtered()
+};

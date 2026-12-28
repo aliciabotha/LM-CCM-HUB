@@ -179,6 +179,92 @@ test('T17 disallowed role after invite acceptance clears session',async()=>{
  assert.equal(t.signedIn(),false);
 });
 
+// --- Phase 3 live ticketing transport tests ---
+test('T18 department role is recognized during sign-in role detection',async()=>{
+ reset();when(()=>okAuth());
+ when(()=>json(200,[{user_id:'uid-1',role:'department',enabled:true}]));
+ const t=await importTransport();
+ await t.login('d@e.f','pw');
+ assert.equal(t.currentRole(),'department');
+});
+
+test('T19 ticketCreate posts to ccm_ticket_create with jsonb payload param',async()=>{
+ reset();loginDefault();when(()=>json(200,'8f0c-uuid'));
+ const t=await importTransport();await t.login('a@b.c','pw');
+ const id=await t.ticketCreate({creator_id:'c1',priority:'High',title:'T',template_data:{issue:'x'}});
+ assert.equal(id,'8f0c-uuid');
+ assert.match(last().url,/\/rest\/v1\/rpc\/ccm_ticket_create/);
+ assert.ok(last().body&&'p' in last().body,'payload sent as single p parameter');
+ assert.equal(last().body.p.creator_id,'c1');
+});
+
+test('T20 ticketCommand sends ticket id, expected version, action and params',async()=>{
+ reset();loginDefault();when(()=>json(200,'42'));
+ const t=await importTransport();await t.login('a@b.c','pw');
+ const v=await t.ticketCommand('ticket-1',7,'transition',{status:'In Progress'});
+ assert.equal(v,42);
+ assert.match(last().url,/\/rest\/v1\/rpc\/ccm_ticket_command/);
+ assert.deepEqual(last().body,{p_ticket:'ticket-1',p_expected_version:7,p_action:'transition',p:{status:'In Progress'}});
+});
+
+test('T21 ticketPeople and department roster call the authenticated RPCs',async()=>{
+ reset();loginDefault();
+ const t=await importTransport();await t.login('a@b.c','pw');
+ when(()=>json(200,[{user_id:'u1',display_name:'A',staff_role:'ccm'}]));
+ const people=await t.ticketPeople('ticket-1');
+ assert.deepEqual(people,[{user_id:'u1',display_name:'A',staff_role:'ccm'}]);
+ assert.match(last().url,/\/rpc\/ccm_ticket_people/);
+ when(()=>json(200,[{user_id:'u2',display_name:'B',department_role:'hod'}]));
+ const roster=await t.ticketDepartmentRoster('chat');
+ assert.match(last().url,/\/rpc\/ccm_ticket_department_roster/);
+ assert.equal(roster[0].department_role,'hod');
+});
+
+test('T22 scanSla calls ccm_ticket_scan_sla and returns escalation count',async()=>{
+ reset();loginDefault();when(()=>json(200,'3'));
+ const t=await importTransport();await t.login('a@b.c','pw');
+ const n=await t.scanSla();
+ assert.equal(n,3);
+ assert.match(last().url,/\/rpc\/ccm_ticket_scan_sla/);
+});
+
+test('T23 SLA rule update patches by priority and reports permission rejection',async()=>{
+ reset();loginDefault();when(()=>json(200,[{priority:'High',provisional:false}],{'content-range':'0-0/1'}));
+ const t=await importTransport();await t.login('a@b.c','pw');
+ const row=await t.slaRuleUpdate('High',{provisional:false});
+ assert.equal(row.provisional,false);
+ assert.ok(last().url.includes('/rest/v1/ccm_ticket_sla_rules?priority=eq.High'));
+ assert.equal(last().method,'PATCH');
+ reset();loginDefault();when(()=>json(200,[],{'content-range':'*/0'}));
+ await assert.rejects(()=>t.slaRuleUpdate('High',{provisional:false}),/rejected by database permissions/);
+});
+
+test('T24 department member update patches composite key, insert uses enabled flag',async()=>{
+ reset();loginDefault();when(()=>json(200,[{department_id:'chat',user_id:'u1',enabled:false}],{'content-range':'0-0/1'}));
+ const t=await importTransport();await t.login('a@b.c','pw');
+ const row=await t.departmentMemberUpdate('chat','u1',{enabled:false});
+ assert.equal(row.enabled,false);
+ assert.ok(last().url.includes('department_id=eq.chat&user_id=eq.u1'),'targets composite key');
+ assert.equal(last().method,'PATCH');
+ when(()=>json(200,[{department_id:'chat',user_id:'u2',role:'member',enabled:true}],{'content-range':'0-0/1'}));
+ await t.departmentMemberInsert({department_id:'chat',user_id:'u2',role:'member',enabled:true});
+ assert.equal(last().method,'POST');
+ assert.match(last().url,/\/rest\/v1\/ccm_department_members/);
+});
+
+test('T25 ticketing view loaders hit the RLS-protected views',async()=>{
+ reset();loginDefault();
+ const t=await importTransport();await t.login('a@b.c','pw');
+ when(()=>json(200,[]));await t.loadTicketMetrics();
+ assert.ok(last().url.includes('/rest/v1/ccm_ticket_metrics'));
+ when(()=>json(200,[]));await t.loadTicketWorkload();
+ assert.ok(last().url.includes('/rest/v1/ccm_ticket_workload'));
+ when(()=>json(200,[]));await t.loadTicketPortfolio();
+ assert.ok(last().url.includes('/rest/v1/ccm_ticket_portfolio'));
+ when(()=>json(200,[]));await t.loadTicketRecurring();
+ assert.ok(last().url.includes('/rest/v1/ccm_ticket_recurring'));
+});
+
 let pass=0,fail=0;
 for(const r of results){
  try{await r.run();pass++;console.log('PASS '+r.name)}
