@@ -49,6 +49,32 @@ export async function staffAdmin(payload){
  if(!r.ok){throw Error((data&&data.error)||('Staff request failed ('+r.status+').'))}
  return data;
 }
+// --- Phase 6C: deployed Edge Functions (provider status / balance / collection worker) ---
+// POST + JSON; publishable key in apikey, in-memory access token as Bearer. Raw provider
+// responses and secret values are never returned to the caller surface — only parsed bodies.
+function edgeError(kind,message){return Object.assign(new Error(message),{kind})}
+function functionError(status,body){
+ if(status===401||status===403)return edgeError('denied','Permission denied. Administrator or management role required, or your session has expired — sign in again.');
+ if(status===404)return edgeError('missing','Function not deployed. Contact the administrator.');
+ return edgeError('generic',(body&&body.error)?String(body.error).slice(0,200):('Request failed ('+status+').'));
+}
+async function callFunction(slug,payload){
+ if(!token)throw edgeError('auth','Sign in first. Your session may have expired.');
+ const r=await fetch(config.url+'/functions/v1/'+slug,{method:'POST',headers:headers({'Content-Type':'application/json'}),body:JSON.stringify(payload)});
+ const text=await r.text();let body=null;try{body=text?JSON.parse(text):null}catch{}
+ if(!r.ok)throw functionError(r.status,body);
+ return body;
+}
+export function providerStatus(){
+ return callFunction('ccm-provider-status',{});
+}
+export function providerBalance(provider){
+ if(!['hikerapi','scrapecreators'].includes(provider))return Promise.reject(edgeError('generic','Unknown provider.'));
+ return callFunction('ccm-provider-balance',{provider});
+}
+export function collectionWorkerInvoke(payload){
+ return callFunction('ccm-collection-worker',payload||{});
+}
 export async function logout(){
  if(token)try{await fetch(config.url+'/auth/v1/logout',{method:'POST',headers:{apikey:config.key,Authorization:'Bearer '+token}})}catch{}
  token=null;uid=null;role=null;

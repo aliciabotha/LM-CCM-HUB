@@ -1,8 +1,9 @@
 // Phase 6B: live API Integration Centre + collection target management.
 // Reads RLS-scoped collection tables; writes only through the three authorized admin RPCs
 // (ccm_collection_config / ccm_collection_target / ccm_collection_enqueue). The worker-only
-// claim/finish RPCs are never referenced. No external provider calls, no scheduling,
-// no credentials in the browser. worker_ready is display-only and never set from here.
+// claim/finish RPCs are never referenced. Phase 6C: live provider status + admin-only balance
+// checks via the deployed Edge Functions (ccm-provider-status / ccm-provider-balance) — explicit
+// user action only, no polling, no direct provider calls, no keys in the browser.
 import * as t from './supabase-historical.js';
 
 const esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -20,9 +21,12 @@ let state={
  loaded:false,loading:false,error:null,denied:false,
  providers:[],targets:[],jobs:[],attempts:[],usage:[],accounts:[],creators:[],
  tab:"Providers",configFor:null,enrollFor:null,queueLimit:25,
- conflict:null,queueResult:null
+ conflict:null,queueResult:null,
+ // Phase 6C live edge-function state
+ liveStatus:null,liveStatusState:null,liveError:null,
+ balances:{},balanceBusy:{},balanceError:{},balanceCooldown:{}
 };
-function resetState(){state={...state,loaded:false,loading:false,error:null,denied:false,providers:[],targets:[],jobs:[],attempts:[],usage:[],conflict:null,queueResult:null}}
+function resetState(){state={...state,loaded:false,loading:false,error:null,denied:false,providers:[],targets:[],jobs:[],attempts:[],usage:[],conflict:null,queueResult:null,liveStatus:null,liveStatusState:null,liveError:null,balances:{},balanceBusy:{},balanceError:{},balanceCooldown:{}}}
 export function invalidate(){resetState()}
 export function getState(){return state}
 export function reset(){resetState()}
@@ -65,7 +69,87 @@ async function run(){
   const c=classifyError(err);
   state.error=c.message;state.denied=c.kind==="denied";
  }
- state.loading=false;R();
+ state.loading=false;
+ if(canViewLiveStatus())await loadLiveStatus();else R();
+}
+
+// --- Phase 6C: live provider status via deployed Edge Function (admin + management only) ---
+const RECHECK_SECONDS=60;
+function canViewLiveStatus(){return t.signedIn()&&['admin','management'].includes(t.currentRole())}
+export async function loadLiveStatus(){
+ if(!canViewLiveStatus())return;
+ state.liveStatusState='loading';state.liveError=null;R();
+ try{
+  const res=await t.providerStatus();
+  state.liveStatus=res||{};state.liveStatusState='ok';
+ }catch(err){
+  const c=classifyError(err);
+  state.liveStatusState='error';state.liveError=c.message;
+ }
+ R();
+}
+function credentialView(s){
+ // Distinguishes missing vs configured-unverified vs verified; verified keeps its timestamp
+ // visible but stays distinct from the CURRENT connection status.
+ if(!s)return {label:'Unknown',cls:'gray'};
+ if(s.credential_status==='verified')return {label:'Verified',cls:'green'};
+ if(s.credential_status==='configured')return {label:'Configured — not verified',cls:'amber'};
+ if(s.credential_status==='missing')return {label:'Missing credentials',cls:'red'};
+ return {label:esc(String(s.credential_status||'Unknown')),cls:'gray'};
+}
+export async function checkBalance(provider){
+ if(!isAdmin())return;
+ const last=state.balanceCooldown[provider]||0;
+ if(Date.now()-last<RECHECK_SECONDS*1000){toast('Please wait '+Math.ceil((last+RECHECK_SECONDS*1000-Date.now())/1000)+'s before checking again.');return}
+ state.balanceBusy[provider]=true;delete state.balanceError[provider];R();
+ try{
+  const res=await t.providerBalance(provider);
+  // A failed refresh never overwrites the last successful balance with zero.
+  state.balances[provider]={...(res||{}),checked_at_client:new Date().toISOString()};
+  state.balanceCooldown[provider]=Date.now();
+  if(res&&res.pilot_release_required)state.balances[provider].release_locked=true;
+ }catch(err){
+  const c=classifyError(err);
+  state.balanceError[provider]=c.message;
+  state.balanceCooldown[provider]=Date.now();
+ }
+ state.balanceBusy[provider]=false;R();
+}
+function balanceBody(provider){
+ const b=state.balances[provider];
+ if(!b)return '';
+ const cred=credentialView(b);
+ const remaining=b.remaining_units;
+ const zeroLocked=b.credential_status==='verified'&&remaining===0;
+ const headline=zeroLocked?'Connected — No credits remaining':(remaining==null?'Remaining units: Unavailable':('Remaining units: '+esc(Number(remaining).toLocaleString('en-US'))));
+ return '<div class="note"><strong>Balance result</strong><br><small>Provider account or team credits — not dedicated exclusively to this application.</small><br><strong>'+headline+'</strong>'+
+ '<div class="listitem"><small>Credential status (current connection)</small>'+badge(cred.label,cred.cls)+'</div>'+
+ '<div class="listitem"><small>Units scope</small><strong>'+esc(b.units_scope||'Unavailable')+'</strong></div>'+
+ '<div class="listitem"><small>Rate per second</small><strong>'+esc(b.rate_per_second==null?'Unavailable':String(b.rate_per_second))+'</strong></div>'+
+ '<div class="listitem"><small>Last successful check</small><strong>'+esc(fmt(b.checked_at||b.checked_at_client))+'</strong>'+(b.cached?' <span class="badge gray">Cached result</span>':' <span class="badge green">Live result</span>')+'</div>'+
+ (b.safe_error?'<div class="note warning"><strong>Provider message</strong><p>'+esc(b.safe_error)+'</p></div>':'')+
+ (b.release_locked?'<div class="note warning"><strong>Pilot release lock is active — enforced server-side.</strong><p>No collection is possible while the lock stands.</p></div>':'')+
+ '</div>';
+}
+function badge(txt,cls){return '<span class="badge '+cls+'">'+txt+'</span>'}
+function balanceHeadline(provider){
+ const b=state.balances[provider];if(!b)return 'Unavailable';
+ const remaining=b.remaining_units;
+ if(b.credential_status==='verified'&&remaining===0)return 'Connected — No credits remaining';
+ return remaining==null?'Unavailable':Number(remaining).toLocaleString('en-US')+' units';
+}
+function cannotStartReason(p){
+ const live=liveRowFor(p.provider)||{};
+ if(live.credential_status!=='verified')return 'Credentials are not verified through the secure backend yet.';
+ if(!p.worker_ready)return 'The collection worker is not installed or approved.';
+ if(!p.enabled)return 'The provider is disabled.';
+ if(state.liveStatus&&state.liveStatus.collection_released===false)return 'The pilot collection release lock is active (server-side).';
+ return null;
+}
+function liveRowFor(provider){
+ if(!state.liveStatus)return null;
+ const arr=Array.isArray(state.liveStatus)?state.liveStatus:(state.liveStatus.providers||[]);
+ return arr.find(x=>x.provider===provider)||null;
 }
 
 // --- Cost estimates: enrolled active targets x collection frequency x reserved units per call ---
@@ -330,7 +414,7 @@ function inNum(name,val,min){return '<input name="'+name+'" type="number" min="'
 
 // --- Event delegation ---
 document.addEventListener("click",e=>{
- let el=e.target.closest("[data-lc-tab],[data-lc-retry],[data-lc-config],[data-lc-toggle],[data-lc-enroll],[data-lc-target-toggle],[data-lc-queue],[data-lc-export],[data-lc-close]");
+ let el=e.target.closest("[data-lc-tab],[data-lc-retry],[data-lc-config],[data-lc-toggle],[data-lc-enroll],[data-lc-target-toggle],[data-lc-queue],[data-lc-export],[data-lc-close],[data-lc-livestatus],[data-lc-balance]");
  if(!el)return;
  const d=el.dataset;
  if(d.lcClose!==undefined){closeModal();return}
@@ -342,6 +426,8 @@ document.addEventListener("click",e=>{
  if(d.lcTargetToggle!==undefined){targetToggle(d.lcTargetToggle);return}
  if(d.lcQueue!==undefined){queueJobs();return}
  if(d.lcExport!==undefined){exportWhich(d.lcExport);return}
+ if(d.lcLivestatus!==undefined){loadLiveStatus();return}
+ if(d.lcBalance!==undefined){checkBalance(d.lcBalance);return}
 });
 document.addEventListener("change",e=>{
  if(e.target.dataset.lcPauseCreator!==undefined){
@@ -353,7 +439,7 @@ document.addEventListener("change",e=>{
 export function createCollectionLive(ctx){
  hooks.render=ctx.render||null;hooks.toast=ctx.toast||null;hooks.navigate=ctx.navigate||null;hooks.download=ctx.download||null;
  if(ctx.modal)attachModal(ctx.modal);
- return {run,centreView,targetsView,invalidate,reset,getState};
+ return {run,centreView,targetsView,invalidate,reset,loadLiveStatus,checkBalance};
 }
 export {run as ensure};
-export const __test={costEstimate,eligibilityQueue,needsReview,reviewReason,classifyError,usd,providersFor,accountEligible,state:()=>state,syncBadge,badgeForTs,STATUS_LABEL,collectionEligiblePlatforms:t.collectionEligiblePlatforms,collectionPlatformAllowed:t.collectionPlatformAllowed};
+export const __test={costEstimate,eligibilityQueue,needsReview,reviewReason,classifyError,usd,providersFor,accountEligible,state:()=>state,syncBadge,badgeForTs,STATUS_LABEL,collectionEligiblePlatforms:t.collectionEligiblePlatforms,collectionPlatformAllowed:t.collectionPlatformAllowed,credentialView,cannotStartReason,balanceHeadline,liveRowFor,RECHECK_SECONDS};
