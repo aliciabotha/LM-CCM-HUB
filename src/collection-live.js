@@ -217,11 +217,18 @@ function providersView(){
   '<div class="listitem"><small>Daily / monthly unit budgets</small><strong>'+(num(p.daily_units)||0)+' / '+(num(p.monthly_units)||0)+'</strong></div>'+
   '<div class="listitem"><small>Unit cost · daily cap · monthly cap</small><strong>'+usd(p.unit_cost_microusd)+' · '+usd(p.daily_cost_microusd)+' · '+usd(p.monthly_cost_microusd)+'</strong></div>'+
   balanceSection(p)+
-  '<div class="listitem"><small>Config version</small><strong>v'+esc(p.version)+'</strong><br><small>Updated '+esc(fmt(p.updated_at))+'</small></div>'+  (isAdmin()?btn("Configure provider",'data-lc-config="'+esc(p.provider)+'"',"small")+' '+btn(p.enabled?"Pause provider":"Enable provider",'data-lc-toggle="'+esc(p.provider)+'"',"small"):'<small class="muted">Management view is read-only.</small>')+
+  '<div class="listitem"><small>Config version</small><strong>v'+esc(p.version)+'</strong><br><small>Updated '+esc(fmt(p.updated_at))+'</small></div>'+  (isAdmin()?btn("Configure provider",'data-lc-config="'+esc(p.provider)+'"',"small")+' '+enableControl(p):'<small class="muted">Management view is read-only.</small>')+
   '</section>';
  }).join("")+'</div>'+
  '<section class="panel"><h2>Pause levels</h2><p class="muted">Collection can be paused at provider level (all targets), creator level (all of a creator\'s targets) or per account target. Pausing never deletes collected observations.</p>'+
  (isAdmin()?'<div class="inline"><label class="check">Pause all targets for creator '+creatorSelect('data-lc-pause-creator')+'</label></div>':'<small class="muted">Administrators manage pause controls.</small>')+'</section>';
+}
+// Worker readiness is read-only from the database: while the gate stands enablement is refused
+// server-side, so the button is disabled client-side too instead of sending a doomed request.
+function enableControl(p){
+ if(p.enabled)return btn("Pause provider",'data-lc-toggle="'+esc(p.provider)+'"',"small");
+ if(!p.worker_ready)return '<button class="small" disabled aria-disabled="true" title="Blocked: the collection worker is not installed or approved.">Enable provider</button><br><small class="muted">Enablement is blocked until the server-side worker is installed and approved. Use Check balance to test the connection in the meantime.</small>';
+ return btn("Enable provider",'data-lc-toggle="'+esc(p.provider)+'"',"small");
 }
 function creatorSelect(attr){
  return '<select '+attr+'><option value="">Choose creator…</option>'+state.creators.map(c=>'<option value="'+esc(c.id)+'">'+esc(c.display_name||c.id)+'</option>').join("")+'</select>';
@@ -464,4 +471,4 @@ export function createCollectionLive(ctx){
  return {run,centreView,targetsView,invalidate,reset,loadLiveStatus,checkBalance};
 }
 export {run as ensure};
-export const __test={costEstimate,eligibilityQueue,needsReview,reviewReason,classifyError,usd,providersFor,accountEligible,state:()=>state,syncBadge,badgeForTs,STATUS_LABEL,collectionEligiblePlatforms:t.collectionEligiblePlatforms,collectionPlatformAllowed:t.collectionPlatformAllowed,credentialView,cannotStartReason,balanceHeadline,liveRowFor,RECHECK_SECONDS};
+export const __test={costEstimate,eligibilityQueue,needsReview,reviewReason,classifyError,usd,providersFor,accountEligible,state:()=>state,syncBadge,badgeForTs,STATUS_LABEL,collectionEligiblePlatforms:t.collectionEligiblePlatforms,collectionPlatformAllowed:t.collectionPlatformAllowed,credentialView,cannotStartReason,balanceHeadline,liveRowFor,RECHECK_SECONDS,providersView,enableControl};

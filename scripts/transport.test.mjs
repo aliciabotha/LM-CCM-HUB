@@ -839,6 +839,17 @@ test('T82 balance checks run only on explicit admin action; management cannot in
  // verify the cooldown/busy flags exist and no automatic load occurs on module import
  assert.ok(col.__test.state().balanceBusy);
 });
+test('T83b Enable provider is visibly blocked while the worker gate stands; no doomed request is sent',async()=>{
+ const col=await importColModule();
+ col.__test.state().providers=[{provider:'hikerapi',enabled:false,worker_ready:false,version:1,daily_units:0,monthly_units:0,unit_cost_microusd:0n,daily_cost_microusd:0n,monthly_cost_microusd:0n,updated_at:null}];
+ const h=col.__test.providersView();
+ assert.ok(h.includes('disabled'),'enable button rendered disabled');
+ assert.ok(h.includes('Enable provider'),'blocked label still names the action');
+ assert.ok(!h.includes('data-lc-toggle'),'no toggle action attached while blocked');
+ const ready={...col.__test.state().providers[0],worker_ready:true};
+ assert.ok(col.__test.enableControl(ready).includes('data-lc-toggle'),'button re-arms once the worker is ready');
+});
+
 test('T83 collection worker stays UI-locked while the release flag is false',async()=>{
  const fs=await import('node:fs');
  const src=fs.readFileSync(path.resolve(root,'src','collection-live.js'),'utf8');
