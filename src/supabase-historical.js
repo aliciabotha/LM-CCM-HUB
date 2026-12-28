@@ -1,11 +1,12 @@
 // User-authenticated transport. No service role key, secret, or password persistence.
 import {config} from './supabase-config.js';
 let token=null,uid=null,role=null;
-export const configured=()=>/^https:\/\/[a-z0-9]+\.supabase\.co$/.test(config.url)&&config.key.startsWith('sb_publishable_');
+function isSafeClientKey(value){if(value.startsWith('sb_publishable_'))return true;try{const part=value.split('.')[1].replace(/-/g,'+').replace(/_/g,'/');return JSON.parse(atob(part)).role==='anon'}catch{return false}}
+export const configured=()=>/^https:\/\/[a-z0-9]+\.supabase\.co$/.test(config.url)&&isSafeClientKey(config.key);
 export const signedIn=()=>Boolean(token);
 export const currentRole=()=>role;
 export async function login(email,password){
- if(!configured())throw Error('Configure the publishable key in Bolt before connecting.');
+ if(!configured())throw Error('Configure a Supabase publishable key or anon key before connecting.');
  const r=await fetch(config.url+'/auth/v1/token?grant_type=password',{method:'POST',headers:{apikey:config.key,'Content-Type':'application/json'},body:JSON.stringify({email,password})});
  if(!r.ok)throw Error('Sign-in failed. Confirm your staging account and credentials.');const d=await r.json();token=d.access_token;
  if(!token)throw Error('No authenticated session returned.');
