@@ -77,6 +77,35 @@ export function providerBalance(provider){
 export function collectionWorkerInvoke(payload){
  return callFunction('ccm-collection-worker',payload||{});
 }
+// Phase 7A: Infloww connection + creator import preview. Administrator-only in the deployed
+// function, including status mode. Body shapes: {mode:'status'} | {mode:'test'} |
+// {mode:'preview',limit,cursor}. No secrets or raw provider responses reach the browser.
+function inflowwError(status,body){
+ const msg=body&&body.error?String(body.error):'';
+ // The server describes Infloww-side failures in the response body (its own 403 for an
+ // "IP restricted" or agency refusal is not a caller-permission problem), so body-based
+ // categories are checked BEFORE the status-based fallbacks.
+ if(/invalid|expired key|unauthorized|unauthorised/i.test(msg)&&!/agency|permission|role|session/i.test(msg))return edgeError('bad_credentials','The Infloww API key is invalid or expired. Update the server-side credential and try again.');
+ if(/missing|not configured/i.test(msg))return edgeError('missing_config','Infloww credentials are not fully configured on the server. Set the API key and Agency OID secrets.');
+ if(/ip|restricted|allowlist|allow-list/i.test(msg))return edgeError('ip_restricted','The Infloww server rejected this address (IP restriction). Confirm this server is allow-listed with Infloww.');
+ if(/agency|permission|forbidden|access/i.test(msg))return edgeError('agency','Infloww refused the request: the agency account or its permissions do not allow this action.');
+ if(/rate|429|too many/i.test(msg))return edgeError('rate_limited','Infloww rate limit reached. Wait a moment and try again.');
+ if(/unavailable|timeout|5\d\d/i.test(msg))return edgeError('unavailable','Infloww is temporarily unavailable. Try again shortly.');
+ if(status===401||status===403)return edgeError('denied','Permission denied. Administrator role required, or your session has expired — sign in again.');
+ if(status===404)return edgeError('missing','Function not deployed. Contact the administrator.');
+ return edgeError('generic',msg?msg.slice(0,200):'Infloww request failed ('+status+').');
+}
+export async function inflowwCall(mode,opts={}){
+ if(!token)throw edgeError('auth','Sign in first. Your session may have expired.');
+ const body=mode==='preview'?{mode,limit:opts.limit||25,cursor:opts.cursor||null}:{mode};
+ const r=await fetch(config.url+'/functions/v1/ccm-infloww-preview',{method:'POST',headers:headers({'Content-Type':'application/json'}),body:JSON.stringify(body)});
+ const text=await r.text();let parsed=null;try{parsed=text?JSON.parse(text):null}catch{}
+ if(!r.ok)throw inflowwError(r.status,parsed);
+ return parsed;
+}
+export function inflowwStatus(){return inflowwCall('status')}
+export function inflowwTest(){return inflowwCall('test')}
+export function inflowwPreview(limit,cursor){return inflowwCall('preview',{limit,cursor})}
 export async function logout(){
  if(token)try{await fetch(config.url+'/auth/v1/logout',{method:'POST',headers:{apikey:config.key,Authorization:'Bearer '+token}})}catch{}
  token=null;uid=null;role=null;staffName=null;staffEmail=null;

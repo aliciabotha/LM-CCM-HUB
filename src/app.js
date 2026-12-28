@@ -8,6 +8,7 @@ import {requestFields,dateKey,migrateOperations,duplicateTickets,dependencyIssue
 import {createLiveTicketing} from './ticketing.js';
 import {createLinkHealthLive} from './link-health-live.js';
 import {createCollectionLive} from './collection-live.js';
+import {createInflowwLive} from './infloww-live.js';
 import {createSocialLive} from './social-live.js';
 let db=migrateOperations(repository.load()), page=localStorage.getItem("ccm-page")||"overview", actor=localStorage.getItem("ccm-actor")||"Sarah Morgan", role=localStorage.getItem("ccm-role")||"CCM",theme=localStorage.getItem("ccm-theme")||"light", filters={},sort={key:"due",asc:true}, marketingView="Creator",marketStart="2026-12-01",marketEnd="2026-12-31",expanded=new Set(),detailId=null,creatorId=null,detailTab="Overview",bootPage=true;
 const app=document.querySelector("#app"),modal=document.querySelector("#modal"),esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])),cname=id=>db.creators.find(c=>c.id==id)?.name||"Unknown",persist=()=>{try{repository.save(db)}catch{toast("Storage limit reached. Export your data before refreshing.")}},openTickets=()=>db.tickets.filter(t=>t.status!=="Completed"),actorOptions=()=>[...ccms,...Object.values(owners),"Management","Administrator","Creator portal"],safeURL=s=>/^https?:\/\//i.test(s)?esc(s):"#";
@@ -68,6 +69,7 @@ const ROUTES={
  "integrations":{label:"Integrations",render:"integrations",roles:["*"]},
  "integration-centre":{label:"Integration Centre",render:"integrationCentre",roles:["admin","management"]},
  "collection-targets":{label:"Collection Targets",render:"collectionTargets",roles:["admin","management","ccm"]},
+ "infloww-preview":{label:"Infloww Import Preview",render:"inflowwPreview",roles:["admin"]},
  "not-found":{label:"Page not found",render:"notFound",roles:["*"]}
 };
 // Display-name identifiers from modules and older links map onto stable ids.
@@ -93,6 +95,7 @@ function navGroups(){
   if(items.length)out.push([g,items]);
  }
  if(routeAllowed("collection-targets"))out.push(["Collection",[["collection-targets",ROUTES["collection-targets"].label]]]);
+ if(routeAllowed("infloww-preview"))out.push(["Creator Management",[["infloww-preview",ROUTES["infloww-preview"].label]]]);
  return out;
 }
 const LIVE_PAGES=["live-tickets","sla-settings","department-setup","global-search","live-tickets-detail","integration-centre","collection-targets"];
@@ -107,6 +110,7 @@ function go(p){
  filters={};creatorId=null;detailId=null;
  if(signedIn()&&["link-health","tracking-links","needs-attention","link-dashboard","link-import"].includes(id))linkHealthLive.run();
  if(signedIn()&&["integration-centre","collection-targets"].includes(id))collectionLive.run();
+ if(signedIn()&&(id==="integration-centre"||id==="infloww-preview"))inflowwLive.ensure(id);
  if(signedIn()&&id==="social-intelligence")socialLive.run();
  if(LIVE_PAGES.includes(id))liveTicketing.ensure().then(()=>{if(page===id)render()});
  if(signedIn())liveTicketing.refreshNotifications().then(ch=>{if(ch&&page===id)render()});
@@ -205,6 +209,7 @@ const DISPATCH={
  integrations:()=>signedIn()?collectionLive.centreView():integrations(),
  integrationCentre:()=>signedIn()?collectionLive.centreView():integrations(),
  collectionTargets:()=>signedIn()?collectionLive.targetsView():integrations(),
+ inflowwPreview:()=>inflowwLive.previewView(),
  globalSearch:()=>liveTicketing.globalSearch(),
  notFound:()=>notFound()
 };
@@ -242,12 +247,13 @@ switch(d.ops){case"search":globalSearch();break;case"cal-prev":calendarMonth=new
 document.addEventListener("change",e=>{let d=e.target.dataset;if(d.notifyPref){db.ops.prefs[d.notifyPref]=e.target.checked;persist();toast("Notification preference saved")}if(d.subtaskToggle!==undefined){let t=db.tickets.find(t=>t.id===detailId),s=t?.subtasks[+d.subtaskToggle];if(s){s.done=e.target.checked;audit(t,(s.done?"Completed":"Reopened")+" subtask: "+s.title);if(t.status==="Ready for Review"&&!s.done)update(t,{status:"In Progress",creatorApproved:false},"Checklist reopened");persist();showTicket(t.id)}}});
 
 const historical=createHistorical({render,head,button:btn,kpi,table,getPage:()=>page,getActor:()=>actor,toast});
-document.addEventListener("ccm-signedout",()=>{historical.setSignedOut();liveTicketing.attachments().cleanup();liveTicketing.reset();linkHealthLive.reset();collectionLive.reset();socialLive.reset();if(LIVE_PAGES.includes(page)||["my-tickets","all-tickets","approvals","notifications","link-health","link-dashboard","needs-attention","link-import","link-history","link-metrics","collection-targets"].includes(page))page="overview";render()});const creatorMaster=createCreatorMaster({render,head,button:btn,kpi,table,toast,showModal,label,input,area,select,btn,modal});
+document.addEventListener("ccm-signedout",()=>{historical.setSignedOut();liveTicketing.attachments().cleanup();liveTicketing.reset();linkHealthLive.reset();collectionLive.reset();inflowwLive.reset();socialLive.reset();if(LIVE_PAGES.includes(page)||["my-tickets","all-tickets","approvals","notifications","link-health","link-dashboard","needs-attention","link-import","link-history","link-metrics","collection-targets","infloww-preview"].includes(page))page="overview";render()});const creatorMaster=createCreatorMaster({render,head,button:btn,kpi,table,toast,showModal,label,input,area,select,btn,modal});
 const socialIntelligence=createSocialIntelligence({getDb:()=>db,getActor:()=>actor,getPage:()=>page,persist,render,head,btn,kpi,table,select,label,input,area,showModal,toast,modal,download,newForm,notify,ccms,owners});
 const linkHealth=createLinkHealth({getDb:()=>db,getActor:()=>actor,getPage:()=>page,persist,render,head,btn,kpi,table,select,label,input,area,showModal,toast,modal,download,newForm,actorOptions,ccms});
 document.addEventListener("click",e=>{let x=e.target.closest("[data-si-creator]");if(x){socialIntelligence.showCreator(x.dataset.siCreator);go("Social Intelligence")}});
 const linkHealthLive=createLinkHealthLive({render,toast,navigate:go});
 const collectionLive=createCollectionLive({render,toast,navigate:go,modal,download});
+const inflowwLive=createInflowwLive({render,toast});
 const socialLive=createSocialLive({render,toast,download});
 const LH_PAGES={accounts:"link-health",links:"tracking-links",dashboard:"link-dashboard",needs:"needs-attention",import:"link-import"};
 document.addEventListener("click",e=>{

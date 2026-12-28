@@ -5,6 +5,7 @@
 // checks via the deployed Edge Functions (ccm-provider-status / ccm-provider-balance) — explicit
 // user action only, no polling, no direct provider calls, no keys in the browser.
 import * as t from './supabase-historical.js';
+import {centreCard} from './infloww-live.js';
 
 const esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const fmt=v=>v?new Date(v).toLocaleString("en-GB",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"}):"—";
@@ -189,7 +190,8 @@ export function centreView(){
   '<div class="note si-note"><strong>Testing mode · collection disabled by design</strong><span>No external provider calls are made from this application. Providers stay disabled until the server-side worker is verified, credentials are confirmed through a secure backend, and budgets are approved. Queued jobs have not collected anything.</span></div>'+
   (state.conflict?'<div class="note warning"><strong>'+esc(state.conflict)+'</strong>'+retryBtn()+'</div>':"")+
   '<div class="tabs si-tabs">'+["Providers","Job history","Attempts","Usage & budgets"].map(x=>btn(x,'data-lc-tab="'+x+'" aria-pressed="'+(state.tab===x)+'"',state.tab===x?"active":"")).join("")+'</div>'+
-  ({Providers:providersView,"Job history":jobsView,Attempts:attemptsView,"Usage & budgets":usageView}[state.tab]());
+  ({Providers:providersView,"Job history":jobsView,Attempts:attemptsView,"Usage & budgets":usageView}[state.tab]())+
+  centreCard();
 }
 function headless(title,sub){return '<div class="header"><div><h1>'+esc(title)+'</h1><p>'+esc(sub)+'</p></div><div class="actions">'+(t.signedIn()&&isAdmin()?btn("Queue jobs now",'data-lc-queue',""):"")+'</div></div>'}
 function retryBtn(){return btn("Reload",'data-lc-retry',"small")}
@@ -231,7 +233,8 @@ function providersView(){
   balanceSection(p)+
   '<div class="listitem"><small>Config version</small><strong>v'+esc(p.version)+'</strong><br><small>Updated '+esc(fmt(p.updated_at))+'</small></div>'+  (isAdmin()?btn("Configure provider",'data-lc-config="'+esc(p.provider)+'"',"small")+' '+enableControl(p):'<small class="muted">Management view is read-only.</small>')+
   '</section>';
- }).join("")+'</div>'+
+ })
+ .join("")+'</div>'+
  '<section class="panel"><h2>Pause levels</h2><p class="muted">Collection can be paused at provider level (all targets), creator level (all of a creator\'s targets) or per account target. Pausing never deletes collected observations.</p>'+
  (isAdmin()?'<div class="inline"><label class="check">Pause all targets for creator '+creatorSelect('data-lc-pause-creator')+'</label></div>':'<small class="muted">Administrators manage pause controls.</small>')+'</section>';
 }

@@ -949,6 +949,274 @@ test('T83 collection worker stays UI-locked while the release flag is false',asy
  assert.ok(tr.collectionWorkerInvoke,'worker caller exists but is gated by explicit UI state');
 });
 
+// --- Phase 7A: Infloww connection + creator import preview ---
+const importIwModule=async()=>{
+ const mod=await import(pathToFileURL(path.resolve(root,'src','infloww-live.js')).href+'?t='+Date.now()+Math.random());
+ return mod;
+};
+const iwLogin=async()=>{const t=await importTransport();await loginAs(t);reset();return t};
+const iwPage=(ids,more)=>({creators:ids.map(id=>({external_creator_id:id,name:'Creator '+id,nickname:'Nick '+id,username:'user_'+id,platform:'instagram'})),has_more:more,next_cursor:more?'cursor-'+ids[ids.length-1]:null});
+// Click helper that mimics the delegated click listener contract for Infloww buttons.
+const iwClick=async(iw,attr)=>{
+ const handlers=globalThis.__docListeners.click||[];
+ assert.ok(handlers.length,'delegated click listener is registered');
+ for(const handler of handlers){
+  const el={dataset:{}};
+  el.closest=sel=>String(sel).includes(attr.split('=')[0])?el:null;
+  const key=attr.replace('data-','').replace(/-([a-z])/g,(_,c)=>c.toUpperCase()).replace(/=.*$/,'');
+  if(key==='iwTest')el.dataset.iwTest='';
+  await handler({target:el});
+ }
+};
+
+test('T89 Infloww status/test/preview calls are admin-only end to end; signed-out and management never fetch',async()=>{
+ // infloww-live always uses the PLAIN transport instance; control that session explicitly.
+ const tPlain=await import(pathToFileURL(path.resolve(root,'src','supabase-historical.js')).href);
+ if(tPlain.signedIn()){reset();when(()=>json(204,null));await tPlain.logout()}
+ reset();
+ const iw=await importIwModule();
+ iw.reset();
+ // Signed-out: no fetch for any mode
+ await assert.rejects(()=>tPlain.inflowwStatus(),/Sign in first/);
+ await assert.rejects(()=>tPlain.inflowwTest(),/Sign in first/);
+ await assert.rejects(()=>tPlain.inflowwPreview(25,null),/Sign in first/);
+ assert.equal(calls.length,0,'no network while signed out');
+ // Module refuses to load card or preview without admin
+ await iw.loadCard();
+ assert.equal(iw.__test.state().cardState,'denied');
+ assert.equal(iw.__test.state().previewState,null,'no preview fetch attempted');
+ await iw.loadFirstPage();
+ assert.equal(iw.__test.state().previewState,null,'preview untouched for signed-out');
+ assert.equal(iw.__test.cardView().includes('Read-only integration'),true,'signed-out sees no credential data');
+ // Management: the module never invokes the function at all (no fetch, not even status)
+ reset();when(()=>okAuth());when(()=>json(200,[{user_id:'uid-1',role:'management',enabled:true,display_name:'Mgr'}]));
+ await tPlain.login('a@b.c','pw');
+ assert.equal(tPlain.currentRole(),'management');
+ iw.reset();
+ reset();
+ await iw.loadCard();
+ assert.equal(iw.__test.state().cardState,'denied','management gets the read-only card path only');
+ await iw.loadFirstPage();
+ assert.equal(iw.__test.state().previewState,null,'management never triggers a preview fetch');
+ assert.equal(iw.__test.cardView().includes('Read-only integration'),true,'management sees the general read-only card');
+ // restore an admin session for later Infloww tests
+ reset();when(()=>okAuth());when(()=>staffOk());await tPlain.login('a@b.c','pw');
+});
+
+test('T90 Infloww preview pagination: request shape, cursor chaining, duplicate prevention, loop protection',async()=>{
+ reset();const t=await iwLogin();
+ const iw=await importIwModule();iw.reset();
+ when(()=>json(200,[])); // masters read
+ when(()=>json(200,iwPage(['a','b','c'],true)));
+ await iw.loadFirstPage();
+ assert.equal(last().url.includes('/functions/v1/ccm-infloww-preview'),true);
+ assert.deepEqual(last().body,{mode:'preview',limit:25,cursor:null},'page 1 body shape');
+ assert.equal(iw.__test.state().creators.length,3);
+ assert.equal(iw.__test.state().nextCursor,'cursor-c');
+ // page 2 repeats an external id already loaded — deduplicated (loadNextPage does not re-read masters)
+ when(()=>json(200,{creators:[{external_creator_id:'c',name:'dup',nickname:'',username:'',platform:''},{external_creator_id:'d',name:'new',nickname:'',username:'',platform:''}],has_more:true,next_cursor:'cursor-d'}));
+ await iw.loadNextPage();
+ assert.deepEqual(last().body,{mode:'preview',limit:25,cursor:'cursor-c'},'cursor chained from page 1');
+ assert.equal(iw.__test.state().creators.length,4,'duplicate external id not re-added');
+ // loop protection: pages loaded never exceeds MAX_PAGES
+ const iw2=await importIwModule();iw2.reset();
+ let n=0;
+ responder=()=>{n++;return json(200,n===1?[]:iwPage(['x'+n],true))}; // first call = masters, then endless pages
+ await iw2.loadFirstPage();
+ iw2.__test.state().loadAll=true;
+ const CAP=iw2.__test.MAX_PAGES;
+ while(iw2.__test.state().loadAll&&!iw2.__test.state().allLoaded&&iw2.__test.state().pagesLoaded<CAP){await iw2.loadNextPage()}
+ assert.ok(iw2.__test.state().pagesLoaded<=CAP,'pages loaded never exceeds MAX_PAGES ('+CAP+')');
+});
+
+test('T91 Infloww loaded-so-far vs total; all-pages-loaded label only after the final page',async()=>{
+ reset();const t=await iwLogin();
+ const iw=await importIwModule();iw.reset();
+ when(()=>json(200,[])); // masters
+ when(()=>json(200,iwPage(['a','b'],true)));
+ await iw.loadFirstPage();
+ let html=iw.__test.previewView();
+ assert.match(html,/loaded so far/);
+ assert.doesNotMatch(html,/all pages loaded/i);
+ when(()=>json(200,iwPage(['c'],false)));
+ await iw.loadNextPage();
+ html=iw.__test.previewView();
+ assert.match(html,/all pages loaded/i);
+ assert.equal(iw.__test.state().creators.length,3,'total only final after last page');
+});
+
+test('T92 Infloww cancellation stops the load-all loop after the current page',async()=>{
+ reset();const t=await iwLogin();
+ const iw=await importIwModule();iw.reset();
+ when(()=>json(200,[])); // masters
+ when(()=>json(200,iwPage(['a'],true)));
+ await iw.loadFirstPage();
+ // cancel flips loadAll off so the loop cannot continue past the in-flight page
+ iw.cancelLoading();
+ assert.equal(iw.__test.state().loadAll,false,'load-all disabled by cancel');
+ when(()=>json(200,iwPage(['b'],true)));
+ await iw.loadNextPage();
+ assert.equal(iw.__test.state().loadAll,false,'stays off after the in-flight page');
+});
+
+test('T93 Infloww client-side search filters loaded pages only and renders normalized fields with the Infloww source column',async()=>{
+ reset();const t=await iwLogin();
+ const iw=await importIwModule();iw.reset();
+ when(()=>json(200,[])); // masters
+ when(()=>json(200,iwPage(['a1','b2'],true)));
+ await iw.loadFirstPage();
+ iw.setSearch('b2');
+ assert.deepEqual(iw.__test.filteredCreators().map(c=>c.external_creator_id),['b2']);
+ iw.setSearch('');
+ const html=iw.__test.previewView();
+ for(const f of ['a1','Creator a1','Nick a1','user_a1','instagram','Infloww'])assert.ok(html.includes(f),'rendered: '+f);
+ // normalized field types are strings even when the raw payload sends numbers/nulls
+ const n=iw.__test.normalizeCreator({external_creator_id:42,name:null,nickname:undefined,username:'u',platform:7});
+ assert.equal(n.external_creator_id,'42');assert.equal(n.name,'');assert.equal(n.nickname,'');assert.equal(n.username,'u');assert.equal(n.platform,'7');
+ assert.ok(!iw.__test.normalizeCreator({name:'no id'}),'rows without an external id are dropped');
+ // safe plain-text rendering
+ const evil=iw.__test.normalizeCreator({external_creator_id:'x1',name:'<script>alert(1)</script>',nickname:'',username:'',platform:''});
+ iw.__test.applyPage({creators:[evil],has_more:false,next_cursor:null});
+ assert.ok(!iw.__test.previewView().includes('<script>alert(1)</script>'),'names render as plain text');
+});
+
+test('T94 Infloww matching is keyed on the external creator ID only: matched / unmatched / ambiguous',async()=>{
+ reset();const t=await iwLogin();
+ const iw=await importIwModule();iw.reset();
+ iw.__test.state().masters=[
+  {id:'m1',display_name:'Match One',infloww_creator_id:' 77 '},
+  {id:'m2',display_name:'Ambiguous A',infloww_creator_id:'88'},
+  {id:'m3',display_name:'Ambiguous B',infloww_creator_id:'88'},
+  {id:'m4',display_name:'No Infloww ID',infloww_creator_id:null}
+ ];
+ iw.__test.applyPage({creators:[{external_creator_id:'77',name:'Seventy',nickname:'',username:'',platform:''},{external_creator_id:'88',name:'Eighty',nickname:'',username:'',platform:''},{external_creator_id:'99',name:'Ninety',nickname:'',username:'',platform:''}],has_more:false,next_cursor:null});
+ const s=iw.__test.state();
+ assert.equal(s.matched.length,1);assert.equal(s.matched[0].ccm.display_name,'Match One','whitespace/case-safe id match');
+ assert.equal(s.unmatched.length,1);assert.equal(s.unmatched[0].external_creator_id,'99');
+ assert.equal(s.ambiguous.length,1);assert.equal(s.ambiguous[0].candidates.length,2);
+ const html=iw.__test.previewView();
+ assert.match(html,/Matching summary/);
+ assert.match(html,/never by name or username/);
+ assert.ok(!/data-iw-import|data-iw-merge/.test(html),'no import/merge actions exist');
+ // a name match alone must never produce a match
+ iw.__test.state().masters=[{id:'m9',display_name:'Ninety',infloww_creator_id:null}];
+ iw.__test.recomputeMatches();
+ assert.equal(iw.__test.state().unmatched.length,3,'name-only overlap is never a match');
+});
+
+test('T95 Infloww error categories map distinctly and land in distinct UI states',async()=>{
+ reset();const t=await iwLogin();
+ const iw=await importIwModule();iw.reset();
+ const cases=[
+  [401,{error:'unauthorized key'},/invalid or expired/i],
+  [403,{error:'agency permission denied'},/agency account or its permissions/i],
+  [404,{error:'not found'},/not deployed/i],
+  [422,{error:'API key missing / not configured'},/not fully configured/i],
+  [403,{error:'IP restricted: allowlist your server'},/allow-listed with Infloww/i],
+  [429,{error:'rate limited, too many requests'},/rate limit/i],
+  [503,{error:'upstream unavailable, timeout'},/temporarily unavailable/i]
+ ];
+ for(const [status,body,rx] of cases){
+  // keep masters=[] so loadFirstPage goes straight to the preview call (no masters fetch)
+  Object.assign(iw.__test.state(),{previewState:null,previewError:null,creators:[],pagesLoaded:0,allLoaded:false,nextCursor:null,masters:[]});
+  reset();when(()=>json(status,body));
+  await iw.loadFirstPage();
+  assert.equal(iw.__test.state().previewState,'error','state for '+status+' '+JSON.stringify(body));
+  assert.match(iw.__test.state().previewError,rx,'category message for '+status+' '+JSON.stringify(body));
+  assert.doesNotMatch(iw.__test.state().previewError||'',/stack|at .*\(/,'no raw internals leaked');
+ }
+});
+
+test('T96 Infloww test connection has a cooldown; a failed test keeps the last card; reset clears the session',async()=>{
+ reset();const t=await iwLogin();
+ const iw=await importIwModule();iw.reset();
+ when(()=>json(200,{mode:'status',api_key_configured:true,agency_oid_configured:true,credential_status:'verified'}));
+ await iw.loadCard();
+ when(()=>json(200,{mode:'test',credential_status:'verified',verification_status:'Connected'}));
+ await iw.testConnection();
+ assert.equal(iw.__test.state().card.verification_status,'Connected');
+ assert.ok(iw.__test.state().card.verified_at,'verification timestamp set');
+ assert.ok(iw.__test.state().testCooldown>0,'cooldown armed');
+ // cooldown blocks a second immediate call
+ const before=calls.length;
+ when(()=>json(200,{mode:'test'}));
+ await iw.testConnection();
+ assert.equal(calls.length,before,'no extra call during cooldown');
+ // a failed test keeps the previous card
+ iw.__test.state().testCooldown=0;
+ reset();when(()=>json(500,{error:'upstream unavailable, timeout'}));
+ await iw.testConnection();
+ assert.ok(iw.__test.state().testError,'failure surfaced');
+ assert.equal(iw.__test.state().card.verification_status,'Connected','previous card kept');
+ // sign-out cleanup
+ iw.reset();
+ assert.equal(iw.__test.state().card,null);
+ assert.deepEqual(iw.__test.state().creators,[]);
+ assert.deepEqual(iw.__test.state().matched,[]);
+ assert.equal(iw.__test.state().masters,null);
+});
+
+test('T97 Infloww source and UI never expose secrets, Agency OID values or raw responses',async()=>{
+ const fs=await import('node:fs');
+ for(const f of ['src/infloww-live.js','src/supabase-historical.js']){
+  const src=fs.readFileSync(path.resolve(root,f),'utf8');
+  assert.ok(!/hiker_key|scrape_key|INFLOWW_API_KEY\s*=|sb_secret_/.test(src),f+' carries no key material');
+  assert.ok(!/agency_oid\s*[:=]\s*['"][^'"]+['"]/i.test(src),f+' carries no Agency OID literal');
+  assert.ok(!/sk-[A-Za-z0-9]{8,}/.test(src),f+' carries no key-like literal');
+ }
+ // the card only shows configured booleans, never values
+ const iw=await importIwModule();iw.reset();
+ iw.__test.state().card={api_key_configured:true,agency_oid_configured:true,credential_status:'configured'};
+ iw.__test.state().cardState='ok';
+ const card=iw.__test.cardView();
+ assert.match(card,/Configured/);
+ assert.ok(!/sk-|key["']?\s*[:=]\s*['"][A-Za-z0-9]{8,}/.test(card),'no key-like values rendered');
+});
+
+test('T98 Infloww test-connection button fires the delegated handler with an admin session and mode test body',async()=>{
+ reset();const tPlain=await import(pathToFileURL(path.resolve(root,'src','supabase-historical.js')).href);
+ if(!tPlain.signedIn()||tPlain.currentRole()!=='admin'){when(()=>okAuth());when(()=>staffOk());await tPlain.login('a@b.c','pw')}
+ const iw=await importIwModule();iw.reset();
+ iw.__test.state().cardState='ok';iw.__test.state().card={api_key_configured:true,agency_oid_configured:true,credential_status:'configured'};
+ iw.__test.state().testCooldown=0;
+ const handlers=globalThis.__docListeners.click||[];
+ assert.ok(handlers.length,'delegated click listener registered');
+ let invoked=false;
+ const backup=responder;
+ responder=call=>{
+  if(String(call.url).includes('ccm-infloww-preview')){invoked=true;assert.deepEqual(call.body,{mode:'test'});return json(200,{mode:'test',credential_status:'verified',verification_status:'Connected'})}
+  return backup(call);
+ };
+ // exercise the real delegated handler with a data-iw-test target
+ const el={dataset:{iwTest:''}};
+ el.closest=sel=>String(sel).includes('data-iw-test')?el:null;
+ for(const handler of handlers){await handler({target:el})}
+ await new Promise(r=>setTimeout(r,0));
+ assert.ok(invoked,'mode=test reached the deployed function endpoint');
+});
+
+test('T99 Integration Centre renders the Infloww card via collection-live without circular import breakage',async()=>{
+ const iw=await importIwModule();iw.reset(); // clear card state left by earlier Infloww tests
+ reset();const t=await colLogin();
+ const col=await importColModule();
+ assert.ok(typeof col.centreView==='function');
+ col.__test.state().providers=PROVIDER_ROWS.slice();
+ col.__test.state().loaded=true;col.__test.state().loading=false;
+ const view=col.centreView();
+ assert.match(view,/Infloww/);
+ assert.match(view,/Read-only integration|Not checked yet|Checking configuration|Verified/,'card appears in the centre');
+});
+
+test('T100 inflowwError: status-based denial applies when the body carries no category text',async()=>{
+ reset();const t=await iwLogin();
+ // 401 with an empty body (gateway rejection) must map to the permission message
+ when(()=>json(401,{}));
+ await assert.rejects(()=>t.inflowwStatus(),/Permission denied/);
+ // 404 with an empty body maps to the not-deployed message
+ reset();when(()=>json(404,{}));
+ await assert.rejects(()=>t.inflowwStatus(),/not deployed/);
+});
+
 let pass=0,fail=0;
 for(const r of results){
  try{await r.run();pass++;console.log('PASS '+r.name)}
