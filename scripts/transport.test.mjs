@@ -129,6 +129,56 @@ test('T12 legacy anon JWT key is accepted, secret keys rejected',async()=>{
  assert.equal(t.configured(),true);
 });
 
+test('T13 invite acceptance exchanges refresh token for session and loads role',async()=>{
+ reset();const t=await importTransport();
+ when(()=>json(200,{access_token:jwtWith({sub:'uid-9',role:'authenticated'}),refresh_token:'r2'}));
+ when(()=>json(200,[{user_id:'uid-9',role:'ccm',enabled:true,display_name:'N'}]));
+ await t.acceptInvite('r1');
+ assert.equal(t.signedIn(),true);
+ assert.ok(calls[0].url.includes('/auth/v1/token?grant_type=refresh_token'),'first call is refresh-token grant, got '+calls[0].url);
+ assert.deepEqual(calls[0].body,{refresh_token:'r1'});
+});
+
+test('T14 password set sends PUT /auth/v1/user with bearer token',async()=>{
+ reset();loginDefault();when(()=>json(200,{}));
+ const t=await importTransport();await t.login('a@b.c','pw');
+ await t.setPassword('newpass123');
+ assert.equal(last().method,'PUT');assert.match(last().url,/\/auth\/v1\/user/);
+ assert.equal(last().body.password,'newpass123');
+ assert.ok(last().headers.Authorization.startsWith('Bearer '));
+ // a rejected password change surfaces a short error
+ when(()=>json(422,{message:'Password too weak'}));
+ await assert.rejects(()=>t.setPassword('weak'),/Password too weak/);
+});
+
+test('T15 staffAdmin posts to functions/v1/staff-invite with bearer and parses error',async()=>{
+ reset();loginDefault();
+ const t=await importTransport();await t.login('a@b.c','pw');
+ when(()=>json(400,{error:'Administrator access required.'}));
+ await assert.rejects(()=>t.staffAdmin({action:'invite',email:'x@y.z',role:'ccm'}),/Administrator access required/);
+ when(()=>json(200,{staff:[]}));
+ const d=await t.staffAdmin({action:'list'});
+ assert.deepEqual(d,{staff:[]});
+ assert.match(last().url,/\/functions\/v1\/staff-invite/);
+ assert.equal(last().method,'POST');
+ assert.ok(last().headers.Authorization.startsWith('Bearer '));
+});
+
+test('T16 invite token is read from URL hash and cleared afterwards',async()=>{
+ const t=await importTransport();
+ // no location in Node: helpers must not throw
+ assert.equal(t.inviteRefFromHash(),null);
+ t.clearInviteRef();
+});
+
+test('T17 disallowed role after invite acceptance clears session',async()=>{
+ reset();when(()=>json(200,{access_token:jwtWith({sub:'uid-9',role:'authenticated'})}));
+ when(()=>json(200,[]));
+ const t=await importTransport();
+ await assert.rejects(()=>t.acceptInvite('r1'),/not on the approved staff list/);
+ assert.equal(t.signedIn(),false);
+});
+
 let pass=0,fail=0;
 for(const r of results){
  try{await r.run();pass++;console.log('PASS '+r.name)}

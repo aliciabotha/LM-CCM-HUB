@@ -1,6 +1,8 @@
 // User-authenticated transport. No service role key, secret, or password persistence.
 import {config} from './supabase-config.js';
 let token=null,uid=null,role=null;
+export function currentUserId(){return uid}
+function headers(extra={}){return {apikey:config.key,...(token?{Authorization:'Bearer '+token}:{}),...extra}}
 function isSafeClientKey(value){if(value.startsWith('sb_publishable_'))return true;try{const part=value.split('.')[1].replace(/-/g,'+').replace(/_/g,'/');return JSON.parse(atob(part)).role==='anon'}catch{return false}}
 export const configured=()=>/^https:\/\/[a-z0-9]+\.supabase\.co$/.test(config.url)&&isSafeClientKey(config.key);
 export const signedIn=()=>Boolean(token);
@@ -13,6 +15,39 @@ export async function login(email,password){
  const payload=JSON.parse(atob(d.access_token.split('.')[1].replace(/-/g,'+').replace(/_/g,'/')));
  uid=payload.sub;role=await detectRole();
  if(!role){disconnect();throw Error('Signed in, but this account is not on the approved staff list. Access denied.');}
+}
+export function inviteRefFromHash(){
+ if(typeof location==="undefined")return null;
+ const m=(location.hash||"").match(/[#&?]invite_token=([^&]+)/)||null;
+ if(m)return decodeURIComponent(m[1]);
+ if(/[?&]invite_token=/.test(location.search||"")){const q=new URLSearchParams(location.search);return q.get("invite_token")}
+ return null;
+}
+export function clearInviteRef(){
+ try{history.replaceState(null,"",location.pathname+location.search+"#invite=1")}catch{}
+}
+export async function acceptInvite(refreshToken){
+ if(!configured())throw Error('Configure a Supabase publishable key or anon key before connecting.');
+ const r=await fetch(config.url+'/auth/v1/token?grant_type=refresh_token',{method:'POST',headers:{apikey:config.key,'Content-Type':'application/json'},body:JSON.stringify({refresh_token:refreshToken})});
+ if(!r.ok)throw Error('This invitation link is invalid or has expired. Ask an administrator to resend it.');
+ const d=await r.json();token=d.access_token;
+ if(!token)throw Error('Invitation link could not be verified.');
+ const payload=JSON.parse(atob(d.access_token.split('.')[1].replace(/-/g,'+').replace(/_/g,'/')));
+ uid=payload.sub;role=await detectRole();
+ if(!role){disconnect();throw Error('This account is not on the approved staff list. Contact an administrator.')}
+}
+export async function setPassword(newPassword){
+ if(!token)throw Error('No active invitation session. Open the invitation link again.');
+ const r=await fetch(config.url+'/auth/v1/user',{method:'PUT',headers:headers({'Content-Type':'application/json'}),body:JSON.stringify({password:newPassword})});
+ if(!r.ok){const body=await r.text();throw Error(body.slice(0,200)||('Password could not be saved ('+r.status+').'))}
+ return true;
+}
+export async function staffAdmin(payload){
+ if(!token)throw Error('Sign in first.');
+ const r=await fetch(config.url+'/functions/v1/staff-invite',{method:'POST',headers:headers({'Content-Type':'application/json'}),body:JSON.stringify(payload)});
+ const body=await r.text();let data=null;try{data=body?JSON.parse(body):null}catch{}
+ if(!r.ok){throw Error((data&&data.error)||('Staff request failed ('+r.status+').'))}
+ return data;
 }
 export async function logout(){
  if(token)try{await fetch(config.url+'/auth/v1/logout',{method:'POST',headers:{apikey:config.key,Authorization:'Bearer '+token}})}catch{}

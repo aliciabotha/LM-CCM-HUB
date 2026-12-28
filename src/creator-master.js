@@ -1,4 +1,5 @@
-import {configured,signedIn,currentRole,login,logout,disconnect,loadStaffDirectory,loadMasterCreators,loadMembershipRecords,loadMappingAccounts,loadAuditEvents,restInsert,restUpdate,rpc} from './supabase-historical.js';
+import {configured,signedIn,currentRole,currentUserId,login,logout,disconnect,acceptInvite,inviteRefFromHash,clearInviteRef,setPassword,staffAdmin,loadStaffDirectory,loadMasterCreators,loadMembershipRecords,loadMappingAccounts,loadAuditEvents,restInsert,restUpdate,rpc} from './supabase-historical.js';
+import {config} from './supabase-config.js';
 /* Live Creator Master Database module. Fictional demo data lives only in the existing prototype screens and never mixes with these records. */
 const esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const fmt=v=>v==null||v===""?"—":new Date(v).toLocaleString("en-GB",{day:"2-digit",month:"short",year:"numeric",hour:"2-digit",minute:"2-digit"});
@@ -11,6 +12,10 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
  let booted=false,mode=null,staff=[],creators=[],memberships=[],accounts=[],audit=[],directoryError="",loading=false;
  let tab="Creators",creatorFilter={q:"",status:"",archive:"active"},mappingFilter={q:"",platform:"",status:"",mapped:"unmapped",includeMapped:false},selected=new Set(),confirmState=null,results=null,expandedCreator=null;
  let mappingPage=0;const MAPPING_PAGE_SIZE=100;
+ let invite=null,staffDir=[],staffError="",staffBusy=false;
+ const production=Boolean(config.production);
+ const inviteToken=inviteRefFromHash();
+ if(inviteToken){clearInviteRef();invite={status:"working"};acceptInvite(inviteToken).then(()=>{invite={status:"ready"};render()}).catch(e=>{invite={status:"error",message:e.message};render()})}
  const isAdmin=()=>currentRole()==="admin";
  const roleLabel=()=>({admin:"Administrator",management:"Management",ccm:"CCM"})[currentRole()]||"Staff";
  const creator=id=>creators.find(c=>c.id===id);
@@ -58,24 +63,30 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
  }
  function statusPill(s){const cls={active:"green",inactive:"amber",departed:"gray"}[s]||"";return '<span class="badge '+cls+'">'+esc(s)+'</span>'}
  function accPill(s){const cls={active:"green",unverified:"amber",restricted:"amber",not_working:"red",deleted:"gray"}[s]||"gray";return '<span class="badge '+cls+'">'+esc(accountStatusLabels[s]||s)+'</span>'}
+ function gate(){
+  if(invite?.status==="working")return '<div class="gate"><div class="gate-card"><div class="logo">LM</div><h1>Staff invitation</h1><p class="muted">Validating your invitation link…</p></div></div>';
+  if(invite?.status==="ready")return '<div class="gate"><div class="gate-card"><div class="logo">LM</div><h1>Set your password</h1><p class="muted">Welcome to the team. Choose a password for your staff account — there is no default password.</p><form id="gate-invite"><label>New password<input type="password" name="password" required minlength="8" autocomplete="new-password"></label><label>Confirm password<input type="password" name="confirm" required minlength="8" autocomplete="new-password"></label><div class="actions"><button class="primary" type="submit">Save and continue</button></div><p class="gate-error" data-gate-error></p></form></div></div>';
+  const notice=invite?.status==="error"?invite.message:directoryError;
+  return '<div class="gate"><div class="gate-card"><div class="logo">LM</div><h1>CCM Operations Hub</h1><p class="muted">Sign in with your approved staff account to use the live Creator Master Database. Fictional demo data is never shown or mixed with live records.</p>'+(notice?'<div class="note warning">'+esc(notice)+'</div>':"")+'<form id="gate-login"><label>Email<input type="email" name="email" required autocomplete="username"></label><label>Password<input type="password" name="password" required autocomplete="current-password"></label><div class="actions"><button class="primary" type="submit">Sign in</button></div><p class="gate-error" data-gate-error></p></form>'+(production?"":'<button class="ghost" data-gate-demo>Continue in Demo Mode (fictional data)</button>')+'</div></div>';
+ }
  function view(){
   if(!booted&&signedIn())boot();
   if(mode==="demo")return "";
-  if(!signedIn()){
-   return '<div class="gate"><div class="gate-card"><div class="logo">LM</div><h1>CCM Operations Hub</h1><p class="muted">Sign in with your approved staff account to use the live Creator Master Database. Fictional demo data is never shown or mixed with live records.</p>'+(directoryError?'<div class="note warning">'+esc(directoryError)+'</div>':"")+'<form id="gate-login"><label>Email<input type="email" name="email" required autocomplete="username"></label><label>Password<input type="password" name="password" required autocomplete="current-password"></label><div class="actions"><button class="primary" type="submit">Sign in</button></div><p class="gate-error" data-gate-error></p></form><button class="ghost" data-gate-demo>Continue in Demo Mode (fictional data)</button></div></div>';
-  }
+  if(!signedIn())return gate();
   return viewLive();
  }
  function viewLive(){
   if(loading)return head("Creator Master Database","Loading live records…")+'<div class="pane">Loading…</div>';
   if(directoryError)return head("Creator Master Database","Live data unavailable")+'<div class="note warning"><strong>Live data could not be loaded.</strong><p>'+esc(directoryError)+'</p></div><button data-cm-action="reload">Retry</button>';
   const tabs=["Creators","Account mapping","My portfolio","Audit history"].filter(t=>t!=="My portfolio"||currentRole()==="ccm");
+  if(isAdmin())tabs.push("Staff");
   if(!tabs.includes(tab))tab=tabs[0];
   let h=head("Creator Master Database","Live Supabase records · "+roleLabel()+" view",button("Sign out",'data-cm-action="signout"'));
   h+='<div class="tabs">'+tabs.map(t=>button(t,'data-cm-tab="'+t+'" aria-pressed="'+(tab===t)+'"',tab===t?"active":"")).join("")+'</div>';
   if(tab==="Creators")return h+creatorsView();
   if(tab==="Account mapping")return h+mappingView();
   if(tab==="My portfolio")return h+portfolioView();
+  if(tab==="Staff")return h+staffView();
   return h+auditView();
  }
  function creatorsView(){
@@ -122,6 +133,40 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
  }
  function auditView(){
   return head("Audit history","Database-recorded changes with actor and timestamp")+table(["When","Entity","Event","Detail"],audit.slice(0,200).map(e=>'<tr><td>'+fmt(e.occurred_at)+'</td><td>'+esc(e.entity_type||"")+'</td><td>'+esc(e.event_type)+'</td><td class="audit-detail">'+esc(JSON.stringify(e.detail||{}).slice(0,180))+'</td></tr>'));
+ }
+ async function loadStaffDir(){
+  staffBusy=true;render();
+  try{const d=await staffAdmin({action:'list',app_url:location.origin});staffDir=(d&&d.staff)||[];staffError=""}
+  catch(e){staffError=e.message||"Staff directory could not be loaded."}
+  staffBusy=false;render();
+ }
+ function staffView(){
+  if(!staffDir.length&&!staffError&&!staffBusy)loadStaffDir();
+  let h='<div class="pane"><div class="actions">'+button("Invite staff member",'data-cm-action="invite"',"primary")+button("Refresh",'data-cm-action="staffreload"')+'</div></div>';
+  h+='<div class="kpis">'+kpi("Staff members",staffDir.length,staffDir.filter(s=>s.enabled).length+" enabled")+kpi("Pending invitations",staffDir.filter(s=>s.enabled&&s.invite_status==="pending").length,"Awaiting password setup")+kpi("Revoked access",staffDir.filter(s=>!s.enabled).length,"Disabled accounts")+'</div>';
+  if(staffBusy&&!staffDir.length)return h+'<div class="pane">Loading staff directory…</div>';
+  if(staffError)return h+'<div class="note warning"><strong>Staff directory could not be loaded.</strong><p>'+esc(staffError)+'</p></div><button data-cm-action="staffreload">Retry</button>';
+  if(!staffDir.length)return h+'<div class="pane">No staff members yet. Invite the first team member.</div>';
+  return h+table(["Name","Email","Role","Status",""],staffDir.map(s=>{
+   const status=s.enabled?(s.invite_status==="pending"?'<span class="badge amber">Invite pending</span>':'<span class="badge green">Active</span>'):'<span class="badge gray">Revoked</span>';
+   const actions=s.enabled
+    ?button("Change role",'data-cm-staffrole="'+s.user_id+'"',"small")+(s.invite_status==="pending"?button("Resend invite",'data-cm-staffresend="'+esc(s.email||"")+'"',"small"):"")+(s.user_id!==currentUserId()?button("Revoke",'data-cm-staffrevoke="'+s.user_id+'"',"small"):"")
+    :button("Reinstate",'data-cm-staffreinstate="'+s.user_id+'"',"small");
+   return '<tr><td><strong>'+esc(s.display_name||"—")+'</strong></td><td>'+esc(s.email||"—")+'</td><td>'+esc(s.role)+'</td><td>'+status+'</td><td class="si-actions">'+actions+'</td></tr>';
+  }));
+ }
+ function inviteForm(){
+  openForm("Invite staff member",label("Email *",input("email","","email","required"))+label("Display name",input("display_name","","text"))+label("Role",select("role",["ccm","management","admin"],"ccm")),async d=>{
+   await staffAdmin({action:'invite',email:d.email.trim(),display_name:d.display_name.trim(),role:d.role,app_url:location.origin});
+   await loadStaffDir();toast("Invitation sent. The team member sets their own password from the email link.");
+  });
+ }
+ function staffRoleForm(userId){
+  const s=staffDir.find(x=>x.user_id===userId);if(!s)return;
+  openForm("Change role · "+(s.display_name||s.email||"staff member"),label("Role",select("role",["admin","management","ccm"],s.role)),async d=>{
+   await staffAdmin({action:'update',user_id:userId,role:d.role});
+   await loadStaffDir();toast("Role updated.");
+  });
  }
  function boot(){booted=true;loading=true;render();refreshData(true)}
  async function refreshData(showErrors){
@@ -276,6 +321,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   document.querySelector("#cm-form").onsubmit=e=>{e.preventDefault();const d=Object.fromEntries(new FormData(e.target));Promise.resolve(onSave(d)).catch(err=>toast(err.message||"Save failed."))};
  }
  document.addEventListener("submit",e=>{
+  if(e.target.id==="gate-invite"){e.preventDefault();const f=e.target,d=Object.fromEntries(new FormData(f)),err=f.querySelector("[data-gate-error]");if(d.password!==d.confirm){err.textContent="Passwords do not match.";return}err.textContent="Saving password…";setPassword(d.password).then(async()=>{invite={status:"done"};await refreshData();render()}).catch(ex=>{err.textContent=ex.message||"Password could not be saved."});return}
   if(e.target.id!=="gate-login"||mode==="demo")return;
   e.preventDefault();
   const d=new FormData(e.target),err=e.target.querySelector("[data-gate-error]");
@@ -286,7 +332,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   const demo=e.target.closest("[data-gate-demo]");
   if(demo){mode="demo";render();return}
   if(e.target.closest("[data-cm-exitdemo]")){mode=null;render();return}
-  const el=e.target.closest("[data-cm-tab],[data-cm-action],[data-cm-cfilter],[data-cm-mfilter],[data-cm-select],[data-cm-open],[data-cm-edit],[data-cm-archive],[data-cm-assign],[data-cm-editmap],[data-cm-expand],[data-cm-map],[data-cm-end],[data-cm-transfer]");
+  const el=e.target.closest("[data-cm-tab],[data-cm-action],[data-cm-cfilter],[data-cm-mfilter],[data-cm-select],[data-cm-open],[data-cm-edit],[data-cm-archive],[data-cm-assign],[data-cm-editmap],[data-cm-expand],[data-cm-map],[data-cm-end],[data-cm-transfer],[data-cm-staffresend],[data-cm-staffrevoke],[data-cm-staffreinstate],[data-cm-staffrole]");
   if(!el)return;
   const d=el.dataset;
   if(d.cmTab){tab=d.cmTab;expandedCreator=null;render();return}
@@ -295,9 +341,15 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   if(d.cmExpand){const h=creatorProfile(d.cmExpand);document.querySelector(".content").innerHTML=h;return}
   if(d.cmCfilter!==undefined){creatorFilter[d.cmCfilter]=el.value;render();return}
   if(d.cmMfilter!==undefined){mappingFilter[d.cmMfilter]=el.value;render();return}
-  if(d.cmAction==="signout"){const b=el;b.disabled=true;logout().finally(()=>{disconnect();mode=null;booted=false;loading=false;creators=[];accounts=[];memberships=[];staff=[];audit=[];selected.clear();mappingPage=0;expandedCreator=null;results=null;confirmState=null;render()});return}
+  if(d.cmAction==="signout"){const b=el;b.disabled=true;logout().finally(()=>{disconnect();mode=null;booted=false;loading=false;creators=[];accounts=[];memberships=[];staff=[];audit=[];selected.clear();mappingPage=0;expandedCreator=null;results=null;confirmState=null;staffDir=[];staffError="";document.dispatchEvent(new Event("ccm-signedout"));render()});return}
   if(d.cmAction==="reload"){refreshData();return}
   if(!signedIn())return;
+  if(d.cmAction==="staffreload"){loadStaffDir();return}
+  if(d.cmAction==="invite"){inviteForm();return}
+  if(d.cmStaffRole){staffRoleForm(d.cmStaffRole);return}
+  if(d.cmStaffResend){openForm("Resend invitation",'<div class="note">A new invitation email will be sent to <strong>'+esc(d.cmStaffResend)+'</strong>. The link lets them set their own password.</div>',async()=>{await staffAdmin({action:'resend',email:d.cmStaffResend,app_url:location.origin});await loadStaffDir();toast("Invitation resent.")});return}
+  if(d.cmStaffRevoke){const s=staffDir.find(x=>x.user_id===d.cmStaffRevoke);openForm("Revoke access",'<div class="note warning">Revoke access for <strong>'+esc(s?.display_name||s?.email||"this member")+'</strong>? They will immediately lose access to live data.</div>',async()=>{await staffAdmin({action:'revoke',user_id:d.cmStaffRevoke});await loadStaffDir();toast("Access revoked.")});return}
+  if(d.cmStaffReinstate){openForm("Reinstate staff member",label("Role",select("role",["admin","management","ccm"],(staffDir.find(x=>x.user_id===d.cmStaffReinstate)?.role)||"ccm")),async d2=>{await staffAdmin({action:'update',user_id:d.cmStaffReinstate,role:d2.role,});await staffAdmin({action:'reinstate',user_id:d.cmStaffReinstate});await loadStaffDir();toast("Access reinstated.")});return}
   if(d.cmAction==="newcreator"){creatorForm();return}
   if(d.cmEdit){creatorForm(d.cmEdit);return}
   if(d.cmArchive){archiveCreator(d.cmArchive);return}
