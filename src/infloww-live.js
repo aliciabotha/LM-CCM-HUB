@@ -24,7 +24,7 @@ let state={
  previewState:null,previewError:null,denied:false,
  creators:[],pagesLoaded:0,loadedTotal:null,allLoaded:false,nextCursor:null,
  loadingMore:false,loadAll:false,cancelRequested:false,
- search:'',matched:[],unmatched:[],ambiguous:[],masters:null,
+ search:'',reviewSearch:'',matched:[],unmatched:[],ambiguous:[],masters:null,
  stage:null,batches:[],batchesState:null,batchesError:null,iwAccounts:[],
  rows:[],reviewState:null,reviewError:null,
  selection:new Set(),draft:{action:'create',name:'',creatorId:'',reason:''},
@@ -36,7 +36,7 @@ function freshState(){
   previewState:null,previewError:null,denied:false,
   creators:[],pagesLoaded:0,loadedTotal:null,allLoaded:false,nextCursor:null,
   loadingMore:false,loadAll:false,cancelRequested:false,
-  search:'',matched:[],unmatched:[],ambiguous:[],masters:null,
+  search:'',reviewSearch:'',matched:[],unmatched:[],ambiguous:[],masters:null,
   stage:null,batches:[],batchesState:null,batchesError:null,iwAccounts:[],
   rows:[],reviewState:null,reviewError:null,
   selection:new Set(),draft:{action:'create',name:'',creatorId:'',reason:''},
@@ -178,6 +178,7 @@ function stageView(){
 }
 function stageActiveView(){
  const s=state.stage;
+ const nextToFetch=s.status!=='ready'?s.page:null;
  let h='<section class="panel"><h2>Import staging · batch in progress</h2>';
  h+='<div class="kpis" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr))">'+
   kpiBox('Batch',s.batchId.slice(0,8)+'…')+
@@ -185,12 +186,13 @@ function stageActiveView(){
   kpiBox('Pages staged',String(s.pagesFetched))+
   kpiBox('Accounts staged',String(s.rowsStaged))+'</div>';
  if(s.error)h+='<div class="note warning"><strong>Staging stopped with an error.</strong><p>'+esc(s.error)+'</p></div>';
+ if(s.conflict)h+='<div class="note warning"><strong>Staging conflict (page_conflict).</strong> The server reports different progress for this batch. Its state has been reloaded — page '+esc(String(s.page))+' with the server cursor is next. Nothing was duplicated.</div><div class="inline" style="margin:10px 0"><button class="primary" data-iw-stage-resume>Resume staging</button></div>';
  if(s.status!=='ready'){
   h+='<div class="inline" style="margin:10px 0">'+
-  '<button class="primary" data-iw-stage-next '+(s.running?'disabled':'')+'>'+(s.running?'Staging page '+(s.pagesFetched+1)+'…':'Stage next page')+'</button>'+
-  '<button data-iw-stage-all '+(s.running?'disabled':'')+'>'+(s.auto?'Staging all remaining pages…':'Stage all remaining pages')+'</button>'+
+  (s.conflict?'':'<button class="primary" data-iw-stage-next '+(s.running?'disabled':'')+'>'+(s.running?'Staging page '+esc(String(nextToFetch))+'…':'Stage next page'+(nextToFetch?' ('+esc(String(nextToFetch))+')':''))+'</button>')+
+  (s.conflict?'':'<button data-iw-stage-all '+(s.running?'disabled':'')+'>'+(s.auto?'Staging all remaining pages…':'Stage all remaining pages')+'</button>')+
   '<button class="small" data-iw-stage-cancel '+(s.running?'':'disabled')+'>Cancel staging</button>'+
-  '<small class="muted">Page '+(s.pagesFetched+1)+' · batch is preserved if you stop now and can be resumed later.</small></div>';
+  '<small class="muted">Next page to fetch: '+esc(String(nextToFetch||'—'))+' · batch is preserved if you stop now and can be resumed later.</small></div>';
  }else{
   h+='<div class="note"><strong>Batch ready.</strong> '+esc(String(s.rowsStaged))+' account(s) staged. The review section below is open — decide every account explicitly before anything is imported.</div>';
   h+='<div class="inline" style="margin:10px 0"><button class="small" data-iw-review-open>Reload review data</button></div>';
@@ -212,7 +214,7 @@ function classifyRow(row){
 function pendingRows(){return state.rows.filter(r=>r.status==='pending')}
 function rowLabel(r){return r.source_name||r.source_nickname||r.source_username||r.external_account_id}
 function rowFilter(){
- const q=state.search.trim().toLowerCase();
+ const q=state.reviewSearch.trim().toLowerCase();
  return pendingRows().filter(r=>!q||[r.external_account_id,r.source_name,r.source_nickname,r.source_username].join(' ').toLowerCase().includes(q));
 }
 function suggestions(){
@@ -251,13 +253,14 @@ function suggestionsView(){
 }
 function pendingTable(pending){
  if(!pending.length)return '<p class="muted">No accounts are awaiting a decision in this batch.</p>';
+ const filterBox='<div class="kan-filters" style="grid-template-columns:minmax(200px,1fr) auto;align-items:end"><label>Search staged accounts <input type="search" data-iw-review-search value="'+esc(state.reviewSearch)+'" placeholder="Name, nickname, username or external ID"></label><span class="muted">'+rowFilter().length+' of '+pending.length+' staged account(s) shown</span></div>';
  const rows=rowFilter().map(r=>{
   const c=classifyRow(r),selected=state.selection.has(r.id);
   const flag=c.kind==='already-linked'?'<span class="badge green">Already linked</span>':c.kind==='conflicting'?'<span class="badge red">Conflicting identity</span>':c.kind==='duplicate-name'?'<span class="badge amber">Possible duplicate creator</span>':'<span class="badge gray">New account</span>';
   const detail=c.kind==='already-linked'?'<br><small>Linked to: '+esc(creatorName(c.account.creator_id))+'</small>':c.kind==='conflicting'?'<br><small>Legacy Infloww ID on: '+c.legacy.map(m=>esc(m.display_name)).join(', ')+'</small>':'';
   return '<tr><td><input type="checkbox" data-iw-select="'+esc(r.id)+'" '+(selected?'checked':'')+(state.selection.size>=GROUP_MAX&&!selected?' disabled':'')+' aria-label="Select '+esc(r.external_account_id)+'"></td><td><small>'+esc(r.external_account_id)+'</small></td><td>'+esc(rowLabel(r))+'<br><small>'+esc(r.source_username||'—')+'</small></td><td>'+flag+detail+'</td><td><small>'+esc(fmt(r.fetched_at))+'</small>'+(c.kind==='already-linked'&&r.fetched_at>c.account.last_verified_at?'<br><button class="small" data-iw-refresh="'+esc(r.id)+'">Refresh linked account</button>':'')+'</td></tr>';
  });
- return '<div class="inline" style="margin:10px 0"><button class="small" data-iw-selall>Select all filtered</button><button class="small" data-iw-selclear>Clear selection</button><small class="muted">'+state.selection.size+' selected · maximum '+GROUP_MAX+' per group · approval is atomic: one failure changes nothing.</small></div>'+
+ return filterBox+'<div class="inline" style="margin:10px 0"><button class="small" data-iw-selall>Select all filtered</button><button class="small" data-iw-selclear>Clear selection</button><small class="muted">'+state.selection.size+' selected · maximum '+GROUP_MAX+' per group · approval is atomic: one failure changes nothing.</small></div>'+
   tableWrap(["","External ID","Name / username","Status","Fetched"],rows);
 }
 function creatorName(id){const m=(state.masters||[]).find(x=>x.id===id);return m?m.display_name||m.id:id||'—'}
@@ -302,60 +305,121 @@ function summaryPanel(){
 }
 
 // --- 7B: staging actions ---
+// The server owns the pagination: every call sends exactly the stored next page pointer
+// and the opaque cursor string untouched. Progress counts come from the batch's actual
+// rows in the database (read with full pagination), never from the response body — the
+// staging function returns only next_page/next_cursor/status/has_more.
+function newStage(batchId,page,cursor,status){
+ return {batchId,page:page??1,cursor:cursor==null?null:String(cursor),status:status||'collecting',pagesFetched:0,rowsStaged:0,running:false,auto:false,cancelRequested:false,conflict:false,error:null};
+}
+async function countBatchRows(batchId){
+ // loadInflowwRows pages through the full result set server-side (chunks of 1000), so
+ // batches larger than one standard page are counted exactly, not capped at the first page.
+ try{return (await t.loadInflowwRows(batchId)).length}
+ catch(err){return null}
+}
 export async function startBatch(){
  if(!isAdmin())return;
- state.stage={batchId:uuid(),page:0,cursor:null,status:'collecting',pagesFetched:0,rowsStaged:0,running:false,auto:false,cancelRequested:false,error:null};
+ if(state.stage&&state.stage.running)return;
+ state.stage=newStage(uuid(),1,null,'collecting');
  R();
  await stageNextPage();
 }
 export async function stageNextPage(){
- if(!isAdmin()||!state.stage||state.stage.running||state.stage.status==='ready')return;
+ if(!isAdmin()||!state.stage||state.stage.running||state.stage.status==='ready'||state.stage.conflict)return;
  const s=state.stage;
  s.running=true;s.error=null;R();
  try{
-  const res=await t.inflowwStage(s.batchId,s.page+1,s.cursor,PAGE_SIZE)||{};
+  // Exact server pointers: the page is sent as stored, the cursor as the untouched string.
+  const res=await t.inflowwStage(s.batchId,s.page,s.cursor,PAGE_SIZE)||{};
   applyStagePage(res);
+  const counted=await countBatchRows(s.batchId);
+  if(counted!=null)s.rowsStaged=counted;
  }catch(err){
   s.error=err.message||'Staging failed.';s.auto=false;
+  if(/page_conflict|page conflict/i.test(s.error)){
+   s.conflict=true;s.error='The server reports different progress for this batch (page_conflict). Reload the batch state and resume safely.';
+   await reloadStageState();
+   s.running=false;R();return;
+  }
  }
  s.running=false;
  if(s.cancelRequested){s.cancelRequested=false;s.auto=false;R();return}
- if(s.status==='ready'){R();await openReview();return}
+ if(s.status==='ready'){s.auto=false;R();await finishAndOpenReview();return}
  R();
- if(s.auto&&s.status!=='ready'&&s.pagesFetched<MAX_PAGES)await stageNextPage();
+ if(s.auto&&s.status!=='ready'&&!s.conflict&&s.pagesFetched<MAX_PAGES)await stageNextPage();
  else if(s.pagesFetched>=MAX_PAGES){s.auto=false;toast('Page safety cap reached; staging paused. Resume when ready.')}
 }
 function applyStagePage(res){
  const s=state.stage;
- s.page=res.next_page??(s.page+1);
- s.cursor=res.next_cursor??null;
+ // Trust the server pointers exactly: next_page is stored as the next page to request
+ // (never incremented again client-side) and the cursor stays an opaque string.
+ if(res.next_page!=null)s.page=Number(res.next_page);
+ if(res.next_cursor!=null)s.cursor=String(res.next_cursor);
+ else if(res.has_more===false||res.next_cursor===null)s.cursor=null;
  s.status=res.status||s.status;
- const staged=Array.isArray(res.rows)?res.rows.length:Array.isArray(res.creators)?res.creators.length:0;
- s.rowsStaged+=staged;
- s.pagesFetched++;
- if(res.has_more===false||!res.next_cursor)s.status='ready';
- return staged;
+ if(res.has_more===false||res.next_cursor==null)s.status='ready';
+ s.pagesFetched=Math.max(0,(Number(res.next_page)||s.page+1)-1);
+ return 0;
 }
 export async function stageAllPages(){
- if(!isAdmin()||!state.stage||state.stage.running)return;
+ if(!isAdmin()||!state.stage||state.stage.running||state.stage.status==='ready'||state.stage.conflict)return;
  state.stage.auto=true;R();
  await stageNextPage();
 }
 export function cancelStaging(){
  if(!state.stage)return;
+ // Safe cancellation: the in-flight page request is allowed to finish; the loop checks
+ // the cancel flag before every subsequent request so no further page is submitted.
  state.stage.auto=false;state.stage.cancelRequested=true;
- if(!state.stage.running)R();else R();
+ R();
  toast('Staging will stop after the current page. The batch is preserved and can be resumed.');
 }
 export async function resumeBatch(batchId){
  if(!isAdmin())return;
  try{
-  const b=state.batches.find(x=>x.id===batchId)||(await t.loadInflowwBatches()).find(x=>x.id===batchId);
+  // Always reload the authoritative batch from Supabase before resuming — never the cached copy.
+  const b=await t.loadInflowwBatches().then(rows=>(rows||[]).find(x=>x.id===batchId));
   if(!b||b.status!=='collecting'){toast('That batch is not resumable.');return}
-  state.stage={batchId:b.id,page:(b.next_page||1)-1,cursor:b.next_cursor||null,status:b.status,pagesFetched:(b.next_page||1)-1,rowsStaged:0,running:false,auto:false,cancelRequested:false,error:null};
+  state.stage=newStage(b.id,b.next_page||1,b.next_cursor||null,b.status);
+  const counted=await countBatchRows(b.id);
+  if(counted!=null)state.stage.rowsStaged=counted;
   R();
   await stageNextPage();
  }catch(err){toast(err.message||'The batch could not be resumed.')}
+}
+export async function resumeStaging(){
+ if(!isAdmin()||!state.stage)return;
+ state.stage.conflict=false;state.stage.error=null;
+ R();
+ await stageNextPage();
+}
+async function reloadStageState(){
+ const s=state.stage;if(!s)return;
+ try{
+  const b=await t.loadInflowwBatches().then(rows=>(rows||[]).find(x=>x.id===s.batchId));
+  if(b){
+   s.page=b.next_page||1;
+   s.cursor=b.next_cursor==null?null:String(b.next_cursor);
+   s.status=b.status;
+  }
+  const counted=await countBatchRows(s.batchId);
+  if(counted!=null)s.rowsStaged=counted;
+ }catch{ /* keep client state; resume re-fetches anyway */ }
+ R();
+}
+async function finishAndOpenReview(){
+ const s=state.stage;
+ // Refresh after completion: reload the batch record and every staged account from the
+ // database (full pagination) BEFORE the review opens, so review never shows a partial set.
+ try{
+  const b=await t.loadInflowwBatches().then(rows=>(rows||[]).find(x=>x.id===s.batchId));
+  if(b){s.status=b.status;s.page=b.next_page||s.page;s.cursor=b.next_cursor==null?null:String(b.next_cursor)}
+ }catch{ }
+ const counted=await countBatchRows(s.batchId);
+ if(counted!=null)s.rowsStaged=counted;
+ R();
+ await openReview();
 }
 export async function loadBatches(){
  if(!isAdmin())return;
@@ -369,8 +433,10 @@ export async function openReviewBatch(batchId){
  try{
   const b=(await t.loadInflowwBatches()).find(x=>x.id===batchId);
   if(!b)return;
-  state.stage={batchId:b.id,page:(b.next_page||1)-1,cursor:b.next_cursor||null,status:b.status,pagesFetched:(b.next_page||1)-1,rowsStaged:0,running:false,auto:false,cancelRequested:false,error:null};
-  R();await openReview();
+  state.stage=newStage(b.id,b.next_page||1,b.next_cursor||null,b.status);
+  const counted=await countBatchRows(b.id);
+  if(counted!=null)state.stage.rowsStaged=counted;
+  R();await finishAndOpenReview();
  }catch(err){toast(err.message||'That batch could not be opened.')}
 }
 
@@ -549,6 +615,7 @@ export function cancelLoading(){
  if(state.loadingMore)R();
 }
 export function setSearch(v){state.search=v;R()}
+export function setReviewSearch(v){state.reviewSearch=v;R()}
 export function ensure(hint){
  if(!isAdmin())return;
  if(hint==='infloww-preview'){
@@ -579,7 +646,7 @@ function recomputeMatches(){
 
 // --- Event delegation (document-level so it survives re-renders) ---
 document.addEventListener("click",e=>{
- let el=e.target.closest("[data-iw-test],[data-iw-reload-card],[data-iw-reload],[data-iw-next],[data-iw-cancel],[data-iw-stage-start],[data-iw-stage-next],[data-iw-stage-all],[data-iw-stage-cancel],[data-iw-resume],[data-iw-review-batch],[data-iw-review-open],[data-iw-select],[data-iw-selall],[data-iw-selclear],[data-iw-remove],[data-iw-suggest],[data-iw-target],[data-iw-group-submit],[data-iw-group-cancel],[data-iw-refresh]");
+ let el=e.target.closest("[data-iw-test],[data-iw-reload-card],[data-iw-reload],[data-iw-next],[data-iw-cancel],[data-iw-stage-start],[data-iw-stage-next],[data-iw-stage-all],[data-iw-stage-cancel],[data-iw-stage-resume],[data-iw-resume],[data-iw-review-batch],[data-iw-review-open],[data-iw-select],[data-iw-selall],[data-iw-selclear],[data-iw-remove],[data-iw-suggest],[data-iw-target],[data-iw-group-submit],[data-iw-group-cancel],[data-iw-refresh]");
  if(!el)return;
  const d=el.dataset;
  if(d.iwTest!==undefined){testConnection();return}
@@ -591,6 +658,7 @@ document.addEventListener("click",e=>{
  if(d.iwStageNext!==undefined){stageNextPage();return}
  if(d.iwStageAll!==undefined){stageAllPages();return}
  if(d.iwStageCancel!==undefined){cancelStaging();return}
+ if(d.iwStageResume!==undefined){resumeStaging();return}
  if(d.iwResume!==undefined){resumeBatch(d.iwResume);return}
  if(d.iwReviewBatch!==undefined){openReviewBatch(d.iwReviewBatch);return}
  if(d.iwReviewOpen!==undefined){openReview();return}
@@ -606,6 +674,7 @@ document.addEventListener("click",e=>{
 });
 document.addEventListener("input",e=>{
  if(e.target.dataset.iwSearch!==undefined){setSearch(e.target.value);const el=document.querySelector("[data-iw-search]");if(el){const caret=el.selectionStart;R();const el2=document.querySelector("[data-iw-search]");if(el2){el2.focus();try{el2.setSelectionRange(caret,caret)}catch{}}}return}
+ if(e.target.dataset.iwReviewSearch!==undefined){setReviewSearch(e.target.value);return}
  if(e.target.dataset.iwName!==undefined){setName(e.target.value);return}
  if(e.target.dataset.iwReason!==undefined){setReason(e.target.value);return}
 });
@@ -618,7 +687,7 @@ document.addEventListener("change",e=>{
 
 export function createInflowwLive(ctx){
  hooks.render=ctx.render||null;hooks.toast=ctx.toast||null;
- return {ensure,reset,invalidate,loadCard,loadFirstPage,loadNextPage,loadAllPages,cancelLoading,testConnection,setSearch,getState,previewView,centreCard,startBatch,stageNextPage,stageAllPages,cancelStaging,resumeBatch,loadBatches,openReview,openReviewBatch,toggleRow,selectAllFiltered,clearSelection,useSuggestion,setTarget,setName,setCreator,setReason,setType,submitGroup,refreshLinkedRow};
+ return {ensure,reset,invalidate,loadCard,loadFirstPage,loadNextPage,loadAllPages,cancelLoading,testConnection,setSearch,getState,previewView,centreCard,startBatch,stageNextPage,stageAllPages,cancelStaging,resumeStaging,resumeBatch,loadBatches,openReview,openReviewBatch,toggleRow,selectAllFiltered,clearSelection,useSuggestion,setTarget,setName,setCreator,setReason,setType,submitGroup,refreshLinkedRow};
 }
 function btn(txt,attr,cls=''){return '<button class="'+cls+'" '+attr+'>'+txt+'</button>'}
 export const __test={state:()=>state,applyPage,normalizeCreator,filteredCreators,recomputeMatches,cardView,previewView,resetState,PAGE_SIZE,MAX_LIMIT,COOLDOWN_SECONDS,MAX_PAGES,GROUP_MAX,ACCOUNT_TYPES,applyStagePage,classifyRow,rowFilter,pendingRows,suggestions,reviewView,stageView,confirmPanel,computeSummary};

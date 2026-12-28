@@ -121,10 +121,22 @@ Response fields (JSON):
 
 | Field | Meaning |
 |---|---|
-| `next_page` | Page number to request next |
-| `next_cursor` | Opaque cursor for the next page, `null` when staging is complete |
+| `next_page` | Page number to request next. The client stores this pointer and sends it back unchanged on the following call — it is never incremented again client-side |
+| `next_cursor` | Opaque cursor for the next page (for example the string `"2451409224204289"`), `null` when staging is complete. The client sends it back as an untouched string — never converted to a number |
 | `status` | Batch status: `collecting` while more pages remain, `ready` once complete |
 | `has_more` | `true` while more pages remain; the client also treats a missing `next_cursor` as complete |
+
+The response carries NO row data. Staged-account counts are always read back from
+`ccm_infloww_import_rows` through the authenticated table read (which pages through the
+full result set, so batches beyond one standard page of rows are counted exactly).
+
+Client error handling: a `page_conflict` response stops auto-staging immediately, reloads
+the authoritative batch record and its rows from the database, adopts the server's
+`next_page`/`next_cursor` as-is, and offers a single safe "Resume staging" action. No
+duplicate page is ever submitted and nothing is retried silently. Cancellation lets the
+in-flight page finish (its rows are already committed server-side) and blocks every
+subsequent page request; the batch stays resumable. When `status` becomes `ready` the
+client reloads the batch record and every staged row before opening the review section.
 
 Client behavior: the batch (its UUID, page and cursor) is preserved between sessions, so
 staging can be cancelled after the in-flight page and resumed later; review unlocks only
@@ -162,4 +174,7 @@ No migration is applied and no function is redeployed by this repository.
 
 Tests: `scripts/transport.test.mjs` T74–T83 cover the Phase 6C surface; T89–T100 cover
 Phase 7A; T101–T112 cover the Phase 7B staging, grouping, conflict, authorization and
-session-cleanup behavior.
+session-cleanup behavior; T113–T116 cover the live-pagination regression scenario
+(exact server pointers, opaque string cursor, database-derived counts, page_conflict
+recovery, safe cancellation and completion reload) using batch
+`d868ff29-8489-4e5a-a613-0ae27bc579e6` as the mocked fixture.

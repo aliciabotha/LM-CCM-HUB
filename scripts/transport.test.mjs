@@ -1246,32 +1246,44 @@ test('T102 staging progresses via next_page/next_cursor/status/has_more and open
  const iw=await importIwModule();iw.reset();
  const uuid='22222222-3333-4444-8555-666666666666';
  when(()=>json(200,stagePage(['r1','r2'],true)));
+ when(()=>json(200,[{id:'row-1'},{id:'row-2'}])); // rows read = staged count from the database
  await iw.startBatch();
  const s=iw.__test.state().stage;
+ const stageCall=calls.filter(c=>String(c.url).includes('/functions/v1/ccm-infloww-stage')).pop();
  assert.ok(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s.batchId),'client-generated batch UUID kept');
- assert.deepEqual(last().body,{batch_id:s.batchId,page:1,cursor:null,limit:25},'page 1 body carries the client batch id');
+ assert.deepEqual(stageCall.body,{batch_id:s.batchId,page:1,cursor:null,limit:25},'page 1 body carries the client batch id');
  assert.equal(s.pagesFetched,1,'one page fetched');
- assert.equal(s.rowsStaged,2,'rows counted from the response');
+ assert.equal(s.rowsStaged,2,'staged count taken from the database rows read');
  assert.equal(s.cursor,'cursor-next','cursor chained');
  assert.equal(s.status,'collecting','status tracked from the response');
  assert.equal(iw.__test.state().reviewState,null,'review not open while collecting');
  when(()=>json(200,stagePage(['r3'],false,'ready')));
+ when(()=>json(200,[])); // batches read (completion refresh)
+ when(()=>json(200,[])); // rows read (completion refresh)
  when(()=>json(200,[]));when(()=>json(200,[]));when(()=>json(200,[]));
  await iw.stageNextPage();
+ const s2=iw.__test.state().stage;
+ assert.equal(s2.status,'ready','ready status applied when has_more is false');
+ assert.equal(iw.__test.state().reviewState,'ok','review opened automatically once ready');
 });
 
 test('T103 staging can be cancelled mid-batch and the batch stays resumable',async()=>{
  reset();const t=await stageLogin();
  const iw=await importIwModule();iw.reset();
  when(()=>json(200,stagePage(['r1'],true)));
+ when(()=>json(200,[{id:'row-1'}])); // rows read after page 1
  await iw.startBatch();
  const kept=iw.__test.state().stage.batchId;
  iw.cancelStaging();
  assert.equal(iw.__test.state().stage.auto,false,'auto loading stopped');
  assert.equal(iw.__test.state().stage.batchId,kept,'batch preserved');
- // resume path: a fresh module resumes an existing batch and continues from next_page/cursor
+ // resume path: reloads the batch from Supabase (never the cached copy), then continues
+ // from the server's next_page/cursor exactly
  when(()=>json(200,[{id:'11111111-2222-4333-8444-555555555555',created_by:'u',created_at:'2026-01-01',status:'collecting',next_page:2,next_cursor:'cursor-1',ready_at:null}]));
+ when(()=>json(200,[{id:'row-1'}])); // resume row count
  when(()=>json(200,stagePage(['r2'],false)));
+ when(()=>json(200,[])); // batches read (completion refresh)
+ when(()=>json(200,[])); // rows read (completion refresh)
  when(()=>json(200,[]));when(()=>json(200,[]));when(()=>json(200,[]));
  await iw.resumeBatch('11111111-2222-4333-8444-555555555555');
  const resumeRpc=calls.filter(c=>String(c.url).includes('/functions/v1/ccm-infloww-stage')).pop();
@@ -1447,6 +1459,129 @@ test('T111 workspace renders on the page with staging, review and summary sectio
  assert.ok(!/<table>/.test(html.replace(/<div class="tablewrap"><table>/g,'<table class="wrapped">'))||/<div class="tablewrap"><table>/.test(html),'tables stay inside scroll wrappers');
  // staged count feeds the summary
  assert.deepEqual(iw.__test.state().summary,{staged:1,created:0,linked:1,rejected:0,unresolved:0});
+});
+
+// --- Phase 7B fix: exact live pagination scenario (batch d868ff29-8489-4e5a-a613-0ae27bc579e6) ---
+// Live shape: page 1 committed server-side with next_page 2 and opaque string cursor
+// "2451409224204289"; the deployed function returns only next_page/next_cursor/status/has_more.
+const liveStagePage=(nextPage,nextCursor,status,hasMore)=>({next_page:nextPage,next_cursor:nextCursor,status,has_more:hasMore});
+const liveBatchRow=(id,over={})=>({id,created_by:'uid-1',created_at:'2026-12-28T20:55:39Z',status:'collecting',next_page:2,next_cursor:'2451409224204289',ready_at:null,...over});
+const liveRow=(n,total=25)=>Array.from({length:n},(_,i)=>({id:'live-row-'+(total-n+i+1),batch_id:'d868ff29-8489-4e5a-a613-0ae27bc579e6',external_account_id:'OF-LIVE-'+(total-n+i+1),platform:'OnlyFans',source_name:'Live Creator '+(total-n+i+1),source_nickname:'',source_username:'live_'+(total-n+i+1),fetched_at:'2026-12-28T20:55:39Z',status:'pending',version:1,reviewed_by:null,reviewed_at:null,review_reason:null,resolved_account_id:null}));
+
+test('T113 exact live scenario: page 2 continues from next_page=2 with the untouched string cursor (no page_conflict)',async()=>{
+ reset();const t=await stageLogin();
+ const iw=await importIwModule();iw.reset();
+ // Resume the real batch exactly as the server sees it: 25 rows committed, next page 2, string cursor.
+ when(()=>json(200,[liveBatchRow('d868ff29-8489-4e5a-a613-0ae27bc579e6')]));
+ when(()=>json(200,liveRow(25)));
+ when(()=>json(200,liveStagePage(3,'999001002003','collecting',true)));
+ when(()=>json(200,liveRow(50)));
+ await iw.resumeBatch('d868ff29-8489-4e5a-a613-0ae27bc579e6');
+ const s=iw.__test.state().stage;
+ assert.equal(s.batchId,'d868ff29-8489-4e5a-a613-0ae27bc579e6','existing batch resumed, not recreated');
+ const stageCalls=calls.filter(c=>String(c.url).includes('/functions/v1/ccm-infloww-stage'));
+ assert.equal(stageCalls.length,1,'exactly one staging call after resume');
+ assert.deepEqual(stageCalls[0].body,{batch_id:'d868ff29-8489-4e5a-a613-0ae27bc579e6',page:2,cursor:'2451409224204289',limit:25},'page 2 requested with the server cursor as an untouched string');
+ assert.equal(typeof stageCalls[0].body.cursor,'string','cursor never converted to a number');
+ assert.equal(s.page,3,'next_page from the response becomes the next request pointer, without incrementing');
+ assert.equal(s.cursor,'999001002003','opaque cursor chained as a string');
+ assert.equal(s.rowsStaged,50,'staged count re-read from the database after page 2 commits (25 before, 50 after)');
+ assert.equal(s.status,'collecting','still collecting while the server reports has_more');
+ assert.equal(iw.__test.state().reviewState,null,'review stays closed while collecting');
+ assert.equal(s.conflict,false,'no page_conflict when the server pointers are followed exactly');
+});
+
+test('T114 staged counts come from full database reads, not the response body (beyond one page of rows)',async()=>{
+ reset();const t=await stageLogin();
+ const iw=await importIwModule();iw.reset();
+ // 1,200 committed rows: the row-count read must page through the whole set (the loader
+ // stops on a short page), while the response body itself carries no row data at all.
+ const page1=Array.from({length:1000},(_,i)=>({id:'bulk-'+i}));
+ const page2=Array.from({length:200},(_,i)=>({id:'bulk-1000-'+i}));
+ when(()=>json(200,liveStagePage(2,'c-1','collecting',true)));
+ when(()=>json(200,page1));
+ when(()=>json(200,page2));
+ await iw.startBatch();
+ const s=iw.__test.state().stage;
+ assert.equal(s.rowsStaged,1200,'full-pagination count: all 1,200 rows counted');
+ const stageCalls=calls.filter(c=>String(c.url).includes('/functions/v1/ccm-infloww-stage'));
+ assert.deepEqual(stageCalls[0].body,{batch_id:s.batchId,page:1,cursor:null,limit:25},'first page of a new batch carries the client UUID and null cursor');
+ assert.equal(s.pagesFetched,1,'pages staged derived from the server next_page pointer');
+ assert.equal(s.page,2,'next request pointer is the server next_page, not page+1');
+});
+
+test('T115 page_conflict reloads authoritative state and offers a safe resume without duplicate submissions',async()=>{
+ reset();const t=await stageLogin();
+ const iw=await importIwModule();iw.reset();
+ // Resume at page 2, but the server has meanwhile moved on to page 3 and answers page_conflict.
+ when(()=>json(200,[liveBatchRow('d868ff29-8489-4e5a-a613-0ae27bc579e6',{})]));
+ when(()=>json(200,liveRow(25)));
+ when(()=>json(429,{error:'page_conflict: page 2 already staged; next page is 3'}));
+ when(()=>json(200,[liveBatchRow('d868ff29-8489-4e5a-a613-0ae27bc579e6',{next_page:3,next_cursor:'777888999000'})]));
+ when(()=>json(200,liveRow(50)));
+ await iw.resumeBatch('d868ff29-8489-4e5a-a613-0ae27bc579e6');
+ const s=iw.__test.state().stage;
+ assert.equal(s.conflict,true,'conflict state surfaced, not retried silently');
+ const stageCalls=calls.filter(c=>String(c.url).includes('/functions/v1/ccm-infloww-stage'));
+ assert.equal(stageCalls.length,1,'no duplicate page submission after the conflict');
+ assert.equal(s.page,3,'authoritative next_page adopted from the reloaded batch');
+ assert.equal(s.cursor,'777888999000','authoritative cursor adopted from the reloaded batch');
+ assert.equal(s.rowsStaged,50,'staged count refreshed from the reloaded rows');
+ const html=iw.__test.stageView();
+ assert.match(html,/page_conflict/,'conflict message shown');
+ assert.match(html,/data-iw-stage-resume/,'single safe resume action offered');
+ assert.ok(!/data-iw-stage-next/.test(html),'direct next-page staging blocked until resume is chosen');
+ // resume from the reloaded pointer works and targets page 3
+ when(()=>json(200,liveStagePage(4,null,'ready',false)));
+ when(()=>json(200,[liveBatchRow('d868ff29-8489-4e5a-a613-0ae27bc579e6',{status:'ready',next_page:4,next_cursor:null,ready_at:'2026-12-28T21:10:00Z'})]));
+ when(()=>json(200,liveRow(50)));
+ when(()=>json(200,liveRow(50)));
+ when(()=>json(200,[]));
+ when(()=>json(200,[]));
+ when(()=>json(200,[]));
+ await iw.resumeStaging();
+ const s2=iw.__test.state().stage;
+ assert.equal(s2.status,'ready','resume from the authoritative pointer completes the batch');
+ assert.equal(iw.__test.state().reviewState,'ok','review opens after completion');
+ const stageCalls2=calls.filter(c=>String(c.url).includes('/functions/v1/ccm-infloww-stage'));
+ assert.equal(stageCalls2.length,2,'exactly one further staging call after resume');
+ assert.deepEqual(stageCalls2[1].body,{batch_id:'d868ff29-8489-4e5a-a613-0ae27bc579e6',page:3,cursor:'777888999000',limit:25},'resume targets the authoritative page and cursor');
+});
+
+test('T116 safe cancellation lets the in-flight page finish, blocks the next request, and completion reloads every row before review',async()=>{
+ reset();const t=await stageLogin();
+ const iw=await importIwModule();iw.reset();
+ // Cancel while page 1 is in flight: the request is allowed to finish, then no page 2 call.
+ when(()=>json(200,liveStagePage(2,'2451409224204289','collecting',true)));
+ when(()=>json(200,liveRow(25)));
+ const p=iw.startBatch();
+ iw.cancelStaging();
+ await p;
+ let stageCalls=calls.filter(c=>String(c.url).includes('/functions/v1/ccm-infloww-stage'));
+ assert.equal(stageCalls.length,1,'in-flight page finished');
+ assert.equal(iw.__test.state().stage.cancelRequested,false,'cancel flag consumed after the current page');
+ assert.equal(iw.__test.state().stage.auto,false,'auto staging stopped');
+ assert.ok(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(iw.__test.state().stage.batchId),'batch preserved');
+ // pressing stage-next after cancellation submits page 2 exactly once (operator-driven, not a duplicate)
+ when(()=>json(200,liveStagePage(3,'333444555666','collecting',true)));
+ when(()=>json(200,liveRow(50)));
+ await iw.stageNextPage();
+ stageCalls=calls.filter(c=>String(c.url).includes('/functions/v1/ccm-infloww-stage'));
+ assert.equal(stageCalls.length,2,'cancellation blocks further AUTO submissions; an explicit operator call resumes safely');
+ assert.deepEqual(stageCalls[1].body.page,2,'explicit resume targets the server pointer');
+ // completion: ready response triggers batch reload + FULL row reload before review opens
+ when(()=>json(200,liveStagePage(4,null,'ready',false)));
+ when(()=>json(200,[liveBatchRow('d868ff29-8489-4e5a-a613-0ae27bc579e6',{status:'ready',next_page:4,next_cursor:null,ready_at:'2026-12-28T21:10:00Z'})]));
+ when(()=>json(200,liveRow(50)));
+ when(()=>json(200,liveRow(50)));
+ when(()=>json(200,liveRow(50)));
+ when(()=>json(200,[]));
+ when(()=>json(200,[]));
+ await iw.stageNextPage();
+ const s=iw.__test.state().stage;
+ assert.equal(s.status,'ready','batch ready after the final page');
+ assert.equal(iw.__test.state().reviewState,'ok','review opened only after the full reload');
+ assert.equal(iw.__test.state().rows.length,50,'review holds every staged account from the full database read');
 });
 
 test('T112 session cleanup: reset clears staged batches, rows, selections and account data',async()=>{
