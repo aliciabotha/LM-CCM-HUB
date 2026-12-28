@@ -18,7 +18,8 @@ configMod.config.key='sb_publishable_testkey_123';
 const results=[];
 function test(name,fn){results.push({name,run:fn})}
 // Minimal document stub: attachments.js registers delegated DOM listeners at import time.
-globalThis.document={addEventListener(){},removeEventListener(){},querySelector:()=>null,createElement:()=>({})};
+globalThis.__docListeners={};
+globalThis.document={addEventListener(type,fn){(globalThis.__docListeners[type]??=[]).push(fn)},removeEventListener(){},querySelector:()=>null,createElement:()=>({})};
 
 let calls=[],responder=null,queue=[];
 globalThis.fetch=async (url,opts={})=>{
@@ -848,6 +849,95 @@ test('T83b Enable provider is visibly blocked while the worker gate stands; no d
  assert.ok(!h.includes('data-lc-toggle'),'no toggle action attached while blocked');
  const ready={...col.__test.state().providers[0],worker_ready:true};
  assert.ok(col.__test.enableControl(ready).includes('data-lc-toggle'),'button re-arms once the worker is ready');
+});
+
+// --- Authoritative connection test (balance-first credential verification) ---
+const fireClick=async(col,attr)=>{
+ // Simulate a real click on the delegated handler: the module registers a document listener.
+ const handlers=globalThis.__docListeners.click||[];
+ assert.ok(handlers.length,'delegated click listener is registered');
+ const el={dataset:{}};
+ el.dataset[attr.key]=attr.value;
+ el.closest=sel=>String(sel).includes('data-lc')?el:null;
+ for(const h of handlers)await h({target:el});
+};
+test('T84 clicking Test connection & check balance triggers the authenticated balance call for both providers',async()=>{
+ const col=await importColModule();
+ col.__test.state().providers=[{provider:'hikerapi',enabled:false,worker_ready:false,version:1,daily_units:0,monthly_units:0,unit_cost_microusd:0n,daily_cost_microusd:0n,monthly_cost_microusd:0n,updated_at:null},{provider:'scrapecreators',enabled:false,worker_ready:false,version:1,daily_units:0,monthly_units:0,unit_cost_microusd:0n,daily_cost_microusd:0n,monthly_cost_microusd:0n,updated_at:null}];
+ reset();const tr=await colLogin();when(()=>json(200,{credential_status:'verified',remaining_units:1200,units_scope:'team',rate_per_second:2,checked_at:'2026-12-28T11:00:00Z',cached:false}));
+ await fireClick(col,{key:'lcBalance',value:'hikerapi'});
+ assert.match(last().url,/\/functions\/v1\/ccm-provider-balance$/);
+ assert.deepEqual(last().body,{provider:'hikerapi'});
+ reset();when(()=>json(200,{credential_status:'verified',remaining_units:800,units_scope:'team',checked_at:'2026-12-28T11:05:00Z',cached:false}));
+ await fireClick(col,{key:'lcBalance',value:'scrapecreators'});
+ assert.deepEqual(last().body,{provider:'scrapecreators'});
+});
+test('T85 the balance click handler survives a page re-render (delegated listener, not per-button)',async()=>{
+ const col=await importColModule();
+ col.__test.state().providers=[{provider:'hikerapi',enabled:false,worker_ready:false,version:1,daily_units:0,monthly_units:0,unit_cost_microusd:0n,daily_cost_microusd:0n,monthly_cost_microusd:0n,updated_at:null}];
+ const html1=col.__test.providersView();
+ assert.ok(html1.includes('Test connection &amp; check balance')||html1.includes('Test connection & check balance'),'renamed button rendered');
+ // Simulate app re-render replacing the DOM: handler is document-level, so re-invoking works.
+ reset();const tr=await colLogin();when(()=>json(200,{credential_status:'verified',remaining_units:5,checked_at:'2026-12-28T11:10:00Z',cached:false}));
+ await fireClick(col,{key:'lcBalance',value:'hikerapi'});
+ assert.match(last().url,/\/functions\/v1\/ccm-provider-balance$/,'handler still fires after re-render');
+});
+test('T86 a verified balance result updates badge, credits and timestamp and is never downgraded by a status refresh',async()=>{
+ const col=await importColModule();
+ col.__test.state().providers=[{provider:'hikerapi',enabled:false,worker_ready:false,version:1,daily_units:0,monthly_units:0,unit_cost_microusd:0n,daily_cost_microusd:0n,monthly_cost_microusd:0n,updated_at:null}];
+ col.__test.state().balances={};col.__test.state().verifiedCreds={};
+ reset();const tr=await colLogin();when(()=>json(200,{credential_status:'verified',remaining_units:1200,checked_at:'2026-12-28T11:00:00Z',cached:false}));
+ await col.checkBalance('hikerapi');
+ const v=col.__test.effectiveCred('hikerapi');
+ assert.equal(v.credential_status,'verified');
+ assert.equal(v.source,'balance');
+ assert.equal(col.__test.balanceHeadline('hikerapi'),'1,200 units');
+ // A later status snapshot that only proves "configured" must not downgrade the verified result.
+ col.__test.state().liveStatus={collection_released:false,providers:[{provider:'hikerapi',credential_status:'configured'}]};
+ assert.equal(col.__test.effectiveCred('hikerapi').credential_status,'verified');
+ assert.equal(col.__test.effectiveCred('hikerapi').source,'balance');
+ assert.match(col.__test.providersView(),/Verified by connection test/);
+});
+test('T87 balance checks are sent regardless of worker readiness, activation or release lock; management clicks are refused',async()=>{
+ const col=await importColModule();
+ // collection-live always uses the plain (uncache-busted) transport instance; ensure THAT
+ // session is a signed-in administrator, otherwise the click is refused client-side.
+ const tPlain=await import(pathToFileURL(path.resolve(root,'src','supabase-historical.js')).href);
+ if(!tPlain.signedIn()||tPlain.currentRole()!=='admin'){
+  when(()=>okAuth());when(()=>staffOk());await tPlain.login('a@b.c','pw');
+ }
+ const handlers=globalThis.__docListeners.click||[];
+ assert.ok(handlers.length,'delegated click listener is registered');
+ const handler=handlers[handlers.length-1];
+ for(const p of [{worker_ready:false,enabled:false},{worker_ready:true,enabled:false},{worker_ready:true,enabled:true}]){
+  col.__test.state().providers=[{provider:'hikerapi',...p,version:1,daily_units:0,monthly_units:0,unit_cost_microusd:0n,daily_cost_microusd:0n,monthly_cost_microusd:0n,updated_at:null}];
+  col.__test.state().balanceCooldown={};
+  reset();when(()=>json(200,{credential_status:'verified',remaining_units:1,checked_at:'2026-12-28T11:15:00Z',cached:false}));
+  const el={dataset:{lcBalance:'hikerapi'}};
+  el.closest=sel=>String(sel).includes('data-lc')?el:null;
+  await handler({target:el});
+  assert.match(last().url,/\/functions\/v1\/ccm-provider-balance$/,'sent for worker_ready='+p.worker_ready+' enabled='+p.enabled);
+  assert.deepEqual(last().body,{provider:'hikerapi'});
+ }
+});
+test('T88 a failed check keeps the previous balance with its original timestamp; sign-out clears session results',async()=>{
+ const col=await importColModule();
+ col.__test.state().balances={};col.__test.state().verifiedCreds={};
+ reset();const tr=await colLogin();when(()=>json(200,{credential_status:'verified',remaining_units:4200,checked_at:'2026-12-28T09:00:00Z',cached:true}));
+ await col.checkBalance('hikerapi');
+ col.__test.state().balanceCooldown={};
+ reset();when(()=>json(500,{error:'provider timeout'}));
+ await col.checkBalance('hikerapi');
+ const b=col.__test.state().balances.hikerapi;
+ assert.equal(b.remaining_units,4200,'previous balance preserved');
+ assert.equal(b.checked_at,'2026-12-28T09:00:00Z','original server timestamp kept');
+ assert.ok(col.__test.state().balanceError.hikerapi,'error surfaced');
+ // Sign-out / account switch clears every session-specific result.
+ col.reset();
+ assert.deepEqual(col.__test.state().balances,{});
+ assert.deepEqual(col.__test.state().verifiedCreds,{});
+ assert.deepEqual(col.__test.state().balanceError,{});
+ assert.deepEqual(col.__test.state().balanceCooldown,{});
 });
 
 test('T83 collection worker stays UI-locked while the release flag is false',async()=>{

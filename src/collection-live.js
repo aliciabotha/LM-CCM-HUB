@@ -24,9 +24,9 @@ let state={
  conflict:null,queueResult:null,
  // Phase 6C live edge-function state
  liveStatus:null,liveStatusState:null,liveError:null,
- balances:{},balanceBusy:{},balanceError:{},balanceCooldown:{}
+ balances:{},balanceBusy:{},balanceError:{},balanceCooldown:{},verifiedCreds:{}
 };
-function resetState(){state={...state,loaded:false,loading:false,error:null,denied:false,providers:[],targets:[],jobs:[],attempts:[],usage:[],conflict:null,queueResult:null,liveStatus:null,liveStatusState:null,liveError:null,balances:{},balanceBusy:{},balanceError:{},balanceCooldown:{}}}
+function resetState(){state={...state,loaded:false,loading:false,error:null,denied:false,providers:[],targets:[],jobs:[],attempts:[],usage:[],conflict:null,queueResult:null,liveStatus:null,liveStatusState:null,liveError:null,balances:{},balanceBusy:{},balanceError:{},balanceCooldown:{},verifiedCreds:{}}}
 export function invalidate(){resetState()}
 export function getState(){return state}
 export function reset(){resetState()}
@@ -107,6 +107,10 @@ export async function checkBalance(provider){
   // A failed refresh never overwrites the last successful balance with zero.
   state.balances[provider]={...(res||{}),checked_at_client:new Date().toISOString()};
   state.balanceCooldown[provider]=Date.now();
+  // A successful balance check verifies the real credentials against the provider; that result
+  // is authoritative and a later status refresh (which only proves a key is stored) must not
+  // downgrade it.
+  if(res&&res.credential_status)state.verifiedCreds[provider]={credential_status:res.credential_status,checked_at:res.checked_at||res.checked_at_client||new Date().toISOString()};
   if(res&&res.pilot_release_required)state.balances[provider].release_locked=true;
  }catch(err){
   const c=classifyError(err);
@@ -139,8 +143,8 @@ function balanceHeadline(provider){
  return remaining==null?'Unavailable':Number(remaining).toLocaleString('en-US')+' units';
 }
 function cannotStartReason(p){
- const live=liveRowFor(p.provider)||{};
- if(live.credential_status!=='verified')return 'Credentials are not verified through the secure backend yet.';
+ const cred=effectiveCred(p.provider)||{};
+ if(cred.credential_status!=='verified')return 'Credentials are not verified through the secure backend yet.';
  if(!p.worker_ready)return 'The collection worker is not installed or approved.';
  if(!p.enabled)return 'The provider is disabled.';
  if(state.liveStatus&&state.liveStatus.collection_released===false)return 'The pilot collection release lock is active (server-side).';
@@ -150,6 +154,14 @@ function liveRowFor(provider){
  if(!state.liveStatus)return null;
  const arr=Array.isArray(state.liveStatus)?state.liveStatus:(state.liveStatus.providers||[]);
  return arr.find(x=>x.provider===provider)||null;
+}
+// Credential view with priority: a verified balance check outranks the status snapshot.
+function effectiveCred(provider){
+ const v=state.verifiedCreds[provider];
+ if(v)return {credential_status:v.credential_status,source:'balance',checked_at:v.checked_at};
+ const live=liveRowFor(provider);
+ if(live)return {credential_status:live.credential_status,source:'status'};
+ return null;
 }
 
 // --- Cost estimates: enrolled active targets x collection frequency x reserved units per call ---
@@ -186,10 +198,10 @@ function liveStatusLine(p){
  const ls=state.liveStatusState;
  if(ls==='loading')return '<div class="listitem"><small>Live connection check</small><strong>Checking…</strong></div>';
  if(ls==='error')return '<div class="listitem"><small>Live connection check</small><span class="badge red">Check failed</span><br><small>'+esc(state.liveError||'Status could not be read.')+'</small></div>';
- const live=liveRowFor(p.provider);
- if(!live)return '<div class="listitem"><small>Live connection check</small><span class="badge gray">Status unavailable</span></div>';
- const cred=credentialView(live);
- return '<div class="listitem"><small>Credential status (live connection check)</small>'+badge(cred.label,cred.cls)+'</div>';
+ const cred=effectiveCred(p.provider);
+ if(!cred)return '<div class="listitem"><small>Live connection check</small><span class="badge gray">Status unavailable</span></div>';
+ const cv=credentialView(cred);
+ return '<div class="listitem"><small>Credential status (live connection check)</small>'+badge(cv.label,cv.cls)+(cred.source==='balance'?' <small class="muted">Verified by connection test · '+esc(fmt(cred.checked_at))+'</small>':'')+'</div>';
 }
 function balanceSection(p){
  const busy=state.balanceBusy[p.provider],err=state.balanceError[p.provider];
@@ -199,7 +211,7 @@ function balanceSection(p){
  if(err)head='<div class="note warning"><strong>Balance check failed.</strong><p>'+esc(err)+'</p></div>';
  if(!state.balances[p.provider]&&!err)head='<p class="muted">No balance result yet. Use Check balance to verify credits through the secure backend.</p>';
  return '<div class="listitem"><small>Credits remaining</small>'+balanceBody(p.provider)+(state.balances[p.provider]?'':'<strong>Unavailable</strong><br><small>No verified balance source yet.</small>')+'</div>'+
-  (isAdmin()?'<div class="inline"><button class="small" data-lc-balance="'+esc(p.provider)+'" '+(busy?'disabled':'')+'>'+(busy?'Checking…':'Check balance')+'</button>'+cooldown+'</div>':'<small class="muted">Balance checks are administrator-only.</small>');
+  (isAdmin()?'<div class="inline"><button class="primary" data-lc-balance="'+esc(p.provider)+'" '+(busy?'disabled':'')+'>'+(busy?'Testing connection…':'Test connection & check balance')+'</button>'+cooldown+'</div>':'<small class="muted">Connection tests are administrator-only.</small>');
 }
 function providersView(){
  return '<div class="grid">'+state.providers.map(p=>{
@@ -471,4 +483,4 @@ export function createCollectionLive(ctx){
  return {run,centreView,targetsView,invalidate,reset,loadLiveStatus,checkBalance};
 }
 export {run as ensure};
-export const __test={costEstimate,eligibilityQueue,needsReview,reviewReason,classifyError,usd,providersFor,accountEligible,state:()=>state,syncBadge,badgeForTs,STATUS_LABEL,collectionEligiblePlatforms:t.collectionEligiblePlatforms,collectionPlatformAllowed:t.collectionPlatformAllowed,credentialView,cannotStartReason,balanceHeadline,liveRowFor,RECHECK_SECONDS,providersView,enableControl};
+export const __test={costEstimate,eligibilityQueue,needsReview,reviewReason,classifyError,usd,providersFor,accountEligible,state:()=>state,syncBadge,badgeForTs,STATUS_LABEL,collectionEligiblePlatforms:t.collectionEligiblePlatforms,collectionPlatformAllowed:t.collectionPlatformAllowed,credentialView,cannotStartReason,balanceHeadline,liveRowFor,effectiveCred,RECHECK_SECONDS,providersView,enableControl};
