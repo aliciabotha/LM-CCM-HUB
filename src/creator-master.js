@@ -1,4 +1,4 @@
-import {configured,signedIn,currentRole,login,disconnect,loadStaffDirectory,loadMasterCreators,loadMembershipRecords,loadMappingAccounts,loadAuditEvents,restInsert,restUpdate} from './supabase-historical.js';
+import {configured,signedIn,currentRole,login,logout,disconnect,loadStaffDirectory,loadMasterCreators,loadMembershipRecords,loadMappingAccounts,loadAuditEvents,restInsert,restUpdate,rpc} from './supabase-historical.js';
 /* Live Creator Master Database module. Fictional demo data lives only in the existing prototype screens and never mixes with these records. */
 const esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const fmt=v=>v==null||v===""?"—":new Date(v).toLocaleString("en-GB",{day:"2-digit",month:"short",year:"numeric",hour:"2-digit",minute:"2-digit"});
@@ -10,6 +10,7 @@ const accountStatusLabels={unverified:"Unverified",active:"Active",restricted:"R
 export function createCreatorMaster({render,head,button,kpi,table,toast,showModal,modal,label,input,area,select,btn}){
  let booted=false,mode=null,staff=[],creators=[],memberships=[],accounts=[],audit=[],directoryError="",loading=false;
  let tab="Creators",creatorFilter={q:"",status:"",archive:"active"},mappingFilter={q:"",platform:"",status:"",mapped:"unmapped",includeMapped:false},selected=new Set(),confirmState=null,results=null,expandedCreator=null;
+ let mappingPage=0;const MAPPING_PAGE_SIZE=100;
  const isAdmin=()=>currentRole()==="admin";
  const roleLabel=()=>({admin:"Administrator",management:"Management",ccm:"CCM"})[currentRole()]||"Staff";
  const creator=id=>creators.find(c=>c.id===id);
@@ -93,26 +94,29 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   expandedCreator=id;
   let h=head(c.display_name,[c.status,"FIN "+(c.fin_creator_id||"—"),"Infloww "+(c.infloww_creator_id||"—")].join(" · "),button("Back to creators",'data-cm-action="back"'));
   h+='<div class="kpis">'+kpi("Status",c.status,"Archived: "+(c.archived_at?dayOnly(c.archived_at):"no"))+kpi("Assigned CCMs",ms.filter(m=>!m.ended_at).length,ms.filter(m=>m.is_primary&&!m.ended_at).length+" primary")+kpi("Mapped accounts",acs.length,acs.filter(a=>!a.archived_at).length+" not archived")+'</div>';
-  if(isAdmin())h+='<div class="actions">'+button("Edit creator",'data-cm-edit="'+c.id+'"')+button(c.archived_at?"Restore":"Archive",'data-cm-archive="'+c.id+'"')+(c.archived_at?"":button("Assign CCM",'data-cm-assign="'+c.id+'"')+button("Map accounts",'data-cm-map="'+c.id+'"'))+'</div>';
-  h+='<div class="split"><section class="panel"><h2>CCM assignments</h2>'+(ms.length?table(["CCM","Role","Primary","Assigned","Ended"],ms.map(m=>'<tr><td>'+esc(staffName(m.user_id))+'</td><td>'+esc(m.role)+'</td><td>'+(m.is_primary?"Yes":"")+'</td><td>'+dayOnly(m.assigned_at)+'</td><td>'+(m.ended_at?dayOnly(m.ended_at):"Active")+'</td></tr>')):'<p class="muted">No CCM assignments.</p>')+'</section>';
+  if(isAdmin())h+='<div class="actions">'+button("Edit creator",'data-cm-edit="'+c.id+'"')+button(c.archived_at?"Restore":"Archive",'data-cm-archive="'+c.id+'"')+(c.archived_at?"":button("Assign CCM",'data-cm-assign="'+c.id+'"')+button("Transfer primary",'data-cm-transfer="'+c.id+'"')+button("Map accounts",'data-cm-map="'+c.id+'"'))+'</div>';
+  h+='<div class="split"><section class="panel"><h2>CCM assignments</h2>'+(ms.length?table(["CCM","Role","Primary","Assigned","Coverage","Ended","Reason",""],ms.map(m=>'<tr><td>'+esc(staffName(m.user_id))+'</td><td>'+esc(m.role)+'</td><td>'+(m.is_primary?"Yes":"")+'</td><td>'+dayOnly(m.assigned_at)+'</td><td>'+(m.role==='covering'?dayOnly(m.coverage_start)+" – "+dayOnly(m.coverage_until):"—")+'</td><td>'+(m.ended_at?dayOnly(m.ended_at):"Active")+'</td><td>'+esc(m.ended_reason||(m.handover_note?"Note: "+m.handover_note:"—"))+'</td><td class="si-actions">'+(isAdmin()&&!m.ended_at?button("End",'data-cm-end="'+m.id+'" data-cm-creator="'+c.id+'"',"small"):"")+'</td></tr>')):'<p class="muted">No CCM assignments.</p>')+'</section>';
   h+='<section class="panel"><h2>Mapped social accounts</h2>'+(acs.length?table(["Platform","Handle (current)","Status","Verified"],acs.map(a=>{const u=safe(a.profile_url);return '<tr><td>'+esc(a.platform)+'</td><td>'+(u?'<a href="'+esc(u)+'" target="_blank" rel="noopener noreferrer">'+esc(a.current_handle||a.handle)+'</a>':esc(a.current_handle||a.handle))+'</td><td>'+accPill(a.account_status)+'</td><td>'+dayOnly(a.mapping_verified_at)+'</td></tr>'})):'<p class="muted">No accounts mapped.</p>')+'</section></div>';
   h+='<section class="panel"><h2>Audit history (recorded by the database)</h2>'+(events.length?table(["When","Event","Detail"],events.slice(0,50).map(e=>'<tr><td>'+fmt(e.occurred_at)+'</td><td>'+esc(e.event_type)+'</td><td class="audit-detail">'+esc(JSON.stringify(e.detail||{}).slice(0,180))+'</td></tr>')):'<p class="muted">No recorded changes yet.</p>')+'</section>';
   return h;
  }
  function mappingView(){
   const rows=filterAccounts();
+  const totalPages=Math.max(1,Math.ceil(rows.length/MAPPING_PAGE_SIZE));
+  if(mappingPage>=totalPages)mappingPage=totalPages-1;
+  const pageRows=rows.slice(mappingPage*MAPPING_PAGE_SIZE,(mappingPage+1)*MAPPING_PAGE_SIZE);
   const platforms=[...new Set(accounts.map(a=>a.platform))].sort();
   const creatorOpts=creators.map(c=>({value:c.id,label:c.display_name}));
   let h='<div class="pane"><div class="filters"><label>Find<input data-cm-mfilter="q" value="'+esc(mappingFilter.q)+'" placeholder="Handle, ID or creator"></label><label>Platform<select data-cm-mfilter="platform">'+['',...platforms].map(p=>'<option value="'+esc(p)+'" '+(mappingFilter.platform===p?"selected":"")+'>'+esc(p||"All platforms")+'</option>').join("")+'</select></label><label>Status<select data-cm-mfilter="status">'+['',...accountStatuses].map(s=>'<option value="'+esc(s)+'" '+(mappingFilter.status===s?"selected":"")+'>'+esc(s?accountStatusLabels[s]:"All statuses")+'</option>').join("")+'</select></label><label>Mapping<select data-cm-mfilter="mapped"><option value="unmapped" '+(mappingFilter.mapped==="unmapped"?"selected":"")+'>Unmapped only</option><option value="mapped" '+(mappingFilter.mapped==="mapped"?"selected":"")+'>Mapped only</option><option value="all" '+(mappingFilter.mapped==="all"?"selected":"")+'>All</option></select></label><label class="check"><input type="checkbox" data-cm-mapped-toggle '+(mappingFilter.includeMapped?"checked":"")+'>Include mapped accounts</label></div></div>';
-  h+='<div class="pane"><div class="actions"><span>'+selected.size+' selected of '+rows.length+' shown</span>'+button("Select all filtered",'data-cm-action="selectall"',"small")+button("Clear selection",'data-cm-action="clearsel"',"small")+(isAdmin()?button("Assign to creator",'data-cm-action="bulkassign"',"primary"):"")+'</div></div>';
-  if(!rows.length)return h+'<div class="pane">No accounts match these filters.</div>';
-  return h+table(["","Platform","Original handle","Current handle","Suggested creator","Assigned creator","Status","Profile",""],rows.slice(0,300).map(a=>{
+  h+='<div class="pane"><div class="actions"><span>'+selected.size+' selected · '+rows.length+' matching · page '+(mappingPage+1)+' of '+totalPages+'</span>'+button("‹ Prev",'data-cm-action="prevpage" '+(mappingPage===0?"disabled":""),"small")+button("Next ›",'data-cm-action="nextpage" '+(mappingPage>=totalPages-1?"disabled":""),"small")+button("Select page",'data-cm-action="selectpage"',"small")+button("Clear selection",'data-cm-action="clearsel"',"small")+(isAdmin()?button("Assign to creator",'data-cm-action="bulkassign"',"primary"):"")+'</div></div>';
+  if(!rows.length)return h+'<div class="pane">'+(accounts.length?"No accounts match these filters.":"No social accounts are visible to your role yet.")+'</div>';
+  return h+table(["","Platform","Original handle","Current handle","Suggested creator","Assigned creator","Status","Profile",""],pageRows.map(a=>{
    const sug=suggestion(a),u=safe(a.profile_url);
    return '<tr><td><input type="checkbox" data-cm-select="'+a.id+'" '+(selected.has(a.id)?"checked":"")+' aria-label="Select '+esc(a.handle)+'"></td><td>'+esc(a.platform)+'</td><td><code>'+esc(a.handle)+'</code><br><small>Imported: '+esc(a.source_profile_name||"—")+'</small></td><td>'+esc(a.current_handle||"—")+'</td><td>'+(sug?'<span class="badge amber">'+esc(cname(sug.creator))+' · '+sug.kind+'</span>':"")+'</td><td>'+(a.creator_id?esc(cname(a.creator_id)):'<span class="badge gray">Unmapped</span>')+'</td><td>'+accPill(a.account_status)+'</td><td>'+(u?'<a href="'+esc(u)+'" target="_blank" rel="noopener noreferrer">Open</a>':"—")+'</td><td class="si-actions">'+(isAdmin()?button("Edit mapping",'data-cm-editmap="'+a.id+'"',"small")+(a.creator_id?button("Correct assignment",'data-cm-editmap="'+a.id+'" data-cm-correct="1"',"small"):""):"")+'</td></tr>';
-  }))+(rows.length>300?'<div class="pane"><small class="muted">Showing first 300 of '+rows.length+' matching accounts. Refine filters to see more.</small></div>':"");
+  }))+(rows.length>MAPPING_PAGE_SIZE?'<div class="pane"><small class="muted">Showing '+pageRows.length+' of '+rows.length+' matching accounts. Use the pagination buttons; your selection is kept across pages.</small></div>':"");
  }
  function portfolioView(){
-  const mine=memberships.filter(m=>!m.ended_at).map(m=>m.creator_id).filter((v,i,arr)=>arr.indexOf(v)===i);
+  const mine=memberships.filter(m=>!m.ended_at&&(m.role==='ccm'||m.role==='covering')&&(m.role!=='covering'||(m.coverage_start&&m.coverage_until&&new Date(m.coverage_start)<=new Date()&&new Date(m.coverage_until)>new Date()))).map(m=>m.creator_id).filter((v,i,arr)=>arr.indexOf(v)===i);
   const rows=creators.filter(c=>mine.includes(c.id));
   return head("My portfolio","Creators assigned to you · read-only")+'<div class="kpis">'+kpi("Assigned creators",rows.length,"Live assignments")+kpi("Linked accounts",accounts.filter(a=>a.creator_id&&mine.includes(a.creator_id)).length,"Mapped source accounts")+'</div>'+(rows.length?table(["Creator","Status","Accounts"],rows.map(c=>'<tr data-cm-expand="'+c.id+'"><td><strong>'+esc(c.display_name)+'</strong></td><td>'+statusPill(c.status)+'</td><td>'+accountsFor(c.id).length+'</td></tr>')):'<div class="pane">No active assignments yet. An administrator assigns creators to your account.</div>');
  }
@@ -128,7 +132,12 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
    creators=cs;memberships=ms;accounts=acs;
    try{audit=await loadAuditEvents()}catch{audit=[]}
    directoryError="";
-  }catch(e){directoryError=e.message||"Live data could not be loaded."}
+  }catch(e){
+   const msg=e.message||"";
+   directoryError=/42501|permission denied|row-level security/i.test(msg)
+    ?"Your role does not have access to these live records. Ask an administrator to review the staff allow-list. ("+msg.slice(0,120)+")"
+    :(msg||"Live data could not be loaded.");
+  }
   loading=false;render();
  }
  function creatorForm(id){
@@ -151,9 +160,51 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
  function assignForm(creatorId){
   const c=creator(creatorId);
   const available=staff.filter(s=>s.enabled&&!activeMembershipsFor(creatorId).some(m=>m.user_id===s.user_id));
-  openForm("Assign CCM to "+c.display_name,label("Staff member",'<select name="user_id" required>'+available.map(s=>'<option value="'+s.user_id+'">'+esc(s.display_name||s.user_id.slice(0,8))+' · '+esc(s.role)+'</option>').join("")+'</select>')+label("Primary for this creator",'<select name="is_primary"><option value="">No</option><option value="1">Yes</option></select>'),async d=>{
-   await restInsert('ccm_creator_memberships',{creator_id:creatorId,user_id:d.user_id,role:'ccm',is_primary:d.is_primary==="1"});
-   await refreshData();toast("CCM assigned.");
+  if(!available.length)return toast("No enabled staff member is available to assign.");
+  const currentPrimary=activeMembershipsFor(creatorId).find(m=>m.is_primary)?.user_id||null;
+  const roleOptions='<select name="mrole"><option value="ccm">Permanent CCM</option><option value="covering">Temporary coverage</option></select>';
+  const coverageFields='<div data-cm-coverage hidden>'+label("Coverage start *",input("coverage_start","","date"))+label("Coverage expiry * (must be after start)",input("coverage_until","","date"))+'</div>';
+  const fields=label("Staff member",'<select name="user_id" required>'+available.map(s=>'<option value="'+s.user_id+'">'+esc(s.display_name||s.user_id.slice(0,8))+' · '+esc(s.role)+'</option>').join("")+'</select>')+label("Assignment type",roleOptions)+coverageFields+label("Handover note",area("handover_note",""),"full")+label("Make primary CCM",'<select name="is_primary"><option value="">No</option><option value="1">Yes'+(currentPrimary?" (transfers primary away from "+esc(staffName(currentPrimary))+")":" (first primary)")+'</option></select>');
+  openForm("Assign CCM to "+c.display_name,fields,async d=>{
+   if(d.mrole==="covering"){
+    if(!d.coverage_start||!d.coverage_until)return toast("Coverage start and expiry dates are required for temporary coverage.");
+    if(new Date(d.coverage_until)<=new Date(d.coverage_start))return toast("Coverage expiry must be strictly after the coverage start.");
+   }
+   const note=d.handover_note.trim()||null;
+   if(d.is_primary==="1"){
+    await rpc('transfer_primary_ccm',{p_creator_id:creatorId,p_new_user_id:d.user_id,p_end_previous:false,p_expected_current_primary:currentPrimary});
+    if(d.mrole==="covering"||note){
+     const m=activeMembershipsFor(creatorId).find(x=>x.user_id===d.user_id);
+     if(m)await restUpdate('ccm_creator_memberships',m.id,{...(d.mrole==="covering"?{role:'covering',coverage_start:d.coverage_start,coverage_until:d.coverage_until}:{}),...(note?{handover_note:note}:{})});
+    }
+   }else{
+    await restInsert('ccm_creator_memberships',{creator_id:creatorId,user_id:d.user_id,role:d.mrole,handover_note:note,...(d.mrole==="covering"?{coverage_start:d.coverage_start,coverage_until:d.coverage_until}:{})});
+   }
+   await refreshData();toast(d.is_primary==="1"?"Primary CCM transferred.":"CCM assigned.");
+  });
+  const roleSel=document.querySelector('#cm-form select[name="mrole"]');
+  if(roleSel)roleSel.addEventListener("change",()=>{const box=document.querySelector('[data-cm-coverage]');if(box)box.hidden=roleSel.value!=="covering"});
+ }
+ function endForm(creatorId,membershipId){
+  const m=memberships.find(x=>x.id===membershipId);if(!m||m.ended_at)return toast("This assignment has already ended.");
+  openForm("End assignment · "+staffName(m.user_id),label("Reason for ending *",area("ended_reason","","required"),"full"),async d=>{
+   if(!d.ended_reason.trim())return toast("An ending reason is required.");
+   await restUpdate('ccm_creator_memberships',membershipId,{ended_at:new Date().toISOString(),ended_reason:d.ended_reason.trim()});
+   await refreshData();toast("Assignment ended and recorded in history.");
+  });
+ }
+ function transferForm(creatorId){
+  const c=creator(creatorId);
+  const currentPrimary=activeMembershipsFor(creatorId).find(m=>m.is_primary);
+  const candidates=staff.filter(s=>s.enabled&&s.user_id!==currentPrimary?.user_id&&!activeMembershipsFor(creatorId).some(m=>m.user_id===s.user_id));
+  if(!candidates.length)return toast("No other enabled staff member can receive the primary role.");
+  openForm("Transfer primary CCM · "+c.display_name,
+   (currentPrimary?'<div class="note">Current primary: <strong>'+esc(staffName(currentPrimary.user_id))+'</strong>. They keep a secondary assignment unless you choose to end it.</div>':"")+
+   label("New primary CCM",'<select name="user_id" required>'+candidates.map(s=>'<option value="'+s.user_id+'">'+esc(s.display_name||s.user_id.slice(0,8))+' · '+esc(s.role)+'</option>').join("")+'</select>')+label("Previous primary",'<select name="end_previous"><option value="">Keep as secondary</option><option value="1">End their assignment</option></select>')+(currentPrimary?label("Confirm transfer",' <input type="checkbox" name="confirm" required> I confirm the primary CCM change.','full'):""),
+  async d=>{
+   if(!currentPrimary&&!confirm("Appoint "+staffName(d.user_id)+" as the first primary CCM for "+c.display_name+"?"))return;
+   await rpc('transfer_primary_ccm',{p_creator_id:creatorId,p_new_user_id:d.user_id,p_end_previous:d.end_previous==="1",p_expected_current_primary:currentPrimary?.user_id||null});
+   await refreshData();toast("Primary CCM transferred.");
   });
  }
  function editMapping(accountId,correctMode){
@@ -165,10 +216,21 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
    (reassign?label("Confirm transfer",' <input type="checkbox" name="confirm_transfer" required> I confirm moving this account from '+esc(cname(a.creator_id))+' to the creator chosen above.',"full"):""),
   async d=>{
    if(d.profile_url&&!safe(d.profile_url))return toast("Profile URL must be a valid http(s) address.");
-   const patch={creator_id:d.creator_id||null,current_handle:d.current_handle.trim()||null,profile_url:d.profile_url.trim()||null,account_status:d.account_status};
+   const target=d.creator_id||null;
+   if(target!==(a.creator_id||null)){
+    if(reassign&&!target)return toast("Correcting an assignment requires choosing a different creator. Use Edit mapping to unassign a stale mapping via the confirmation flow.");
+    await rpc('reassign_account',{p_account_id:accountId,p_previous_creator_id:a.creator_id||null,p_new_creator_id:target,p_confirmed:Boolean(a.creator_id)});
+   }
+   const patch={current_handle:d.current_handle.trim()||null,profile_url:d.profile_url.trim()||null,account_status:d.account_status};
    await restUpdate('ccm_social_accounts',accountId,patch);
    await refreshData();toast("Mapping saved.");
   });
+ }
+ function pageRowsIds(){
+  const rows=filterAccounts();
+  const totalPages=Math.max(1,Math.ceil(rows.length/MAPPING_PAGE_SIZE));
+  const page=Math.min(mappingPage,totalPages-1);
+  return rows.slice(page*MAPPING_PAGE_SIZE,(page+1)*MAPPING_PAGE_SIZE).map(a=>a.id);
  }
  function bulkAssign(){
   if(!selected.size)return toast("Select at least one account first.");
@@ -194,14 +256,20 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   modal.close();
   const outcomes=[];
   for(const a of confirmState.ids){
-   try{await restUpdate('ccm_social_accounts',a.id,{creator_id:target});outcomes.push({id:a.id,handle:a.handle,ok:true})}
-   catch(e){outcomes.push({id:a.id,handle:a.handle,ok:false,error:e.message})}
+   try{await rpc('reassign_account',{p_account_id:a.id,p_previous_creator_id:a.creator_id||null,p_new_creator_id:target,p_confirmed:Boolean(a.creator_id)});outcomes.push({id:a.id,handle:a.handle,ok:true})}
+   catch(e){outcomes.push({id:a.id,handle:a.handle,ok:false,error:friendlyError(e)})}
   }
   selected.clear();confirmState=null;
   await refreshData();
   results=outcomes;tab="Account mapping";render();
   const fail=outcomes.filter(o=>!o.ok).length;
-  showModal("Bulk assignment results",'<p><strong>'+(outcomes.length-fail)+'</strong> succeeded, <strong>'+fail+'</strong> failed.</p><table><thead><tr><th>Account</th><th>Outcome</th></tr></thead><tbody>'+outcomes.map(o=>'<tr><td>'+esc(o.handle)+'</td><td>'+(o.ok?'<span class="badge green">Assigned</span>':'<span class="badge red">Failed: '+esc(o.error||"")+'</span>')+'</td></tr>').join("")+'</tbody></table>',button("Close",'data-act="close"'));
+  showModal("Bulk assignment results",(fail?'<p class="muted">Failed rows include any account whose assignment changed while you were reviewing (stale request). Reload the mapping screen and retry the failed rows.</p>':"")+'<p><strong>'+(outcomes.length-fail)+'</strong> succeeded, <strong>'+fail+'</strong> failed.</p><table><thead><tr><th>Account</th><th>Outcome</th></tr></thead><tbody>'+outcomes.map(o=>'<tr><td>'+esc(o.handle)+'</td><td>'+(o.ok?'<span class="badge green">Assigned</span>':'<span class="badge red">Failed: '+esc(o.error||"")+'</span>')+'</td></tr>').join("")+'</tbody></table>',button("Close",'data-act="close"'));
+ }
+ function friendlyError(e){
+  const msg=e.message||"Operation failed.";
+  if(/42501|permission denied|row-level security/i.test(msg))return "Not permitted for your role.";
+  if(/Conflict|conflict|does not match|changed/i.test(msg))return "Conflict: the assignment changed meanwhile. Reload and retry.";
+  return msg.slice(0,160);
  }
  function openForm(title,body,onSave){
   showModal(title,'<form id="cm-form" class="fieldgrid">'+body+'</form>',button("Cancel",'data-act="close"')+'<button class="primary" type="submit" form="cm-form">Save</button>');
@@ -218,25 +286,30 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   const demo=e.target.closest("[data-gate-demo]");
   if(demo){mode="demo";render();return}
   if(e.target.closest("[data-cm-exitdemo]")){mode=null;render();return}
-  const el=e.target.closest("[data-cm-tab],[data-cm-action],[data-cm-cfilter],[data-cm-mfilter],[data-cm-select],[data-cm-open],[data-cm-edit],[data-cm-archive],[data-cm-assign],[data-cm-editmap],[data-cm-expand],[data-cm-map]");
+  const el=e.target.closest("[data-cm-tab],[data-cm-action],[data-cm-cfilter],[data-cm-mfilter],[data-cm-select],[data-cm-open],[data-cm-edit],[data-cm-archive],[data-cm-assign],[data-cm-editmap],[data-cm-expand],[data-cm-map],[data-cm-end],[data-cm-transfer]");
   if(!el)return;
   const d=el.dataset;
   if(d.cmTab){tab=d.cmTab;expandedCreator=null;render();return}
-  if(d.cmSelect!==undefined){d.cmSelect?selected.add(d.cmSelect):selected.delete(d.cmSelect);const counter=document.querySelector(".actions span");if(counter&&document.querySelector("[data-cm-select]")){const shown=filterAccounts().length;counter.textContent=selected.size+" selected of "+shown+" shown"}return}
+  if(d.cmSelect!==undefined){d.cmSelect?selected.add(d.cmSelect):selected.delete(d.cmSelect);const counter=document.querySelector(".actions span");if(counter&&document.querySelector("[data-cm-select]"))counter.textContent=selected.size+" selected · "+filterAccounts().length+" matching · page "+(mappingPage+1);return}
   if(d.cmOpen){const h=creatorProfile(d.cmOpen);document.querySelector(".content").innerHTML=h;return}
   if(d.cmExpand){const h=creatorProfile(d.cmExpand);document.querySelector(".content").innerHTML=h;return}
   if(d.cmCfilter!==undefined){creatorFilter[d.cmCfilter]=el.value;render();return}
   if(d.cmMfilter!==undefined){mappingFilter[d.cmMfilter]=el.value;render();return}
-  if(d.cmAction==="signout"){disconnect();mode=null;booted=false;loading=false;creators=[];accounts=[];memberships=[];staff=[];audit=[];render();return}
+  if(d.cmAction==="signout"){const b=el;b.disabled=true;logout().finally(()=>{disconnect();mode=null;booted=false;loading=false;creators=[];accounts=[];memberships=[];staff=[];audit=[];selected.clear();mappingPage=0;expandedCreator=null;results=null;confirmState=null;render()});return}
   if(d.cmAction==="reload"){refreshData();return}
   if(!signedIn())return;
   if(d.cmAction==="newcreator"){creatorForm();return}
   if(d.cmEdit){creatorForm(d.cmEdit);return}
   if(d.cmArchive){archiveCreator(d.cmArchive);return}
   if(d.cmAssign){assignForm(d.cmAssign);return}
+  if(d.cmEnd){endForm(d.cmCreator,d.cmEnd);return}
+  if(d.cmTransfer){transferForm(d.cmTransfer);return}
   if(d.cmEditmap){editMapping(d.cmEditmap,Boolean(d.cmCorrect));return}
   if(d.cmMap){tab="Account mapping";mappingFilter.q=creator(d.cmMap)?.display_name||"";render();return}
-  if(d.cmAction==="selectall"){filterAccounts().slice(0,300).forEach(a=>selected.add(a.id));render();return}
+  if(d.cmAction==="prevpage"){if(mappingPage>0){mappingPage--;render()}return}
+  if(d.cmAction==="nextpage"){const rows=filterAccounts();if((mappingPage+1)*MAPPING_PAGE_SIZE<rows.length){mappingPage++;render()}return}
+  if(d.cmAction==="selectall"){filterAccounts().forEach(a=>selected.add(a.id));render();return}
+  if(d.cmAction==="selectpage"){pageRowsIds().forEach(id=>selected.add(id));render();return}
   if(d.cmAction==="clearsel"){selected.clear();render();return}
   if(d.cmAction==="bulkassign"){bulkAssign();return}
   if(d.cmAction==="confirmbulk"){const target=document.querySelector('#modal select[name="target"]')?.value;applyBulk(target);return}

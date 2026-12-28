@@ -14,6 +14,10 @@ export async function login(email,password){
  uid=payload.sub;role=await detectRole();
  if(!role){disconnect();throw Error('Signed in, but this account is not on the approved staff list. Access denied.');}
 }
+export async function logout(){
+ if(token)try{await fetch(config.url+'/auth/v1/logout',{method:'POST',headers:{apikey:config.key,Authorization:'Bearer '+token}})}catch{}
+ token=null;uid=null;role=null;
+}
 export function disconnect(){token=null;uid=null;role=null}
 async function detectRole(){
  const r=await fetch(config.url+'/rest/v1/ccm_staff?select=role,enabled&user_id=eq.'+uid,{headers:{apikey:config.key,Authorization:'Bearer '+token}});
@@ -43,6 +47,11 @@ export async function selectRange(table,qs,range){
  if(cr){const m=cr.match(/\/(\d+|\*)/);if(m&&m[1]!=='*')total=+m[1];}
  return {rows,total};
 }
+export async function rpc(name,params){
+ const r=await fetch(config.url+'/rest/v1/rpc/'+name,{method:'POST',headers:{apikey:config.key,Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(params)});
+ if(!r.ok){const body=await r.text();throw Error(body.slice(0,200)||('RPC failed ('+r.status+').'))}
+ const t=await r.text();return t?JSON.parse(t):null;
+}
 export async function restInsert(table,record){
  const r=await fetch(config.url+'/rest/v1/'+table,{method:'POST',headers:{apikey:config.key,Authorization:'Bearer '+token,'Content-Type':'application/json',Prefer:'return=representation'},body:JSON.stringify(record)});
  if(!r.ok){const body=await r.text();throw Error('Save failed ('+r.status+'). '+body.slice(0,200));}
@@ -62,7 +71,7 @@ export async function loadMasterCreators(){
  return all('ccm_creators','id,display_name,fin_creator_id,infloww_creator_id,status,archived_at,created_at,updated_at','display_name');
 }
 export async function loadMembershipRecords(){
- return all('ccm_creator_memberships','creator_id,user_id,role,assigned_at,ended_at,is_primary','assigned_at');
+ return all('ccm_creator_memberships','creator_id,user_id,role,assigned_at,ended_at,is_primary,coverage_start,coverage_until,handover_note,ended_reason,id','assigned_at');
 }
 export async function loadMappingAccounts(){
  return all('ccm_social_accounts','id,creator_id,platform,handle,external_id,source_profile_name,archived_at,current_handle,profile_url,account_status,mapping_verified_at,mapping_verified_by','id');

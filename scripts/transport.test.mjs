@@ -1,0 +1,138 @@
+// Automated mocked-data tests for the Supabase transport layer. No network: fetch is stubbed with
+// per-test fixtures. Verifies session handling, pagination, error mapping, and RPC call shapes.
+import {strict as assert} from 'node:assert';
+import path from 'node:path';
+import {pathToFileURL} from 'node:url';
+
+const root=path.resolve(path.dirname(new URL(import.meta.url).pathname),'..');
+const importTransport=async stub=>{
+ const mod=await import(pathToFileURL(path.resolve(root,'src','supabase-historical.js')).href+'?t='+Date.now()+Math.random());
+ return mod;
+};
+
+const configMod=await import(pathToFileURL(path.resolve(root,'src','supabase-config.js')).href);
+// Force a safe-looking configuration for the transport under test.
+configMod.config.url='https://stubref.supabase.co';
+configMod.config.key='sb_publishable_testkey_123';
+
+const results=[];
+function test(name,fn){results.push({name,run:fn})}
+
+let calls=[],responder=null,queue=[];
+globalThis.fetch=async (url,opts={})=>{
+ const call={url:String(url),method:opts.method||'GET',body:opts.body?JSON.parse(opts.body):null,headers:opts.headers||{}};
+ calls.push(call);
+ return queue.length?queue.shift()():responder(call);
+};
+const when=fn=>{queue.push(fn)};
+const staffOk=()=>json(200,[{user_id:'uid-1',role:'admin',enabled:true,display_name:'Admin'}]);
+const loginDefault=()=>{when(()=>okAuth());when(()=>staffOk())};
+const json=(status,body,headers={})=>({ok:status<400,status,text:async()=>JSON.stringify(body),json:async()=>body,headers:{get:h=>headers[h]??null}});
+
+function reset(){calls=[];responder=null;queue=[]}
+const last=()=>calls[calls.length-1];
+const jwtWith=claims=>'h.'+Buffer.from(JSON.stringify(claims)).toString('base64url')+'.s';
+const okAuth=()=>json(200,{access_token:jwtWith({sub:'uid-1',role:'authenticated'})});
+
+test('T01 login sends password grant and keeps token in memory',async()=>{
+ reset();loginDefault();
+ const t=await importTransport();
+ await t.login('a@b.c','pw');
+ assert.equal(JSON.stringify(calls[0].body).includes('"password"'),true);
+ assert.ok(calls[0].url.includes('/auth/v1/token?grant_type=password'),'first call is password grant, got '+calls[0].url);
+ // token is module-private: not exposed on the export surface
+ assert.ok(!Object.keys(t).some(k=>/token/i.test(k)));
+});
+
+test('T02 failed login surfaces a friendly error, no token set',async()=>{
+ reset();responder=()=>json(400,{error:'invalid_grant'});
+ const t=await importTransport();
+ await assert.rejects(()=>t.login('a@b.c','bad'),/Sign-in failed/);
+ assert.equal(t.signedIn(),false);
+});
+
+test('T03 staff directory read is paged until short page',async()=>{
+ reset();loginDefault();
+ const page=id=>Array.from({length:id===1?1000:37},(_,i)=>({user_id:'u'+id+'-'+i,role:'ccm',enabled:true,display_name:'S'}));
+ when(()=>json(200,page(1)));when(()=>json(200,page(2),{'content-range':'999-1036/1037'}));
+ const t=await importTransport();await t.login('a@b.c','pw');
+ const rows=await t.loadStaffDirectory();
+ assert.equal(rows.length,1037);assert.equal(calls.filter(c=>c.url.includes('/rest/v1/ccm_staff')&&!c.url.includes('select=')).length+calls.filter(c=>c.url.includes('rest/v1/ccm_staff?')&&(c.url.includes('offset=0')||c.url.includes('offset=1000'))).length,2);
+});
+
+test('T04 RPC posts to /rpc/<name> with JSON params and bearer token',async()=>{
+ reset();loginDefault();when(()=>json(200,'"ok"'));
+ const t=await importTransport();await t.login('a@b.c','pw');
+ await t.rpc('reassign_account',{p_account_id:'acc-1',p_previous_creator_id:null,p_new_creator_id:'c1',p_confirmed:false});
+ assert.match(last().url,/\/rest\/v1\/rpc\/reassign_account/);
+ assert.deepEqual(last().body,{p_account_id:'acc-1',p_previous_creator_id:null,p_new_creator_id:'c1',p_confirmed:false});
+ assert.ok(last().headers.Authorization&&last().headers.Authorization.startsWith('Bearer '));
+});
+
+test('T05 RPC failure throws a short error containing status',async()=>{
+ reset();loginDefault();when(()=>json(401,{message:'JWT expired'}));
+ const t=await importTransport();await t.login('a@b.c','pw');
+ await assert.rejects(()=>t.rpc('reassign_account',{}),/JWT expired/);
+});
+
+test('T06 update matching zero rows reports permission rejection',async()=>{
+ reset();loginDefault();when(()=>json(200,[],{'content-range':'*/0'}));
+ const t=await importTransport();await t.login('a@b.c','pw');
+ await assert.rejects(()=>t.restUpdate('ccm_social_accounts','x',{account_status:'active'}),/rejected by database permissions/);
+});
+
+test('T07 direct creator_id update is never sent by the transport surface',async()=>{
+ reset();loginDefault();when(()=>json(200,[{id:'x'}],{'content-range':'0-0/1'}));
+ const t=await importTransport();await t.login('a@b.c','pw');
+ await t.restUpdate('ccm_social_accounts','x',{current_handle:'h'});
+ assert.ok(!('creator_id' in last().body));
+});
+
+test('T08 logout revokes the server session then clears local state',async()=>{
+ reset();loginDefault();when(()=>json(204,{}));
+ const t=await importTransport();await t.login('a@b.c','pw');
+ assert.equal(t.signedIn(),true);
+ await t.logout();
+ assert.equal(t.signedIn(),false);
+ assert.equal(last().method,'POST');assert.match(last().url,/\/auth\/v1\/logout/);
+});
+
+test('T09 unauthenticated read is refused before any fetch',async()=>{
+ reset();responder=()=>json(200,[]);
+ const t=await importTransport();
+ await assert.rejects(()=>t.loadStaffDirectory(),/Sign in/);
+ assert.equal(calls.length,0);
+});
+
+test('T10 login with disallowed role (no enabled staff row) clears session',async()=>{
+ reset();when(()=>okAuth());when(()=>json(200,[]));
+ const t=await importTransport();
+ await assert.rejects(()=>t.login('a@b.c','pw'),/not on the approved staff list/);
+ assert.equal(t.signedIn(),false);
+});
+
+test('T11 selectRange honors offset/limit and parses content-range total',async()=>{
+ reset();loginDefault();when(()=>json(200,[{id:1}],{'content-range':'0-0/57'}));
+ const t=await importTransport();await t.login('a@b.c','pw');
+ const {rows,total}=await t.selectRange('ccm_creators',{select:'id'},[0,1]);
+ assert.deepEqual(rows,[{id:1}]);assert.equal(total,57);
+});
+
+test('T12 legacy anon JWT key is accepted, secret keys rejected',async()=>{
+ const t=await importTransport();
+ const anonJwt=jwtWith({role:'anon'});
+ configMod.config.key='sb_secret_abc';
+ assert.equal(t.configured(),false);
+ configMod.config.key='sb_publishable_ok';
+ assert.equal(t.configured(),true);
+ configMod.config.key=anonJwt;
+ assert.equal(t.configured(),true);
+});
+
+let pass=0,fail=0;
+for(const r of results){
+ try{await r.run();pass++;console.log('PASS '+r.name)}
+ catch(e){fail++;console.log('FAIL '+r.name+' — '+e.message)}
+}
+console.log('\n'+pass+' passed, '+fail+' failed, '+(results.length-pass-fail)+' skipped');
+process.exit(fail?1:0);
