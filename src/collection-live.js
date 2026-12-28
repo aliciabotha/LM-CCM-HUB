@@ -182,21 +182,42 @@ export function centreView(){
 function headless(title,sub){return '<div class="header"><div><h1>'+esc(title)+'</h1><p>'+esc(sub)+'</p></div><div class="actions">'+(t.signedIn()&&isAdmin()?btn("Queue jobs now",'data-lc-queue',""):"")+'</div></div>'}
 function retryBtn(){return btn("Reload",'data-lc-retry',"small")}
 
+function liveStatusLine(p){
+ const ls=state.liveStatusState;
+ if(ls==='loading')return '<div class="listitem"><small>Live connection check</small><strong>Checking…</strong></div>';
+ if(ls==='error')return '<div class="listitem"><small>Live connection check</small><span class="badge red">Check failed</span><br><small>'+esc(state.liveError||'Status could not be read.')+'</small></div>';
+ const live=liveRowFor(p.provider);
+ if(!live)return '<div class="listitem"><small>Live connection check</small><span class="badge gray">Status unavailable</span></div>';
+ const cred=credentialView(live);
+ return '<div class="listitem"><small>Credential status (live connection check)</small>'+badge(cred.label,cred.cls)+'</div>';
+}
+function balanceSection(p){
+ const busy=state.balanceBusy[p.provider],err=state.balanceError[p.provider];
+ const last=state.balanceCooldown[p.provider];
+ const cooldown=last&&Date.now()-last<RECHECK_SECONDS*1000?'<small class="muted"> Next check available in '+Math.ceil((last+RECHECK_SECONDS*1000-Date.now())/1000)+'s.</small>':'';
+ let head='';
+ if(err)head='<div class="note warning"><strong>Balance check failed.</strong><p>'+esc(err)+'</p></div>';
+ if(!state.balances[p.provider]&&!err)head='<p class="muted">No balance result yet. Use Check balance to verify credits through the secure backend.</p>';
+ return '<div class="listitem"><small>Credits remaining</small>'+balanceBody(p.provider)+(state.balances[p.provider]?'':'<strong>Unavailable</strong><br><small>No verified balance source yet.</small>')+'</div>'+
+  (isAdmin()?'<div class="inline"><button class="small" data-lc-balance="'+esc(p.provider)+'" '+(busy?'disabled':'')+'>'+(busy?'Checking…':'Check balance')+'</button>'+cooldown+'</div>':'<small class="muted">Balance checks are administrator-only.</small>');
+}
 function providersView(){
  return '<div class="grid">'+state.providers.map(p=>{
   const est=costEstimate(p.provider);
   const gate=!p.worker_ready?"Worker not installed or approved — enablement blocked":"Worker ready";
+  const reason=cannotStartReason(p);
   return '<section class="panel"><div class="inline"><h2 style="margin:0">'+esc(p.provider==='hikerapi'?'HikerAPI':'ScrapeCreators')+'</h2>'+(p.enabled?'<span class="badge green">Enabled</span>':'<span class="badge red">Disabled</span>')+(p.worker_ready?'<span class="badge green">Worker ready</span>':'<span class="badge amber">Worker not ready</span>')+'</div>'+
   '<div class="listitem"><small>Credential status</small><strong>Unverified</strong><br><small>API keys are held only in server-side secrets. Credentials stay unverified until a secure backend returns an authorised result. No keys exist in this browser.</small></div>'+
+  liveStatusLine(p)+
   '<div class="listitem"><small>Worker readiness</small><strong>'+esc(gate)+'</strong><br><small>Read-only status from the database; the application can never set worker readiness.</small></div>'+
+  '<div class="listitem"><small>Collection readiness</small>'+(reason?'<span class="badge amber">Cannot start</span><br><small>'+esc(reason)+'</small>':'<span class="badge green">Ready</span>')+'</div>'+
   '<div class="listitem"><small>Last successful synchronisation</small>'+syncBadge(p.provider)+'</div>'+
   '<div class="listitem"><small>Active collection targets</small><strong>'+activeTargets(p.provider).length+'</strong></div>'+
   '<div class="listitem"><small>Estimated daily / monthly cost</small><strong>'+(est.configured?usd(est.dailyCost)+" / "+usd(est.monthlyCost):"Unavailable")+'</strong><br><small>'+(est.configured?est.dailyUnits+" units/day from "+est.targets+" enrolled target(s) × interval × reserved units. Estimated from configuration, not billed.":"Set a unit cost to see estimates.")+'</small></div>'+
   '<div class="listitem"><small>Daily / monthly unit budgets</small><strong>'+(num(p.daily_units)||0)+' / '+(num(p.monthly_units)||0)+'</strong></div>'+
   '<div class="listitem"><small>Unit cost · daily cap · monthly cap</small><strong>'+usd(p.unit_cost_microusd)+' · '+usd(p.daily_cost_microusd)+' · '+usd(p.monthly_cost_microusd)+'</strong></div>'+
-  '<div class="listitem"><small>Credits remaining</small><strong>Unavailable</strong><br><small>No verified balance source exists. Unavailable is shown rather than a guess.</small></div>'+
-  '<div class="listitem"><small>Config version</small><strong>v'+esc(p.version)+'</strong><br><small>Updated '+esc(fmt(p.updated_at))+'</small></div>'+
-  (isAdmin()?btn("Configure provider",'data-lc-config="'+esc(p.provider)+'"',"small")+' '+btn(p.enabled?"Pause provider":"Enable provider",'data-lc-toggle="'+esc(p.provider)+'"',"small"):'<small class="muted">Management view is read-only.</small>')+
+  balanceSection(p)+
+  '<div class="listitem"><small>Config version</small><strong>v'+esc(p.version)+'</strong><br><small>Updated '+esc(fmt(p.updated_at))+'</small></div>'+  (isAdmin()?btn("Configure provider",'data-lc-config="'+esc(p.provider)+'"',"small")+' '+btn(p.enabled?"Pause provider":"Enable provider",'data-lc-toggle="'+esc(p.provider)+'"',"small"):'<small class="muted">Management view is read-only.</small>')+
   '</section>';
  }).join("")+'</div>'+
  '<section class="panel"><h2>Pause levels</h2><p class="muted">Collection can be paused at provider level (all targets), creator level (all of a creator\'s targets) or per account target. Pausing never deletes collected observations.</p>'+
@@ -408,6 +429,7 @@ function showModalTo(title,body){
  }
 }
 function btnHtml(txt,attr){return '<button class="" '+attr+'>'+txt+'</button>'}
+function btn(txt,action,cls=""){return '<button class="'+cls+'" '+action+'>'+txt+'</button>'}
 function closeModal(){if(hostModal&&hostModal.open)hostModal.close()}
 function labelIn(s,html,cls=""){return '<label class="'+cls+'">'+s+html+'</label>'}
 function inNum(name,val,min){return '<input name="'+name+'" type="number" min="'+min+'" step="1" value="'+esc(val==null?"":String(val))+'">'}

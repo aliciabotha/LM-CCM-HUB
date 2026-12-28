@@ -1,17 +1,19 @@
 // User-authenticated transport. No service role key, secret, or password persistence.
 import {config} from './supabase-config.js';
-let token=null,uid=null,role=null;
+let token=null,uid=null,role=null,staffName=null,staffEmail=null;
 export function currentUserId(){return uid}
 function headers(extra={}){return {apikey:config.key,...(token?{Authorization:'Bearer '+token}:{}),...extra}}
 function isSafeClientKey(value){if(value.startsWith('sb_publishable_'))return true;try{const part=value.split('.')[1].replace(/-/g,'+').replace(/_/g,'/');return JSON.parse(atob(part)).role==='anon'}catch{return false}}
 export const configured=()=>/^https:\/\/[a-z0-9]+\.supabase\.co$/.test(config.url)&&isSafeClientKey(config.key);
 export const signedIn=()=>Boolean(token);
 export const currentRole=()=>role;
+export const currentDisplayName=()=>staffName;
 export async function login(email,password){
  if(!configured())throw Error('Configure a Supabase publishable key or anon key before connecting.');
  const r=await fetch(config.url+'/auth/v1/token?grant_type=password',{method:'POST',headers:{apikey:config.key,'Content-Type':'application/json'},body:JSON.stringify({email,password})});
  if(!r.ok)throw Error('Sign-in failed. Confirm your staging account and credentials.');const d=await r.json();token=d.access_token;
  if(!token)throw Error('No authenticated session returned.');
+ staffEmail=email||null;
  const payload=JSON.parse(atob(d.access_token.split('.')[1].replace(/-/g,'+').replace(/_/g,'/')));
  uid=payload.sub;role=await detectRole();
  if(!role){disconnect();throw Error('Signed in, but this account is not on the approved staff list. Access denied.');}
@@ -77,13 +79,13 @@ export function collectionWorkerInvoke(payload){
 }
 export async function logout(){
  if(token)try{await fetch(config.url+'/auth/v1/logout',{method:'POST',headers:{apikey:config.key,Authorization:'Bearer '+token}})}catch{}
- token=null;uid=null;role=null;
+ token=null;uid=null;role=null;staffName=null;staffEmail=null;
 }
-export function disconnect(){token=null;uid=null;role=null}
+export function disconnect(){token=null;uid=null;role=null;staffName=null;staffEmail=null}
 async function detectRole(){
- const r=await fetch(config.url+'/rest/v1/ccm_staff?select=role,enabled&user_id=eq.'+uid,{headers:{apikey:config.key,Authorization:'Bearer '+token}});
+ const r=await fetch(config.url+'/rest/v1/ccm_staff?select=role,enabled,display_name&user_id=eq.'+uid,{headers:{apikey:config.key,Authorization:'Bearer '+token}});
  if(!r.ok)return null;const rows=await r.json();
- for(const wanted of ['admin','management','ccm','department'])if(rows.some(x=>x.enabled&&x.role===wanted))return wanted;
+ for(const wanted of ['admin','management','ccm','department']){const row=rows.find(x=>x.enabled&&x.role===wanted);if(row){staffName=row.display_name||null;return wanted}}
  return null;
 }
 async function all(table,columns,order,filters){

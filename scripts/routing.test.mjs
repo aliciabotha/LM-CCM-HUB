@@ -1,0 +1,167 @@
+// Routing regression tests: central route registry, Integration Centre rendering,
+// role-based navigation, not-found handling, and live/demo identity separation.
+// Renders the real app shell in a stubbed browser environment and inspects the HTML
+// that app.js writes into its #app element. app.js must be imported with the SAME
+// module instance of supabase-historical.js (no cache-busting query params).
+import {strict as assert} from 'node:assert';
+import path from 'node:path';
+import {pathToFileURL} from 'node:url';
+
+const root=path.resolve(path.dirname(new URL(import.meta.url).pathname),'..');
+
+// ---- browser stubs (app.js touches DOM, storage, timers at import time) ----
+const storageData=new Map();
+globalThis.localStorage={
+ getItem:k=>storageData.has(k)?storageData.get(k):null,
+ setItem:(k,v)=>storageData.set(k,String(v)),
+ removeItem:k=>storageData.delete(k)
+};
+const listeners={};
+const makeEl=()=>({
+ innerHTML:'',textContent:'',style:{},value:'',dataset:{},
+ classList:{toggle(){},add(){},remove(){},contains:()=>false},
+ addEventListener(){},querySelector:()=>null,querySelectorAll:()=>[],
+ focus(){},remove(){},closest:()=>null,open:false,showModal(){},close(){}
+});
+const modalEl=makeEl();
+const appEl=makeEl();
+const toastEl=makeEl();
+globalThis.document={
+ addEventListener:(type,fn)=>{(listeners[type]??=[]).push(fn)},
+ removeEventListener(){},
+ querySelector:sel=>sel==='#app'?appEl:sel==='#modal'?modalEl:sel==='#toast'?toastEl:null,
+ querySelectorAll:()=>[],
+ createElement:()=>makeEl(),
+ body:{className:''}
+};
+globalThis.window={location:{search:''},toastTimer:null};
+globalThis.location={hash:'',search:'',href:''};
+globalThis.history={replaceState:(st,t,h)=>{if(h)globalThis.location.hash=h},pushState(){},state:null};
+globalThis.confirm=()=>true;
+globalThis.setInterval=()=>1;
+globalThis.clearInterval=()=>{};
+globalThis.requestAnimationFrame=fn=>fn();
+globalThis.matchMedia=()=>({matches:false,addListener(){},removeListener(){}});
+
+const configMod=await import(pathToFileURL(path.resolve(root,'src','supabase-config.js')).href);
+configMod.config.url='https://stubref.supabase.co';
+configMod.config.key='sb_publishable_testkey_123';
+
+const results=[];
+function test(name,fn){results.push({name,run:fn})}
+const json=(status,body)=>({ok:status<400,status,text:async()=>JSON.stringify(body),json:async()=>body});
+
+let staffRows=[{user_id:'uid-1',role:'admin',enabled:true,display_name:'Alex Rivera'}];
+let statusBody={providers:[{provider:'hikerapi',credential_status:'missing'},{provider:'scrapecreators',credential_status:'missing'}],enabled:false,worker_ready:false,version:1,collection_released:false};
+const PROVIDER_ROWS=[{provider:'hikerapi',enabled:false,worker_ready:false,version:1,daily_units:0,monthly_units:0,unit_cost_microusd:0,daily_cost_microusd:0,monthly_cost_microusd:0,updated_at:null},{provider:'scrapecreators',enabled:false,worker_ready:false,version:1,daily_units:0,monthly_units:0,unit_cost_microusd:0,daily_cost_microusd:0,monthly_cost_microusd:0,updated_at:null}];
+globalThis.fetch=async(url)=>{
+ if(url.includes('/auth/v1/token?grant_type=password'))return json(200,{access_token:'h.'+Buffer.from(JSON.stringify({sub:'uid-1',role:'authenticated'})).toString('base64url')+'.s',refresh_token:'r'});
+ if(url.includes('/rest/v1/ccm_staff?select=role,enabled,display_name'))return json(200,staffRows);
+ if(url.includes('/functions/v1/ccm-provider-status'))return json(200,statusBody);
+ if(url.includes('/rest/v1/ccm_collection_providers'))return json(200,PROVIDER_ROWS);
+ return json(200,[]);
+};
+
+await import(pathToFileURL(path.resolve(root,'src','app.js')).href);
+const transport=await import(pathToFileURL(path.resolve(root,'src','supabase-historical.js')).href);
+
+function fire(type,ev){for(const fn of listeners[type]||[])fn(ev)}
+function clickNav(routeId){fire('click',{target:{closest:sel=>String(sel).startsWith('[data-page]')?{dataset:{page:routeId}}:null}})}
+const html=()=>appEl.innerHTML;
+const flush=ms=>new Promise(r=>setTimeout(r,ms||150));
+
+test('T-R01 signed-out visitors see the sign-in gate, never live routes',()=>{
+ assert.ok(!transport.signedIn());
+ assert.ok(html().includes('Sign in')||html().includes('gate'),'gate screen rendered');
+ assert.ok(!html().includes('HikerAPI'),'no provider cards signed out');
+});
+
+test('T-R02 Integration Centre renders provider cards and admin balance buttons',async()=>{
+ await transport.login('a@b.c','pw');
+ await flush();
+ clickNav('integration-centre');
+ await flush(400);
+ assert.ok(html().includes('HikerAPI'),'HikerAPI card visible');
+ assert.ok(html().includes('ScrapeCreators'),'ScrapeCreators card visible');
+ assert.ok(html().includes('Check balance'),'admin balance buttons visible');
+ assert.ok(!html().includes('gate-card'),'gate replaced after sign-in');
+});
+
+test('T-R03 sidebar, topbar heading and content all correspond to the route',()=>{
+ clickNav('integration-centre');
+ const h=html();
+ assert.ok(h.includes('data-page="integration-centre"'),'sidebar item present');
+ assert.ok(/data-page="integration-centre"[^>]*class="navitem active|class="navitem active[^>]*data-page="integration-centre"/.test(h),'sidebar item active');
+ assert.ok(h.includes('<strong>Integration Centre</strong>'),'topbar shows the route label');
+ clickNav('overview');
+ assert.ok(html().includes('<strong>Overview</strong>'),'topbar shows Overview after navigating back');
+});
+
+test('T-R04 Collection Targets route renders the targets module',async()=>{
+ clickNav('collection-targets');
+ await flush(400);
+ assert.ok(html().includes('Eligibility queue'),'targets module rendered');
+ assert.ok(html().includes('<strong>Collection Targets</strong>'),'topbar heading matches');
+});
+
+test('T-R05 unknown routes render page-not-found, never a silent overview fallback',()=>{
+ clickNav('no-such-route');
+ assert.ok(html().includes('Page not found'),'not-found screen rendered');
+ assert.ok(!html().includes('Eligibility queue')||html().includes('Page not found'),'no silent fallback');
+});
+
+test('T-R06 refresh preserves the selected route via the hash',()=>{
+ clickNav('collection-targets');
+ assert.equal(globalThis.location.hash,'#collection-targets');
+});
+
+test('T-R07 View As selector hidden in Live Mode; real staff name and role shown',()=>{
+ clickNav('integration-centre');
+ const h=html();
+ assert.ok(!h.includes('id="actor"'),'demo selector hidden when signed in');
+ assert.ok(h.includes('Alex Rivera'),'real staff name displayed');
+ assert.ok(h.includes('admin'),'real role displayed');
+});
+
+test('T-R08 stored demo identity grants nothing on live routes',async()=>{
+ storageData.set('ccm-actor','Administrator');
+ clickNav('integration-centre');
+ await flush(400);
+ const h=html();
+ assert.ok(!h.includes('id="actor"'),'selector stays hidden');
+ assert.ok(h.includes('Check balance'),'permissions derive from the session role only');
+});
+
+test('T-R09 management can view status but never sees balance buttons',async()=>{
+ await transport.logout();await flush();
+ staffRows=[{user_id:'uid-1',role:'management',enabled:true,display_name:'Morgan Reed'}];
+ await transport.login('a@b.c','pw');await flush();
+ clickNav('integration-centre');await flush(300);
+ const h=html();
+ assert.ok(h.includes('HikerAPI'),'management can view provider status');
+ assert.ok(!h.includes('Check balance'),'balance buttons hidden from management');
+});
+
+test('T-R10 CCM role cannot open the Integration Centre',async()=>{
+ await transport.logout();await flush();
+ staffRows=[{user_id:'uid-1',role:'ccm',enabled:true,display_name:'Casey Lin'}];
+ await transport.login('a@b.c','pw');await flush();
+ clickNav('integration-centre');
+ const h=html();
+ assert.ok(!h.includes('Check balance'),'ccm gets no centre');
+ assert.ok(!h.includes('data-page="integration-centre"'),'centre removed from ccm navigation');
+});
+
+test('T-R11 signed-out users are routed off live pages',async()=>{
+ await transport.logout();await flush();
+ clickNav('integration-centre');
+ assert.ok(!html().includes('HikerAPI'),'live centre unreachable signed out');
+});
+
+let pass=0,fail=0;
+for(const r of results){
+ try{await r.run();pass++;console.log('PASS '+r.name)}
+ catch(e){fail++;console.log('FAIL '+r.name+' — '+e.message)}
+}
+console.log('\n'+pass+' passed, '+fail+' failed, '+(results.length-pass-fail)+' skipped');
+process.exit(fail?1:0);
