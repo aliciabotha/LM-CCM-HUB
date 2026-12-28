@@ -1,15 +1,25 @@
-// Read-only user-authenticated transport. No service role key, secret, or password persistence.
+// User-authenticated transport. No service role key, secret, or password persistence.
 import {config} from './supabase-config.js';
-let token=null;
+let token=null,uid=null,role=null;
 export const configured=()=>/^https:\/\/[a-z0-9]+\.supabase\.co$/.test(config.url)&&config.key.startsWith('sb_publishable_');
 export const signedIn=()=>Boolean(token);
+export const currentRole=()=>role;
 export async function login(email,password){
  if(!configured())throw Error('Configure the publishable key in Bolt before connecting.');
  const r=await fetch(config.url+'/auth/v1/token?grant_type=password',{method:'POST',headers:{apikey:config.key,'Content-Type':'application/json'},body:JSON.stringify({email,password})});
  if(!r.ok)throw Error('Sign-in failed. Confirm your staging account and credentials.');const d=await r.json();token=d.access_token;
  if(!token)throw Error('No authenticated session returned.');
+ const payload=JSON.parse(atob(d.access_token.split('.')[1].replace(/-/g,'+').replace(/_/g,'/')));
+ uid=payload.sub;role=await detectRole();
+ if(!role){disconnect();throw Error('Signed in, but this account is not on the approved staff list. Access denied.');}
 }
-export function disconnect(){token=null}
+export function disconnect(){token=null;uid=null;role=null}
+async function detectRole(){
+ const r=await fetch(config.url+'/rest/v1/ccm_staff?select=role&user_id=eq.'+uid,{headers:{apikey:config.key,Authorization:'Bearer '+token}});
+ if(!r.ok)return null;const rows=await r.json();
+ for(const wanted of ['admin','management','ccm'])if(rows.some(x=>x.role===wanted))return wanted;
+ return null;
+}
 async function all(table,columns,order){
  if(!token)throw Error('Sign in to the staging database first.');
  const result=[];
@@ -20,6 +30,44 @@ async function all(table,columns,order){
   result.push(...rows);if(rows.length<1000)break;
  }
  return result;
+}
+export async function selectRange(table,qs,range){
+ const headers={apikey:config.key,Authorization:'Bearer '+token};
+ const search=new URLSearchParams(qs);search.set('offset',String(range[0]));search.set('limit',String(range[1]-range[0]));
+ const r=await fetch(config.url+'/rest/v1/'+table+'?'+search,{headers});
+ if(!r.ok){const body=await r.text();throw Error('Database read failed ('+r.status+'). '+body.slice(0,200));}
+ let rows=await r.json();
+ const cr=r.headers.get('content-range');
+ let total=rows.length;
+ if(cr){const m=cr.match(/\/(\d+|\*)/);if(m&&m[1]!=='*')total=+m[1];}
+ return {rows,total};
+}
+export async function restInsert(table,record){
+ const r=await fetch(config.url+'/rest/v1/'+table,{method:'POST',headers:{apikey:config.key,Authorization:'Bearer '+token,'Content-Type':'application/json',Prefer:'return=representation'},body:JSON.stringify(record)});
+ if(!r.ok){const body=await r.text();throw Error('Save failed ('+r.status+'). '+body.slice(0,200));}
+ const rows=await r.json();return Array.isArray(rows)?rows[0]:rows;
+}
+export async function restUpdate(table,id,patch){
+ const r=await fetch(config.url+'/rest/v1/'+table+'?id=eq.'+encodeURIComponent(id),{method:'PATCH',headers:{apikey:config.key,Authorization:'Bearer '+token,'Content-Type':'application/json',Prefer:'return=representation'},body:JSON.stringify(patch)});
+ if(!r.ok){const body=await r.text();throw Error('Update failed ('+r.status+'). '+body.slice(0,200));}
+ const rows=await r.json();
+ if(!rows.length)throw Error('Update rejected by database permissions.');
+ return rows[0];
+}
+export async function loadStaffDirectory(){
+ return all('ccm_staff','user_id,role,enabled,display_name','role');
+}
+export async function loadMasterCreators(){
+ return all('ccm_creators','id,display_name,fin_creator_id,infloww_creator_id,status,archived_at,created_at,updated_at','display_name');
+}
+export async function loadMembershipRecords(){
+ return all('ccm_creator_memberships','creator_id,user_id,role,assigned_at,ended_at,is_primary','assigned_at');
+}
+export async function loadMappingAccounts(){
+ return all('ccm_social_accounts','id,creator_id,platform,handle,external_id,source_profile_name,archived_at,current_handle,profile_url,account_status,mapping_verified_at,mapping_verified_by','id');
+}
+export async function loadAuditEvents(limit=200){
+ return all('ccm_audit_events','id,actor_id,event_type,entity_type,entity_id,occurred_at,detail','id.desc');
 }
 export async function loadSharedHistorical(){
  const [reports,accounts,posts,snapshots,observations]=await Promise.all([

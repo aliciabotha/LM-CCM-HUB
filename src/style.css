@@ -14,3 +14,24 @@
 /* Social Intelligence: shares existing responsive shell and theme tokens. */
 .si .panel{margin-bottom:16px;min-width:0}.si-note{display:grid;gap:4px;margin-bottom:14px}.si-tabs{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:16px}.si-filter{display:grid;grid-template-columns:repeat(5,minmax(0,1fr)) auto;gap:10px;align-items:end;padding:14px}.si-toolbar{display:flex;gap:8px;flex-wrap:wrap;margin:4px 0 14px}.si-actions{white-space:normal;min-width:150px}.si-actions button{margin:2px}.si-bar{height:8px;background:var(--line);border-radius:8px;overflow:hidden;min-width:45px}.si-bar i{display:block;height:100%;background:linear-gradient(90deg,#6555d9,#36b7a0);border-radius:8px}.si-metric{display:grid;grid-template-columns:90px 1fr 90px;gap:10px;align-items:center;padding:13px 0;border-bottom:1px solid var(--line)}.si-metric strong{text-align:right}.si-chart{display:flex;gap:10px;align-items:end;padding:12px 0}.si-chart>div{display:grid;flex:1;min-width:0;text-align:center;gap:5px}.si-chart>div>span{font-size:12px;font-weight:600}.si-col{height:125px;display:flex;align-items:flex-end;justify-content:center;border-bottom:1px solid var(--line);background:var(--bg);border-radius:6px 6px 0 0}.si-col i{display:block;width:65%;max-width:40px;background:linear-gradient(180deg,#8a7af8,#6555d9);border-radius:5px 5px 0 0}.si .tablewrap{max-width:100%;overflow-x:auto}.si a{color:var(--accent)}.si h2 small{font-weight:400}.si .tablewrap td{vertical-align:top}@media(max-width:1150px){.si-filter{grid-template-columns:repeat(3,minmax(0,1fr))}}@media(max-width:650px){.si-filter{grid-template-columns:repeat(2,minmax(0,1fr))}.si-chart{gap:5px}.si-chart>div>span{font-size:11px}.si .tablewrap{overflow:auto}.si-metric{grid-template-columns:75px 1fr 75px}.si-tabs button{font-size:13px;padding:7px 9px}}
 .hist-bar{display:grid;grid-template-columns:minmax(70px,110px) 1fr minmax(65px,110px);align-items:center;gap:12px;margin:14px 0;font-size:14px}.hist-bar>div{height:11px;background:rgba(110,125,145,.15);border-radius:8px;overflow:hidden}.hist-bar i{display:block;height:100%;background:#3b82f6;border-radius:8px}.hist-bar strong{text-align:right;font-variant-numeric:tabular-nums}.filters{display:flex;align-items:end;gap:12px;flex-wrap:wrap}.filters label{min-width:130px;flex:1}.filters input,.filters select{width:100%}
+/* Creator Master Database: sign-in gate, mapping table, bulk confirmation, audit */
+.gate{min-height:100vh;display:grid;place-items:center;background:var(--bg);padding:20px}
+.gate-card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:34px 30px;max-width:420px;width:100%;box-shadow:0 18px 50px rgba(23,35,56,.10);display:grid;gap:14px}
+.gate-card .logo{height:46px;width:46px;font-size:20px;margin:0 auto}
+.gate-card h1{margin:0;font-size:22px;text-align:center;line-height:1.2}
+.gate-card p{margin:0;text-align:center;line-height:1.5}
+.gate-card .actions{justify-content:stretch}
+.gate-card .actions button{width:100%}
+.gate-error{color:var(--danger);font-weight:600;min-height:18px;margin:0;text-align:center}
+.bulk-review{max-height:320px;overflow:auto;border:1px solid var(--line);border-radius:10px;margin:10px 0}
+.bulk-review table{width:100%;border-collapse:collapse;font-size:13px}
+.bulk-review th{position:sticky;top:0;background:var(--panel);text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted)}
+.bulk-review td{padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+tr.conflict{background:rgba(188,60,75,.10)}
+tr.conflict td.proposed{color:var(--danger);font-weight:700}
+td.proposed,th.proposed{color:var(--accent);font-weight:600}
+.audit-detail{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:var(--muted);max-width:340px;overflow-wrap:anywhere}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;background:var(--soft);padding:2px 5px;border-radius:5px}
+.tabs button.active{background:var(--soft);border-color:var(--accent);color:var(--accent)}
+label.check{display:flex;align-items:center;gap:8px;flex-direction:row}
+label.check input[type="checkbox"]{width:auto;min-width:16px}

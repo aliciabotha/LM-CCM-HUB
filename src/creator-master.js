@@ -1,0 +1,248 @@
+import {configured,signedIn,currentRole,login,disconnect,loadStaffDirectory,loadMasterCreators,loadMembershipRecords,loadMappingAccounts,loadAuditEvents,restInsert,restUpdate} from './supabase-historical.js';
+/* Live Creator Master Database module. Fictional demo data lives only in the existing prototype screens and never mixes with these records. */
+const esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmt=v=>v==null||v===""?"—":new Date(v).toLocaleString("en-GB",{day:"2-digit",month:"short",year:"numeric",hour:"2-digit",minute:"2-digit"});
+const dayOnly=v=>v==null||v===""?"—":new Date(v).toLocaleDateString("en-GB",{day:"2-digit",month:"short",year:"numeric"});
+const safe=v=>{try{let u=new URL(v);return /^https?:$/.test(u.protocol)&&!u.username&&!u.password?u.href:""}catch{return ""}};
+const creatorStatuses=["active","inactive","departed"];
+const accountStatuses=["unverified","active","restricted","not_working","deleted"];
+const accountStatusLabels={unverified:"Unverified",active:"Active",restricted:"Restricted",not_working:"Not working",deleted:"Deleted"};
+export function createCreatorMaster({render,head,button,kpi,table,toast,showModal,modal,label,input,area,select,btn}){
+ let booted=false,mode=null,staff=[],creators=[],memberships=[],accounts=[],audit=[],directoryError="",loading=false;
+ let tab="Creators",creatorFilter={q:"",status:"",archive:"active"},mappingFilter={q:"",platform:"",status:"",mapped:"unmapped",includeMapped:false},selected=new Set(),confirmState=null,results=null,expandedCreator=null;
+ const isAdmin=()=>currentRole()==="admin";
+ const roleLabel=()=>({admin:"Administrator",management:"Management",ccm:"CCM"})[currentRole()]||"Staff";
+ const creator=id=>creators.find(c=>c.id===id);
+ const cname=id=>creator(id)?.display_name||"—";
+ const membershipsFor=id=>memberships.filter(m=>m.creator_id===id);
+ const activeMembershipsFor=id=>membershipsFor(id).filter(m=>!m.ended_at);
+ const accountsFor=id=>accounts.filter(a=>a.creator_id===id);
+ const unmapped=()=>accounts.filter(a=>!a.creator_id);
+ const staffName=uid=>staff.find(s=>s.user_id===uid)?.display_name||"Staff member";
+ function filterCreators(){
+  const q=creatorFilter.q.toLowerCase();
+  return creators.filter(c=>{
+   if(creatorFilter.status&&c.status!==creatorFilter.status)return false;
+   const archived=Boolean(c.archived_at);
+   if(creatorFilter.archive==="active"&&archived)return false;
+   if(creatorFilter.archive==="archived"&&!archived)return false;
+   return !q||[c.display_name,c.fin_creator_id,c.infloww_creator_id].join(" ").toLowerCase().includes(q);
+  });
+ }
+ function suggestion(account){
+  if(account.creator_id)return null;
+  const source=(account.source_profile_name||"").toLowerCase().trim();
+  if(!source||source.length<3)return null;
+  const exact=creators.find(c=>c.display_name.toLowerCase()===source);
+  if(exact)return {creator:exact.id,kind:"exact"};
+  const partial=creators.find(c=>c.display_name.toLowerCase().includes(source)||source.includes(c.display_name.toLowerCase()));
+  return partial?{creator:partial.id,kind:"similar"}:null;
+ }
+ function mappedFilter(a){
+  if(mappingFilter.mapped==="unmapped")return !a.creator_id;
+  if(mappingFilter.mapped==="mapped")return Boolean(a.creator_id);
+  return true;
+ }
+ function filterAccounts(){
+  const q=mappingFilter.q.toLowerCase();
+  return accounts.filter(a=>{
+   if(!mappedFilter(a))return false;
+   if(!mappingFilter.includeMapped&&a.creator_id)return false;
+   if(mappingFilter.platform&&a.platform!==mappingFilter.platform)return false;
+   if(mappingFilter.status&&a.account_status!==mappingFilter.status)return false;
+   const archived=Boolean(a.archived_at);
+   if(creatorFilter.archive==="active"&&archived)return false;
+   return !q||[a.handle,a.current_handle,a.external_id,a.source_profile_name,cname(a.creator_id),a.platform].join(" ").toLowerCase().includes(q);
+  });
+ }
+ function statusPill(s){const cls={active:"green",inactive:"amber",departed:"gray"}[s]||"";return '<span class="badge '+cls+'">'+esc(s)+'</span>'}
+ function accPill(s){const cls={active:"green",unverified:"amber",restricted:"amber",not_working:"red",deleted:"gray"}[s]||"gray";return '<span class="badge '+cls+'">'+esc(accountStatusLabels[s]||s)+'</span>'}
+ function view(){
+  if(!booted&&signedIn())boot();
+  if(mode==="demo")return "";
+  if(!signedIn()){
+   return '<div class="gate"><div class="gate-card"><div class="logo">LM</div><h1>CCM Operations Hub</h1><p class="muted">Sign in with your approved staff account to use the live Creator Master Database. Fictional demo data is never shown or mixed with live records.</p>'+(directoryError?'<div class="note warning">'+esc(directoryError)+'</div>':"")+'<form id="gate-login"><label>Email<input type="email" name="email" required autocomplete="username"></label><label>Password<input type="password" name="password" required autocomplete="current-password"></label><div class="actions"><button class="primary" type="submit">Sign in</button></div><p class="gate-error" data-gate-error></p></form><button class="ghost" data-gate-demo>Continue in Demo Mode (fictional data)</button></div></div>';
+  }
+  return viewLive();
+ }
+ function viewLive(){
+  if(loading)return head("Creator Master Database","Loading live records…")+'<div class="pane">Loading…</div>';
+  if(directoryError)return head("Creator Master Database","Live data unavailable")+'<div class="note warning"><strong>Live data could not be loaded.</strong><p>'+esc(directoryError)+'</p></div><button data-cm-action="reload">Retry</button>';
+  const tabs=["Creators","Account mapping","My portfolio","Audit history"].filter(t=>t!=="My portfolio"||currentRole()==="ccm");
+  if(!tabs.includes(tab))tab=tabs[0];
+  let h=head("Creator Master Database","Live Supabase records · "+roleLabel()+" view",button("Sign out",'data-cm-action="signout"'));
+  h+='<div class="tabs">'+tabs.map(t=>button(t,'data-cm-tab="'+t+'" aria-pressed="'+(tab===t)+'"',tab===t?"active":"")).join("")+'</div>';
+  if(tab==="Creators")return h+creatorsView();
+  if(tab==="Account mapping")return h+mappingView();
+  if(tab==="My portfolio")return h+portfolioView();
+  return h+auditView();
+ }
+ function creatorsView(){
+  const rows=filterCreators();
+  let h='<div class="pane"><div class="filters"><label>Find<input data-cm-cfilter="q" value="'+esc(creatorFilter.q)+'" placeholder="Name or ID"></label><label>Status<select data-cm-cfilter="status">'+["","active","inactive","departed"].map(s=>'<option value="'+esc(s)+'" '+(creatorFilter.status===s?"selected":"")+'>'+esc(s||"All statuses")+'</option>').join("")+'</select></label><label>Archived<select data-cm-cfilter="archive"><option value="active" '+(creatorFilter.archive==="active"?"selected":"")+'>Not archived</option><option value="archived" '+(creatorFilter.archive==="archived"?"selected":"")+'>Archived only</option><option value="all" '+(creatorFilter.archive==="all"?"selected":"")+'>All</option></select></label>'+(isAdmin()?button("＋ New creator",'data-cm-action="newcreator"',"primary"):"")+'</div></div>';
+  h+='<div class="kpis">'+kpi("Creators shown",rows.length,creators.length+" total in live database")+kpi("Mapped accounts",accounts.filter(a=>a.creator_id).length,"of "+accounts.length+" source accounts")+kpi("Unmapped",unmapped().length,"Awaiting review")+'</div>';
+  if(!rows.length)return h+'<div class="pane">No creators match. '+(creators.length?"Adjust the filters.":"Create the first creator record.")+'</div>';
+  return h+table(["Creator","Status","FIN ID","Infloww ID","CCMs","Accounts",""],rows.map(c=>{
+   const ms=activeMembershipsFor(c.id);
+   return '<tr data-cm-expand="'+c.id+'"><td><strong>'+esc(c.display_name)+'</strong>'+(c.archived_at?' <span class="badge gray">Archived '+dayOnly(c.archived_at)+'</span>':"")+'</td><td>'+statusPill(c.status)+'</td><td>'+esc(c.fin_creator_id||"—")+'</td><td>'+esc(c.infloww_creator_id||"—")+'</td><td>'+esc(ms.map(m=>staffName(m.user_id)+(m.is_primary?" (primary)":"")).join(", ")||"—")+'</td><td>'+accountsFor(c.id).length+'</td><td class="si-actions">'+button("Open profile",'data-cm-open="'+c.id+'"',"small")+'</td></tr>';
+  }));
+ }
+ function creatorProfile(id){
+  const c=creator(id);if(!c)return creatorsView();
+  const ms=membershipsFor(id),acs=accountsFor(id),events=audit.filter(e=>e.entity_type==='creator'&&e.entity_id===id||e.entity_type==='membership'&&JSON.stringify(e.detail||{}).creator_id===id||e.entity_type==='account'&&acs.some(a=>a.id===e.entity_id));
+  expandedCreator=id;
+  let h=head(c.display_name,[c.status,"FIN "+(c.fin_creator_id||"—"),"Infloww "+(c.infloww_creator_id||"—")].join(" · "),button("Back to creators",'data-cm-action="back"'));
+  h+='<div class="kpis">'+kpi("Status",c.status,"Archived: "+(c.archived_at?dayOnly(c.archived_at):"no"))+kpi("Assigned CCMs",ms.filter(m=>!m.ended_at).length,ms.filter(m=>m.is_primary&&!m.ended_at).length+" primary")+kpi("Mapped accounts",acs.length,acs.filter(a=>!a.archived_at).length+" not archived")+'</div>';
+  if(isAdmin())h+='<div class="actions">'+button("Edit creator",'data-cm-edit="'+c.id+'"')+button(c.archived_at?"Restore":"Archive",'data-cm-archive="'+c.id+'"')+(c.archived_at?"":button("Assign CCM",'data-cm-assign="'+c.id+'"')+button("Map accounts",'data-cm-map="'+c.id+'"'))+'</div>';
+  h+='<div class="split"><section class="panel"><h2>CCM assignments</h2>'+(ms.length?table(["CCM","Role","Primary","Assigned","Ended"],ms.map(m=>'<tr><td>'+esc(staffName(m.user_id))+'</td><td>'+esc(m.role)+'</td><td>'+(m.is_primary?"Yes":"")+'</td><td>'+dayOnly(m.assigned_at)+'</td><td>'+(m.ended_at?dayOnly(m.ended_at):"Active")+'</td></tr>')):'<p class="muted">No CCM assignments.</p>')+'</section>';
+  h+='<section class="panel"><h2>Mapped social accounts</h2>'+(acs.length?table(["Platform","Handle (current)","Status","Verified"],acs.map(a=>{const u=safe(a.profile_url);return '<tr><td>'+esc(a.platform)+'</td><td>'+(u?'<a href="'+esc(u)+'" target="_blank" rel="noopener noreferrer">'+esc(a.current_handle||a.handle)+'</a>':esc(a.current_handle||a.handle))+'</td><td>'+accPill(a.account_status)+'</td><td>'+dayOnly(a.mapping_verified_at)+'</td></tr>'})):'<p class="muted">No accounts mapped.</p>')+'</section></div>';
+  h+='<section class="panel"><h2>Audit history (recorded by the database)</h2>'+(events.length?table(["When","Event","Detail"],events.slice(0,50).map(e=>'<tr><td>'+fmt(e.occurred_at)+'</td><td>'+esc(e.event_type)+'</td><td class="audit-detail">'+esc(JSON.stringify(e.detail||{}).slice(0,180))+'</td></tr>')):'<p class="muted">No recorded changes yet.</p>')+'</section>';
+  return h;
+ }
+ function mappingView(){
+  const rows=filterAccounts();
+  const platforms=[...new Set(accounts.map(a=>a.platform))].sort();
+  const creatorOpts=creators.map(c=>({value:c.id,label:c.display_name}));
+  let h='<div class="pane"><div class="filters"><label>Find<input data-cm-mfilter="q" value="'+esc(mappingFilter.q)+'" placeholder="Handle, ID or creator"></label><label>Platform<select data-cm-mfilter="platform">'+['',...platforms].map(p=>'<option value="'+esc(p)+'" '+(mappingFilter.platform===p?"selected":"")+'>'+esc(p||"All platforms")+'</option>').join("")+'</select></label><label>Status<select data-cm-mfilter="status">'+['',...accountStatuses].map(s=>'<option value="'+esc(s)+'" '+(mappingFilter.status===s?"selected":"")+'>'+esc(s?accountStatusLabels[s]:"All statuses")+'</option>').join("")+'</select></label><label>Mapping<select data-cm-mfilter="mapped"><option value="unmapped" '+(mappingFilter.mapped==="unmapped"?"selected":"")+'>Unmapped only</option><option value="mapped" '+(mappingFilter.mapped==="mapped"?"selected":"")+'>Mapped only</option><option value="all" '+(mappingFilter.mapped==="all"?"selected":"")+'>All</option></select></label><label class="check"><input type="checkbox" data-cm-mapped-toggle '+(mappingFilter.includeMapped?"checked":"")+'>Include mapped accounts</label></div></div>';
+  h+='<div class="pane"><div class="actions"><span>'+selected.size+' selected of '+rows.length+' shown</span>'+button("Select all filtered",'data-cm-action="selectall"',"small")+button("Clear selection",'data-cm-action="clearsel"',"small")+(isAdmin()?button("Assign to creator",'data-cm-action="bulkassign"',"primary"):"")+'</div></div>';
+  if(!rows.length)return h+'<div class="pane">No accounts match these filters.</div>';
+  return h+table(["","Platform","Original handle","Current handle","Suggested creator","Assigned creator","Status","Profile",""],rows.slice(0,300).map(a=>{
+   const sug=suggestion(a),u=safe(a.profile_url);
+   return '<tr><td><input type="checkbox" data-cm-select="'+a.id+'" '+(selected.has(a.id)?"checked":"")+' aria-label="Select '+esc(a.handle)+'"></td><td>'+esc(a.platform)+'</td><td><code>'+esc(a.handle)+'</code><br><small>Imported: '+esc(a.source_profile_name||"—")+'</small></td><td>'+esc(a.current_handle||"—")+'</td><td>'+(sug?'<span class="badge amber">'+esc(cname(sug.creator))+' · '+sug.kind+'</span>':"")+'</td><td>'+(a.creator_id?esc(cname(a.creator_id)):'<span class="badge gray">Unmapped</span>')+'</td><td>'+accPill(a.account_status)+'</td><td>'+(u?'<a href="'+esc(u)+'" target="_blank" rel="noopener noreferrer">Open</a>':"—")+'</td><td class="si-actions">'+(isAdmin()?button("Edit mapping",'data-cm-editmap="'+a.id+'"',"small")+(a.creator_id?button("Correct assignment",'data-cm-editmap="'+a.id+'" data-cm-correct="1"',"small"):""):"")+'</td></tr>';
+  }))+(rows.length>300?'<div class="pane"><small class="muted">Showing first 300 of '+rows.length+' matching accounts. Refine filters to see more.</small></div>':"");
+ }
+ function portfolioView(){
+  const mine=memberships.filter(m=>!m.ended_at).map(m=>m.creator_id).filter((v,i,arr)=>arr.indexOf(v)===i);
+  const rows=creators.filter(c=>mine.includes(c.id));
+  return head("My portfolio","Creators assigned to you · read-only")+'<div class="kpis">'+kpi("Assigned creators",rows.length,"Live assignments")+kpi("Linked accounts",accounts.filter(a=>a.creator_id&&mine.includes(a.creator_id)).length,"Mapped source accounts")+'</div>'+(rows.length?table(["Creator","Status","Accounts"],rows.map(c=>'<tr data-cm-expand="'+c.id+'"><td><strong>'+esc(c.display_name)+'</strong></td><td>'+statusPill(c.status)+'</td><td>'+accountsFor(c.id).length+'</td></tr>')):'<div class="pane">No active assignments yet. An administrator assigns creators to your account.</div>');
+ }
+ function auditView(){
+  return head("Audit history","Database-recorded changes with actor and timestamp")+table(["When","Entity","Event","Detail"],audit.slice(0,200).map(e=>'<tr><td>'+fmt(e.occurred_at)+'</td><td>'+esc(e.entity_type||"")+'</td><td>'+esc(e.event_type)+'</td><td class="audit-detail">'+esc(JSON.stringify(e.detail||{}).slice(0,180))+'</td></tr>'));
+ }
+ function boot(){booted=true;loading=true;render();refreshData(true)}
+ async function refreshData(showErrors){
+  loading=true;render();
+  try{
+   if(!staff.length)staff=await loadStaffDirectory();
+   const [cs,ms,acs]=await Promise.all([loadMasterCreators(),loadMembershipRecords(),loadMappingAccounts()]);
+   creators=cs;memberships=ms;accounts=acs;
+   try{audit=await loadAuditEvents()}catch{audit=[]}
+   directoryError="";
+  }catch(e){directoryError=e.message||"Live data could not be loaded."}
+  loading=false;render();
+ }
+ function creatorForm(id){
+  const c=id?creator(id):{display_name:"",fin_creator_id:"",infloww_creator_id:"",status:"active"};
+  openForm(id?"Edit creator":"New creator",label("Display name *",input("display_name",c.display_name,"text","required"))+label("Status",select("status",creatorStatuses,c.status))+label("FIN creator ID",input("fin_creator_id",c.fin_creator_id||""))+label("Infloww creator ID",input("infloww_creator_id",c.infloww_creator_id||"")),async d=>{
+   if(!d.display_name.trim())return toast("Display name is required.");
+   const patch={display_name:d.display_name.trim(),status:d.status,fin_creator_id:d.fin_creator_id.trim()||null,infloww_creator_id:d.infloww_creator_id.trim()||null};
+   if(id)await restUpdate('ccm_creators',id,patch);else await restInsert('ccm_creators',patch);
+   await refreshData();toast(id?"Creator updated.":"Creator created.");
+  });
+ }
+ function archiveCreator(id){
+  const c=creator(id);
+  openForm(c.archived_at?"Restore creator":"Archive creator",label("Reason / note",area("reason","","required"),"full"),async d=>{
+   if(!d.reason.trim())return toast("A reason is required.");
+   if(c.archived_at)await restUpdate('ccm_creators',id,{archived_at:null});else await restUpdate('ccm_creators',id,{archived_at:new Date().toISOString()});
+   await refreshData();toast(c.archived_at?"Creator restored.":"Creator archived.");
+  });
+ }
+ function assignForm(creatorId){
+  const c=creator(creatorId);
+  const available=staff.filter(s=>s.enabled&&!activeMembershipsFor(creatorId).some(m=>m.user_id===s.user_id));
+  openForm("Assign CCM to "+c.display_name,label("Staff member",'<select name="user_id" required>'+available.map(s=>'<option value="'+s.user_id+'">'+esc(s.display_name||s.user_id.slice(0,8))+' · '+esc(s.role)+'</option>').join("")+'</select>')+label("Primary for this creator",'<select name="is_primary"><option value="">No</option><option value="1">Yes</option></select>'),async d=>{
+   await restInsert('ccm_creator_memberships',{creator_id:creatorId,user_id:d.user_id,role:'ccm',is_primary:d.is_primary==="1"});
+   await refreshData();toast("CCM assigned.");
+  });
+ }
+ function editMapping(accountId,correctMode){
+  const a=accounts.find(x=>x.id===accountId),creatorOpts=[{value:"",label:"— Unassigned —"},...creators.map(c=>({value:c.id,label:c.display_name}))];
+  const reassign=correctMode&&a.creator_id;
+  openForm(reassign?"Correct assignment · "+a.handle:"Edit mapping · "+a.handle,
+   (reassign?'<div class="note warning">This account is currently assigned to <strong>'+esc(cname(a.creator_id))+'</strong>. Transferring it to another creator requires your explicit confirmation below and will be recorded in the audit trail.</div>':"")+
+   label("Assigned creator",select("creator_id",creatorOpts,a.creator_id||""))+label("Current handle (correction)",input("current_handle",a.current_handle||""))+label("Profile URL",input("profile_url",a.profile_url||"","url"))+label("Account status",select("account_status",accountStatuses,a.account_status))+
+   (reassign?label("Confirm transfer",' <input type="checkbox" name="confirm_transfer" required> I confirm moving this account from '+esc(cname(a.creator_id))+' to the creator chosen above.',"full"):""),
+  async d=>{
+   if(d.profile_url&&!safe(d.profile_url))return toast("Profile URL must be a valid http(s) address.");
+   const patch={creator_id:d.creator_id||null,current_handle:d.current_handle.trim()||null,profile_url:d.profile_url.trim()||null,account_status:d.account_status};
+   await restUpdate('ccm_social_accounts',accountId,patch);
+   await refreshData();toast("Mapping saved.");
+  });
+ }
+ function bulkAssign(){
+  if(!selected.size)return toast("Select at least one account first.");
+  const ids=[...selected].map(id=>accounts.find(a=>a.id===id)).filter(Boolean);
+  const conflicts=ids.filter(a=>a.creator_id);
+  confirmState={ids,target:null,confirmed:false};
+  renderConfirm(ids,conflicts);
+ }
+ function renderConfirm(ids,conflicts){
+  const creatorOpts=creators.map(c=>({value:c.id,label:c.display_name}));
+  let body='<p><strong>'+ids.length+'</strong> account(s) selected.</p><label>Proposed creator'+select("target",[{value:"",label:"— Choose creator —"},...creatorOpts],"")+'</label>';
+  body+='<div class="bulk-review"><table><thead><tr><th>Account</th><th>Platform</th><th>Current creator</th><th>Proposed</th></tr></thead><tbody>'+ids.map(a=>'<tr data-confirm-row="'+a.id+'"><td>'+esc(a.handle)+'</td><td>'+esc(a.platform)+'</td><td>'+(a.creator_id?esc(cname(a.creator_id)):'<span class="badge gray">Unmapped</span>')+'</td><td class="proposed">—</td></tr>').join("")+'</tbody></table></div>';
+  if(conflicts.length)body+='<div class="note warning"><strong>'+conflicts.length+' account(s) already mapped.</strong> Transferring them to a different creator requires explicit confirmation below.</div><label class="check full"><input type="checkbox" name="confirm_transfer"> I confirm reassigning the already-mapped account(s) listed above</label>';
+  showModal("Bulk assignment confirmation",body,button("Cancel",'data-act="close"')+'<button class="primary" data-cm-action="confirmbulk">Confirm assignment</button>');
+  const sel=document.querySelector('#modal select[name="target"]');
+  sel.addEventListener("change",()=>{document.querySelectorAll("#modal [data-confirm-row]").forEach(tr=>{tr.querySelector(".proposed").textContent=sel.value?cname(sel.value):"—";tr.classList.toggle("conflict",sel.value&&conflicts.some(c=>c.id===tr.dataset.confirmRow&&cname(c.creator_id)!==cname(sel.value)))})});
+ }
+ async function applyBulk(target){
+  if(!target)return toast("Choose a creator first.");
+  const conflicts=confirmState.ids.filter(a=>a.creator_id);
+  const transferBox=document.querySelector('#modal input[name="confirm_transfer"]');
+  if(conflicts.length&&(!transferBox||!transferBox.checked))return toast("Explicit confirmation is required to reassign already-mapped accounts.");
+  modal.close();
+  const outcomes=[];
+  for(const a of confirmState.ids){
+   try{await restUpdate('ccm_social_accounts',a.id,{creator_id:target});outcomes.push({id:a.id,handle:a.handle,ok:true})}
+   catch(e){outcomes.push({id:a.id,handle:a.handle,ok:false,error:e.message})}
+  }
+  selected.clear();confirmState=null;
+  await refreshData();
+  results=outcomes;tab="Account mapping";render();
+  const fail=outcomes.filter(o=>!o.ok).length;
+  showModal("Bulk assignment results",'<p><strong>'+(outcomes.length-fail)+'</strong> succeeded, <strong>'+fail+'</strong> failed.</p><table><thead><tr><th>Account</th><th>Outcome</th></tr></thead><tbody>'+outcomes.map(o=>'<tr><td>'+esc(o.handle)+'</td><td>'+(o.ok?'<span class="badge green">Assigned</span>':'<span class="badge red">Failed: '+esc(o.error||"")+'</span>')+'</td></tr>').join("")+'</tbody></table>',button("Close",'data-act="close"'));
+ }
+ function openForm(title,body,onSave){
+  showModal(title,'<form id="cm-form" class="fieldgrid">'+body+'</form>',button("Cancel",'data-act="close"')+'<button class="primary" type="submit" form="cm-form">Save</button>');
+  document.querySelector("#cm-form").onsubmit=e=>{e.preventDefault();const d=Object.fromEntries(new FormData(e.target));Promise.resolve(onSave(d)).catch(err=>toast(err.message||"Save failed."))};
+ }
+ document.addEventListener("submit",e=>{
+  if(e.target.id!=="gate-login"||mode==="demo")return;
+  e.preventDefault();
+  const d=new FormData(e.target),err=e.target.querySelector("[data-gate-error]");
+  err.textContent="Signing in…";
+  login(d.get("email"),d.get("password")).then(async()=>{await refreshData();render()}).catch(ex=>{err.textContent=ex.message});
+ });
+ document.addEventListener("click",e=>{
+  const demo=e.target.closest("[data-gate-demo]");
+  if(demo){mode="demo";render();return}
+  if(e.target.closest("[data-cm-exitdemo]")){mode=null;render();return}
+  const el=e.target.closest("[data-cm-tab],[data-cm-action],[data-cm-cfilter],[data-cm-mfilter],[data-cm-select],[data-cm-open],[data-cm-edit],[data-cm-archive],[data-cm-assign],[data-cm-editmap],[data-cm-expand],[data-cm-map]");
+  if(!el)return;
+  const d=el.dataset;
+  if(d.cmTab){tab=d.cmTab;expandedCreator=null;render();return}
+  if(d.cmSelect!==undefined){d.cmSelect?selected.add(d.cmSelect):selected.delete(d.cmSelect);const counter=document.querySelector(".actions span");if(counter&&document.querySelector("[data-cm-select]")){const shown=filterAccounts().length;counter.textContent=selected.size+" selected of "+shown+" shown"}return}
+  if(d.cmOpen){const h=creatorProfile(d.cmOpen);document.querySelector(".content").innerHTML=h;return}
+  if(d.cmExpand){const h=creatorProfile(d.cmExpand);document.querySelector(".content").innerHTML=h;return}
+  if(d.cmCfilter!==undefined){creatorFilter[d.cmCfilter]=el.value;render();return}
+  if(d.cmMfilter!==undefined){mappingFilter[d.cmMfilter]=el.value;render();return}
+  if(d.cmAction==="signout"){disconnect();mode=null;creators=[];accounts=[];memberships=[];staff=[];audit=[];render();return}
+  if(d.cmAction==="reload"){refreshData();return}
+  if(!signedIn())return;
+  if(d.cmAction==="newcreator"){creatorForm();return}
+  if(d.cmEdit){creatorForm(d.cmEdit);return}
+  if(d.cmArchive){archiveCreator(d.cmArchive);return}
+  if(d.cmAssign){assignForm(d.cmAssign);return}
+  if(d.cmEditmap){editMapping(d.cmEditmap,Boolean(d.cmCorrect));return}
+  if(d.cmMap){tab="Account mapping";mappingFilter.q=creator(d.cmMap)?.display_name||"";render();return}
+  if(d.cmAction==="selectall"){filterAccounts().slice(0,300).forEach(a=>selected.add(a.id));render();return}
+  if(d.cmAction==="clearsel"){selected.clear();render();return}
+  if(d.cmAction==="bulkassign"){bulkAssign();return}
+  if(d.cmAction==="confirmbulk"){const target=document.querySelector('#modal select[name="target"]')?.value;applyBulk(target);return}
+ });
+ document.addEventListener("change",e=>{
+  if(e.target.matches("[data-cm-mapped-toggle]")){mappingFilter.includeMapped=e.target.checked;if(!mappingFilter.includeMapped)mappingFilter.mapped="unmapped";selected.clear();render()}
+ });
+ return {view,isDemo:()=>mode==="demo",exitDemo(){mode=null;render()}};
+}
