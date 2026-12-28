@@ -106,6 +106,32 @@ export async function inflowwCall(mode,opts={}){
 export function inflowwStatus(){return inflowwCall('status')}
 export function inflowwTest(){return inflowwCall('test')}
 export function inflowwPreview(limit,cursor){return inflowwCall('preview',{limit,cursor})}
+// Phase 7B: reviewed creator import staging. The caller always supplies a fresh batch UUID
+// (including for page 1); only page/cursor/limit travel — never creator records.
+export async function inflowwStage(batch_id,page,cursor,limit){
+ if(!token)throw edgeError('auth','Sign in first. Your session may have expired.');
+ if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(batch_id||'')))throw edgeError('generic','A batch ID is required before staging.');
+ const n=limit==null||limit===''?25:Math.max(1,Math.min(100,Math.round(Number(limit))||25));
+ const r=await fetch(config.url+'/functions/v1/ccm-infloww-stage',{method:'POST',headers:headers({'Content-Type':'application/json'}),body:JSON.stringify({batch_id,page,cursor:cursor||null,limit:n})});
+ const text=await r.text();let parsed=null;try{parsed=text?JSON.parse(text):null}catch{}
+ if(!r.ok)throw inflowwError(r.status,parsed);
+ return parsed;
+}
+export async function loadInflowwBatches(){
+ return all('ccm_infloww_import_batches','id,created_by,created_at,status,next_page,next_cursor,ready_at','created_at.desc');
+}
+export async function loadInflowwRows(batchId){
+ return all('ccm_infloww_import_rows','id,batch_id,external_account_id,platform,source_name,source_nickname,source_username,fetched_at,status,version,reviewed_by,reviewed_at,review_reason,resolved_account_id','id',{batch_id:'eq.'+batchId});
+}
+export async function loadInflowwAccounts(){
+ return all('ccm_infloww_accounts','id,creator_id,external_account_id,platform,source_name,source_nickname,source_username,account_type,archived_at,version,linked_by,linked_at,updated_by,updated_at,last_verified_at','id');
+}
+export function inflowwReviewGroup(p_batch,p_action,p_creator,p_name,p_reason,p_items){
+ return rpc('ccm_infloww_review_group',{p_batch,p_action,p_creator:p_creator||null,p_name:p_name||null,p_reason,p_items});
+}
+export function inflowwAccountCommand(p_account,p_expected_version,p_expected_creator,p_action,p){
+ return rpc('ccm_infloww_account_command',{p_account,p_expected_version,p_expected_creator,p_action,p:p||{}}).then(r=>typeof r==='string'?Number(r):r);
+}
 export async function logout(){
  if(token)try{await fetch(config.url+'/auth/v1/logout',{method:'POST',headers:{apikey:config.key,Authorization:'Bearer '+token}})}catch{}
  token=null;uid=null;role=null;staffName=null;staffEmail=null;

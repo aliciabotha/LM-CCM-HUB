@@ -1,10 +1,12 @@
-// Phase 7A: Infloww connection card + creator import preview.
-// Uses the deployed ccm-infloww-preview edge function through the authenticated transport.
-// Administrator-only end to end: management and signed-out users never invoke the function and
-// never see credential results or creator information. No import, merge, archive or automatic
-// mapping happens here — Import/Merge stay disabled until the reviewed import foundation lands.
-// Matching uses infloww_creator_id (the external creator ID) as the stable identity, never
-// name or username. Search filters loaded pages only.
+// Phase 7A/7B: Infloww connection card, creator import preview and reviewed import workspace.
+// Uses the deployed ccm-infloww-preview and ccm-infloww-stage edge functions through the
+// authenticated transport. Administrator-only end to end: management and signed-out users
+// never invoke the functions and never see credential results or creator information.
+// 7B adds reviewed staging: every batch carries an app-generated UUID (even for page 1),
+// only page/cursor/limit are ever sent, batches can be cancelled and resumed, review unlocks
+// only when the batch reports ready, grouping is an explicit atomic confirmed action (create /
+// link / reject, max 50 rows, reason required), and stale versions reload instead of retrying.
+// Matching uses the external Infloww ID as the stable identity — never name or username.
 import * as t from './supabase-historical.js';
 
 const esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -14,26 +16,40 @@ function R(){if(hooks.render)hooks.render()}
 function toast(msg){if(hooks.toast)hooks.toast(msg)}
 
 const PAGE_SIZE=25,MAX_LIMIT=100,COOLDOWN_SECONDS=60,MAX_PAGES=200;
+const GROUP_MAX=50;
+const ACCOUNT_TYPES=['main','free','oftv','vip','other','unclassified'];
 
 let state={
  card:null,cardState:null,cardError:null,testBusy:false,testCooldown:0,testError:null,
  previewState:null,previewError:null,denied:false,
  creators:[],pagesLoaded:0,loadedTotal:null,allLoaded:false,nextCursor:null,
  loadingMore:false,loadAll:false,cancelRequested:false,
- search:'',matched:[],unmatched:[],ambiguous:[],masters:null
+ search:'',matched:[],unmatched:[],ambiguous:[],masters:null,
+ stage:null,batches:[],batchesState:null,batchesError:null,iwAccounts:[],
+ rows:[],reviewState:null,reviewError:null,
+ selection:new Set(),draft:{action:'create',name:'',creatorId:'',reason:''},
+ typeChoices:new Map(),groupError:null,groupBusy:false,
+ results:null,summary:null,createdCount:0
 };
-function resetState(){
- state={card:null,cardState:null,cardError:null,testBusy:false,testCooldown:0,testError:null,
+function freshState(){
+ return {card:null,cardState:null,cardError:null,testBusy:false,testCooldown:0,testError:null,
   previewState:null,previewError:null,denied:false,
   creators:[],pagesLoaded:0,loadedTotal:null,allLoaded:false,nextCursor:null,
   loadingMore:false,loadAll:false,cancelRequested:false,
-  search:'',matched:[],unmatched:[],ambiguous:[],masters:null};
+  search:'',matched:[],unmatched:[],ambiguous:[],masters:null,
+  stage:null,batches:[],batchesState:null,batchesError:null,iwAccounts:[],
+  rows:[],reviewState:null,reviewError:null,
+  selection:new Set(),draft:{action:'create',name:'',creatorId:'',reason:''},
+  typeChoices:new Map(),groupError:null,groupBusy:false,
+  results:null,summary:null,createdCount:0};
 }
+function resetState(){state=freshState()}
 export function invalidate(){resetState()}
 export function reset(){resetState()}
 export function getState(){return state}
 
 const isAdmin=()=>t.signedIn()&&t.currentRole()==='admin';
+const uuid=()=>typeof crypto!=='undefined'&&crypto.randomUUID?crypto.randomUUID():'11111111-2222-4333-8444-555555555555';
 
 // --- Connection card (admin only) ---
 export async function loadCard(){
@@ -82,29 +98,25 @@ function cardView(){
  '<div class="inline" style="margin-top:10px"><button class="primary" data-iw-test '+(state.testBusy?'disabled':'')+'>'+(state.testBusy?'Testing connection…':'Test connection')+'</button>'+
  (state.testCooldown&&Date.now()-state.testCooldown<COOLDOWN_SECONDS*1000?'<small class="muted"> Next test available in '+Math.ceil((state.testCooldown+COOLDOWN_SECONDS*1000-Date.now())/1000)+'s.</small>':'')+
  '</div>'+
- '<p class="muted" style="margin-top:8px">Creator import preview lives under Creator Management → Infloww Import Preview.</p>'+
+ '<p class="muted" style="margin-top:8px">Reviewed creator import lives under Creator Management → Infloww Creator Import.</p>'+
  '</section>';
 }
 function retryCardBtn(){return '<div class="inline" style="margin-top:10px"><button class="small" data-iw-reload-card>Reload</button></div>'}
 
-// --- Import preview page ---
+// --- Import workspace page ---
 export function previewView(){
- if(!t.signedIn())return headless("Infloww Import Preview","Sign in to view the Infloww creator import preview.")+'<div class="panel"><p class="muted">Available to administrators only.</p></div>';
- if(!isAdmin())return headless("Infloww Import Preview","Access denied")+'<div class="panel"><div class="note warning"><strong>Access denied.</strong><p>Administrator role required. Your staff role is not permitted to view Infloww creator data.</p></div></div>';
- if(state.previewState==='expired')return headless("Infloww Import Preview","Session expired")+'<div class="panel"><div class="note warning"><strong>Your session has expired.</strong><p>'+esc(state.previewError||'Sign in again to continue.')+'</p></div>'+previewRetryBtn()+'</div>';
- if(state.previewState==='denied')return headless("Infloww Import Preview","Access denied")+'<div class="panel"><div class="note warning"><strong>Access denied.</strong><p>'+esc(state.previewError||'Administrator role required.')+'</p></div></div>';
- if(state.previewState==='error')return headless("Infloww Import Preview","Preview error")+'<div class="panel"><div class="note warning"><strong>The preview could not be loaded.</strong><p>'+esc(state.previewError||'')+'</p></div>'+previewRetryBtn()+'</div>';
- return headless("Infloww Import Preview","Connected Infloww creators with normalized fields. Review only — import, merge and automatic mapping stay disabled until the reviewed database import foundation is implemented.")+
-  importNotice()+
+ if(!t.signedIn())return headless("Infloww Creator Import","Sign in to view the reviewed Infloww creator import.")+'<div class="panel"><p class="muted">Available to administrators only.</p></div>';
+ if(!isAdmin())return headless("Infloww Creator Import","Access denied")+'<div class="panel"><div class="note warning"><strong>Access denied.</strong><p>Administrator role required. Your staff role is not permitted to view Infloww creator data.</p></div></div>';
+ if(state.previewState==='expired')return headless("Infloww Creator Import","Session expired")+'<div class="panel"><div class="note warning"><strong>Your session has expired.</strong><p>'+esc(state.previewError||'Sign in again to continue.')+'</p></div>'+previewRetryBtn()+'</div>';
+ if(state.previewState==='denied')return headless("Infloww Creator Import","Access denied")+'<div class="panel"><div class="note warning"><strong>Access denied.</strong><p>'+esc(state.previewError||'Administrator role required.')+'</p></div></div>';
+ if(state.previewState==='error'&&!state.stage)return headless("Infloww Creator Import","Preview error")+'<div class="panel"><div class="note warning"><strong>The preview could not be loaded.</strong><p>'+esc(state.previewError||'')+'</p></div>'+previewRetryBtn()+'</div>';
+ return headless("Infloww Creator Import","Stage live Infloww accounts into a reviewed batch, then group each account under a new or existing master creator. Nothing is imported without an explicit confirmed decision.")+
+  stageView()+
+  reviewView()+
   '<div class="split"><section class="panel">'+toolbar()+tableBlock()+'</section></div>'+
   summaryView();
 }
 function headless(title,sub){return '<div class="header"><div><h1>'+esc(title)+'</h1><p>'+esc(sub)+'</p></div></div>'}
-function importNotice(){return '<div class="note si-note"><strong>Review only · import disabled by design</strong><span>Nothing shown here creates, merges, archives or automatically maps any creator record. Import controls unlock only after the reviewed database import foundation is implemented.</span></div>'+
- '<div class="inline" style="margin-bottom:12px"><button class="small" disabled aria-disabled="true" title="Import is disabled until the reviewed database import foundation is implemented.">Import selected creators</button>'+
- '<button class="small" disabled aria-disabled="true" title="Merge is disabled until the reviewed database import foundation is implemented.">Merge duplicates</button>'+
- '<button class="small" disabled aria-disabled="true" title="Automatic mapping is disabled until the reviewed database import foundation is implemented.">Apply suggested matches</button>'+
- '<small class="muted">Import, merge and automatic mapping are locked pending the reviewed import foundation.</small></div>'}
 function previewRetryBtn(){return '<div class="inline" style="margin-top:10px"><button class="small" data-iw-reload>Reload</button></div>'}
 function toolbar(){
  const shown=filteredCreators().length,loaded=state.creators.length;
@@ -150,7 +162,330 @@ function summaryView(){
 }
 function kpiBox(l,v){return '<div class="note"><small>'+esc(l)+'</small><br><strong>'+esc(String(v))+'</strong></div>'}
 
-// --- Preview data loading ---
+// --- 7B: staging ---
+function stageView(){
+ if(state.stage)return stageActiveView();
+ if(state.batchesState==='loading')return '<section class="panel"><h2>Import staging</h2><p class="muted">Checking for incomplete batches…</p></section>';
+ let h='<section class="panel"><h2>Import staging</h2><p class="muted">Staging pulls provider accounts into a review batch stored in the database. The batch keeps its progress, so you can cancel and resume later. Staging never creates or links a creator by itself.</p>';
+ if(state.batchesState==='error')h+='<div class="note warning"><strong>Existing batches could not be read.</strong><p>'+esc(state.batchesError||'')+'</p></div>';
+ h+='<div class="inline" style="margin:10px 0"><button class="primary" data-iw-stage-start>Start new import batch</button></div>';
+ if(state.batches.length){
+  h+='<h3>Recent batches</h3>'+tableWrap(["Batch","Created","Status","Progress",""],state.batches.slice(0,8).map(b=>'<tr><td><small>'+esc(b.id)+'</small></td><td>'+esc(fmt(b.created_at))+'</td><td>'+(b.status==='ready'?'<span class="badge green">Ready for review</span>':'<span class="badge amber">Collecting — resumable</span>')+'</td><td>next page '+esc(String(b.next_page))+'</td><td class="si-actions">'+(b.status==='collecting'?'<button class="small" data-iw-resume="'+esc(b.id)+'">Resume</button>':'<button class="small" data-iw-review-batch="'+esc(b.id)+'">Review</button>')+'</td></tr>'));
+ }else if(state.batchesState==='ok'){
+  h+='<p class="muted">No import batches yet.</p>';
+ }
+ return h+'</section>';
+}
+function stageActiveView(){
+ const s=state.stage;
+ let h='<section class="panel"><h2>Import staging · batch in progress</h2>';
+ h+='<div class="kpis" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr))">'+
+  kpiBox('Batch',s.batchId.slice(0,8)+'…')+
+  kpiBox('Status',s.status==='ready'?'Ready for review':'Collecting')+
+  kpiBox('Pages staged',String(s.pagesFetched))+
+  kpiBox('Accounts staged',String(s.rowsStaged))+'</div>';
+ if(s.error)h+='<div class="note warning"><strong>Staging stopped with an error.</strong><p>'+esc(s.error)+'</p></div>';
+ if(s.status!=='ready'){
+  h+='<div class="inline" style="margin:10px 0">'+
+  '<button class="primary" data-iw-stage-next '+(s.running?'disabled':'')+'>'+(s.running?'Staging page '+(s.pagesFetched+1)+'…':'Stage next page')+'</button>'+
+  '<button data-iw-stage-all '+(s.running?'disabled':'')+'>'+(s.auto?'Staging all remaining pages…':'Stage all remaining pages')+'</button>'+
+  '<button class="small" data-iw-stage-cancel '+(s.running?'':'disabled')+'>Cancel staging</button>'+
+  '<small class="muted">Page '+(s.pagesFetched+1)+' · batch is preserved if you stop now and can be resumed later.</small></div>';
+ }else{
+  h+='<div class="note"><strong>Batch ready.</strong> '+esc(String(s.rowsStaged))+' account(s) staged. The review section below is open — decide every account explicitly before anything is imported.</div>';
+  h+='<div class="inline" style="margin:10px 0"><button class="small" data-iw-review-open>Reload review data</button></div>';
+ }
+ return h+'</section>';
+}
+
+// --- 7B: review ---
+function reviewVisible(){return state.stage&&state.stage.status==='ready'}
+function classifyRow(row){
+ const acc=(state.iwAccounts||[]).find(a=>a.external_account_id===row.external_account_id);
+ if(acc)return {kind:'already-linked',account:acc};
+ const legacy=(state.masters||[]).filter(m=>String(m.infloww_creator_id||'').trim()===row.external_account_id);
+ if(legacy.length)return {kind:'conflicting',legacy};
+ const label=(row.source_name||row.source_nickname||row.source_username||'').trim().toLowerCase();
+ if(label&&(state.masters||[]).some(m=>(m.display_name||'').trim().toLowerCase()===label))return {kind:'duplicate-name'};
+ return {kind:'new'};
+}
+function pendingRows(){return state.rows.filter(r=>r.status==='pending')}
+function rowLabel(r){return r.source_name||r.source_nickname||r.source_username||r.external_account_id}
+function rowFilter(){
+ const q=state.search.trim().toLowerCase();
+ return pendingRows().filter(r=>!q||[r.external_account_id,r.source_name,r.source_nickname,r.source_username].join(' ').toLowerCase().includes(q));
+}
+function suggestions(){
+ const clusters=new Map();
+ for(const r of pendingRows()){
+  const key=(r.source_name||'').trim().toLowerCase();
+  if(key.length<3)continue;
+  if(!clusters.has(key))clusters.set(key,[]);
+  clusters.get(key).push(r);
+ }
+ return [...clusters.entries()].filter(([,rs])=>rs.length>1).map(([key,rs])=>({name:rs[0].source_name.trim(),rows:rs}));
+}
+function reviewView(){
+ if(!reviewVisible())return '';
+ if(state.reviewState==='loading')return '<section class="panel"><h2>Review staged accounts</h2><p class="muted">Loading staged accounts…</p></section>';
+ if(state.reviewState==='error')return '<section class="panel"><h2>Review staged accounts</h2><div class="note warning"><strong>Staged accounts could not be read.</strong><p>'+esc(state.reviewError||'')+'</p></div><button class="small" data-iw-review-open>Retry</button></section>';
+ const pending=pendingRows();
+ const buckets={already:[],conflicting:[],duplicate:[],fresh:[]};
+ for(const r of pending){const c=classifyRow(r);(c.kind==='already-linked'?buckets.already:c.kind==='conflicting'?buckets.conflicting:c.kind==='duplicate-name'?buckets.duplicate:buckets.fresh).push(r)}
+ let h='<section class="panel" style="margin-top:16px"><h2>Review staged accounts</h2>';
+ h+='<div class="kpis" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr))">'+
+  kpiBox('New accounts',buckets.fresh.length)+kpiBox('Already linked',buckets.already.length)+
+  kpiBox('Conflicting identity',buckets.conflicting.length)+kpiBox('Potential duplicate creator',buckets.duplicate.length)+
+  kpiBox('Selected',state.selection.size+' of '+GROUP_MAX)+'</div>';
+ h+=suggestionsView(buckets);
+ h+=pendingTable(pending);
+ h+=confirmPanel();
+ h+=resultsView();
+ h+=summaryPanel();
+ return h+'</section>';
+}
+function suggestionsView(){
+ const sug=suggestions();
+ if(!sug.length)return '';
+ return '<h3>Suggested groupings (suggestions only — never confirmed automatically)</h3>'+sug.slice(0,6).map((s,i)=>'<div class="listitem"><span><strong>'+esc(s.name)+'</strong> · '+s.rows.length+' related account(s): '+s.rows.map(r=>esc(r.external_account_id)).join(', ')+'</span><button class="small" data-iw-suggest="'+i+'">Use this suggestion</button></div>').join('');
+}
+function pendingTable(pending){
+ if(!pending.length)return '<p class="muted">No accounts are awaiting a decision in this batch.</p>';
+ const rows=rowFilter().map(r=>{
+  const c=classifyRow(r),selected=state.selection.has(r.id);
+  const flag=c.kind==='already-linked'?'<span class="badge green">Already linked</span>':c.kind==='conflicting'?'<span class="badge red">Conflicting identity</span>':c.kind==='duplicate-name'?'<span class="badge amber">Possible duplicate creator</span>':'<span class="badge gray">New account</span>';
+  const detail=c.kind==='already-linked'?'<br><small>Linked to: '+esc(creatorName(c.account.creator_id))+'</small>':c.kind==='conflicting'?'<br><small>Legacy Infloww ID on: '+c.legacy.map(m=>esc(m.display_name)).join(', ')+'</small>':'';
+  return '<tr><td><input type="checkbox" data-iw-select="'+esc(r.id)+'" '+(selected?'checked':'')+(state.selection.size>=GROUP_MAX&&!selected?' disabled':'')+' aria-label="Select '+esc(r.external_account_id)+'"></td><td><small>'+esc(r.external_account_id)+'</small></td><td>'+esc(rowLabel(r))+'<br><small>'+esc(r.source_username||'—')+'</small></td><td>'+flag+detail+'</td><td><small>'+esc(fmt(r.fetched_at))+'</small>'+(c.kind==='already-linked'&&r.fetched_at>c.account.last_verified_at?'<br><button class="small" data-iw-refresh="'+esc(r.id)+'">Refresh linked account</button>':'')+'</td></tr>';
+ });
+ return '<div class="inline" style="margin:10px 0"><button class="small" data-iw-selall>Select all filtered</button><button class="small" data-iw-selclear>Clear selection</button><small class="muted">'+state.selection.size+' selected · maximum '+GROUP_MAX+' per group · approval is atomic: one failure changes nothing.</small></div>'+
+  tableWrap(["","External ID","Name / username","Status","Fetched"],rows);
+}
+function creatorName(id){const m=(state.masters||[]).find(x=>x.id===id);return m?m.display_name||m.id:id||'—'}
+function confirmPanel(){
+ if(!state.selection.size)return '';
+ const chosen=[...state.selection].map(id=>state.rows.find(r=>r.id===id)).filter(Boolean);
+ const d=state.draft;
+ let h='<h3>Group decision · '+chosen.length+' account(s)</h3>';
+ if(chosen.length>=GROUP_MAX)h+='<div class="note warning">Maximum '+GROUP_MAX+' accounts per group.</div>';
+ h+='<div class="fieldgrid">'+
+ '<label class="check"><input type="radio" name="iw-target" value="new" data-iw-target="new" '+(d.action==='create'?'checked':'')+'> Group under a NEW master creator</label>'+
+ '<label class="check"><input type="radio" name="iw-target" value="existing" data-iw-target="existing" '+(d.action==='link'?'checked':'')+'> Link to an EXISTING active creator</label>';
+ if(d.action==='create'){
+  h+='<label>Master creator name (editable) <input type="text" data-iw-name value="'+esc(d.name)+'" maxlength="200" placeholder="Type the master creator name"></label>';
+ }else{
+  h+='<label>Existing creator <select data-iw-creator>'+['<option value="">— Choose creator —',...(state.masters||[]).filter(m=>!m.archived_at&&m.status==='active').map(m=>'<option value="'+esc(m.id)+'" '+(d.creatorId===m.id?'selected':'')+'>'+esc(m.display_name))].join('')+'</select></label>';
+ }
+ h+='<label>Reason (required) <textarea data-iw-reason maxlength="1000" placeholder="Why this grouping decision?">'+esc(d.reason)+'</textarea></label></div>';
+ h+='<div class="tablewrap"><table><thead><tr><th>Account</th><th>Current</th><th>Proposed classification</th><th>Conflict check</th><th></th></tr></thead><tbody>'+
+  chosen.map(r=>{
+   const c=classifyRow(r);
+   const type=state.typeChoices.get(r.id)||'unclassified';
+   const current=c.kind==='already-linked'?esc(creatorName(c.account.creator_id))+' (linked)':c.kind==='conflicting'?'<span class="badge red">Legacy ID: '+esc(c.legacy.map(m=>m.display_name).join(', '))+'</span>':c.kind==='duplicate-name'?'<span class="badge amber">Name matches existing creator</span>':'Not linked';
+   const conflict=c.kind==='conflicting'&&!(d.action==='link'&&c.legacy.some(m=>m.id===d.creatorId))?'<span class="badge red">Blocked: choose the legacy creator or remove this row</span>':c.kind==='already-linked'&&d.action==='create'?'<span class="badge red">Blocked: already linked to '+esc(creatorName(c.account.creator_id))+'</span>':'<span class="badge green">OK</span>';
+   return '<tr><td>'+esc(r.external_account_id)+'<br><small>'+esc(rowLabel(r))+'</small></td><td>'+current+'</td><td><select data-iw-type="'+esc(r.id)+'">'+ACCOUNT_TYPES.map(tp=>'<option value="'+tp+'" '+(type===tp?'selected':'')+'>'+tp+'</option>').join('')+'</select></td><td>'+conflict+'</td><td><button class="small" data-iw-remove="'+esc(r.id)+'">Remove</button></td></tr>';
+  }).join('')+'</tbody></table></div>';
+ if(state.groupError)h+='<div class="note warning"><strong>The group was not applied — nothing changed.</strong><p>'+esc(state.groupError)+'</p></div>';
+ h+='<div class="inline" style="margin:10px 0"><button class="primary" data-iw-group-submit '+(state.groupBusy?'disabled':'')+'>'+(state.groupBusy?'Applying group…':'Confirm group decision')+'</button><button class="small" data-iw-group-cancel>Cancel decision</button><small class="muted">Explicit confirmation required. The whole group is applied atomically.</small></div>';
+ return h;
+}
+function resultsView(){
+ if(!state.results)return '';
+ return '<h3>Last group result</h3><div class="tablewrap"><table><thead><tr><th>Row</th><th>Outcome</th></tr></thead><tbody>'+state.results.map(r=>'<tr><td><small>'+esc(r.row_id)+'</small></td><td>'+(r.status==='accepted'?'<span class="badge green">Linked / imported</span>':'<span class="badge gray">Rejected</span>')+'</td></tr>').join('')+'</tbody></table></div>';
+}
+function summaryPanel(){
+ if(!state.summary)return '';
+ const s=state.summary;
+ return '<h3>Import summary</h3><div class="kpis" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr))">'+
+  kpiBox('Accounts staged',s.staged)+kpiBox('Master creators created',s.created)+
+  kpiBox('Accounts linked',s.linked)+kpiBox('Accounts rejected',s.rejected)+
+  kpiBox('Remaining unresolved',s.unresolved)+'</div>';
+}
+
+// --- 7B: staging actions ---
+export async function startBatch(){
+ if(!isAdmin())return;
+ state.stage={batchId:uuid(),page:0,cursor:null,status:'collecting',pagesFetched:0,rowsStaged:0,running:false,auto:false,cancelRequested:false,error:null};
+ R();
+ await stageNextPage();
+}
+export async function stageNextPage(){
+ if(!isAdmin()||!state.stage||state.stage.running||state.stage.status==='ready')return;
+ const s=state.stage;
+ s.running=true;s.error=null;R();
+ try{
+  const res=await t.inflowwStage(s.batchId,s.page+1,s.cursor,PAGE_SIZE)||{};
+  applyStagePage(res);
+ }catch(err){
+  s.error=err.message||'Staging failed.';s.auto=false;
+ }
+ s.running=false;
+ if(s.cancelRequested){s.cancelRequested=false;s.auto=false;R();return}
+ if(s.status==='ready'){R();await openReview();return}
+ R();
+ if(s.auto&&s.status!=='ready'&&s.pagesFetched<MAX_PAGES)await stageNextPage();
+ else if(s.pagesFetched>=MAX_PAGES){s.auto=false;toast('Page safety cap reached; staging paused. Resume when ready.')}
+}
+function applyStagePage(res){
+ const s=state.stage;
+ s.page=res.next_page??(s.page+1);
+ s.cursor=res.next_cursor??null;
+ s.status=res.status||s.status;
+ const staged=Array.isArray(res.rows)?res.rows.length:Array.isArray(res.creators)?res.creators.length:0;
+ s.rowsStaged+=staged;
+ s.pagesFetched++;
+ if(res.has_more===false||!res.next_cursor)s.status='ready';
+ return staged;
+}
+export async function stageAllPages(){
+ if(!isAdmin()||!state.stage||state.stage.running)return;
+ state.stage.auto=true;R();
+ await stageNextPage();
+}
+export function cancelStaging(){
+ if(!state.stage)return;
+ state.stage.auto=false;state.stage.cancelRequested=true;
+ if(!state.stage.running)R();else R();
+ toast('Staging will stop after the current page. The batch is preserved and can be resumed.');
+}
+export async function resumeBatch(batchId){
+ if(!isAdmin())return;
+ try{
+  const b=state.batches.find(x=>x.id===batchId)||(await t.loadInflowwBatches()).find(x=>x.id===batchId);
+  if(!b||b.status!=='collecting'){toast('That batch is not resumable.');return}
+  state.stage={batchId:b.id,page:(b.next_page||1)-1,cursor:b.next_cursor||null,status:b.status,pagesFetched:(b.next_page||1)-1,rowsStaged:0,running:false,auto:false,cancelRequested:false,error:null};
+  R();
+  await stageNextPage();
+ }catch(err){toast(err.message||'The batch could not be resumed.')}
+}
+export async function loadBatches(){
+ if(!isAdmin())return;
+ state.batchesState='loading';R();
+ try{state.batches=await t.loadInflowwBatches()||[];state.batchesState='ok'}
+ catch(err){state.batchesState='error';state.batchesError=err.message||'Batches could not be read.'}
+ R();
+}
+export async function openReviewBatch(batchId){
+ if(!isAdmin())return;
+ try{
+  const b=(await t.loadInflowwBatches()).find(x=>x.id===batchId);
+  if(!b)return;
+  state.stage={batchId:b.id,page:(b.next_page||1)-1,cursor:b.next_cursor||null,status:b.status,pagesFetched:(b.next_page||1)-1,rowsStaged:0,running:false,auto:false,cancelRequested:false,error:null};
+  R();await openReview();
+ }catch(err){toast(err.message||'That batch could not be opened.')}
+}
+
+// --- 7B: review actions ---
+export async function openReview(){
+ if(!isAdmin()||!state.stage)return;
+ state.reviewState='loading';state.reviewError=null;R();
+ try{
+  state.rows=await t.loadInflowwRows(state.stage.batchId)||[];
+  try{state.iwAccounts=await t.loadInflowwAccounts()||[]}catch{state.iwAccounts=[]}
+  if(!state.masters){try{state.masters=await t.loadMasterCreators()||[]}catch{state.masters=[]}}
+  state.reviewState='ok';
+ }catch(err){
+  state.reviewState='error';state.reviewError=err.message||'Staged accounts could not be read.';
+ }
+ R();
+}
+export function toggleRow(id,on){
+ if(on){if(state.selection.size>=GROUP_MAX){toast('Maximum '+GROUP_MAX+' accounts per group.');return}state.selection.add(id)}
+ else state.selection.delete(id);
+ R();
+}
+export function selectAllFiltered(){
+ for(const r of rowFilter()){
+  if(state.selection.size>=GROUP_MAX)break;
+  state.selection.add(r.id);
+ }
+ R();
+}
+export function clearSelection(){state.selection.clear();state.groupError=null;R()}
+export function removeRow(id){state.selection.delete(id);R()}
+export function useSuggestion(i){
+ const sug=suggestions()[i];
+ if(!sug)return;
+ state.selection.clear();
+ for(const r of sug.rows){
+  if(state.selection.size>=GROUP_MAX)break;
+  state.selection.add(r.id);
+ }
+ state.draft={action:'create',name:sug.name,creatorId:'',reason:state.draft.reason||''};
+ R();
+}
+export function setTarget(action){
+ state.draft.action=action==='existing'?'link':'create';
+ if(state.draft.action==='create'&&!state.draft.name){
+  const chosen=[...state.selection].map(id=>state.rows.find(r=>r.id===id)).filter(Boolean);
+  const names=chosen.map(r=>(r.source_name||'').trim()).filter(Boolean);
+  const counts=new Map();
+  for(const n of names)counts.set(n.toLowerCase(),(counts.get(n.toLowerCase())||0)+1);
+  const best=[...counts.entries()].sort((a,b)=>b[1]-a[1])[0];
+  const match=best?names.find(n=>n.toLowerCase()===best[0]):'';
+  state.draft.name=match||'';
+ }
+ R();
+}
+export function setName(v){state.draft.name=v;R()}
+export function setCreator(v){state.draft.creatorId=v;R()}
+export function setReason(v){state.draft.reason=v;R()}
+export function setType(rowId,v){state.typeChoices.set(rowId,v);R()}
+export async function submitGroup(){
+ if(!isAdmin()||!state.selection.size)return;
+ const d=state.draft,chosen=[...state.selection].map(id=>state.rows.find(r=>r.id===id)).filter(Boolean);
+ state.groupError=null;
+ if(!d.reason.trim()){state.groupError='A reason is required for every group decision.';R();return}
+ if(d.action==='create'&&!d.name.trim()){state.groupError='Type the master creator name.';R();return}
+ if(d.action==='link'&&!d.creatorId){state.groupError='Choose an existing creator.';R();return}
+ const blocked=chosen.filter(r=>{
+  const c=classifyRow(r);
+  if(c.kind==='conflicting')return !(d.action==='link'&&c.legacy.some(m=>m.id===d.creatorId));
+  if(c.kind==='already-linked')return d.action==='create';
+  return false;
+ });
+ if(blocked.length){state.groupError=blocked.length+' selected account(s) have conflicts that block this decision. Resolve or remove them first.';R();return}
+ const items=chosen.map(r=>{
+  const c=classifyRow(r);
+  return {row_id:r.id,expected_version:r.version,account_version:c.account?c.account.version:null,account_type:state.typeChoices.get(r.id)||'unclassified'};
+ });
+ state.groupBusy=true;R();
+ try{
+  const res=await t.inflowwReviewGroup(state.stage.batchId,d.action,d.action==='link'?d.creatorId:null,d.action==='create'?d.name.trim():null,d.reason.trim(),items)||{};
+  state.results=Array.isArray(res.results)?res.results:[];
+  if(d.action==='create')state.createdCount++;
+  state.selection.clear();state.typeChoices.clear();
+  state.draft={action:'create',name:'',creatorId:'',reason:''};
+  state.groupError=null;
+  await openReview();
+  computeSummary();
+  toast('Group applied. '+state.results.length+' account(s) processed.');
+ }catch(err){
+  state.groupError=err.message||'The group could not be applied.';
+  if(/conflict|reload|changed/i.test(state.groupError)){
+   await openReview();
+   state.groupError=(state.groupError||'')+' — The batch changed on the server. Data has been reloaded; review and confirm again.';
+  }
+ }
+ state.groupBusy=false;R();
+}
+function computeSummary(){
+ const accepted=state.rows.filter(r=>r.status==='accepted').length;
+ const rejected=state.rows.filter(r=>r.status==='rejected').length;
+ state.summary={staged:state.rows.length,created:state.createdCount,linked:accepted,rejected,unresolved:state.rows.filter(r=>r.status==='pending').length};
+}
+export async function refreshLinkedRow(rowId){
+ if(!isAdmin())return;
+ const r=state.rows.find(x=>x.id===rowId);
+ if(!r)return;
+ const acc=(state.iwAccounts||[]).find(a=>a.external_account_id===r.external_account_id);
+ if(!acc){toast('This account is not linked yet.');return}
+ state.draft={action:'link',name:'',creatorId:acc.creator_id,reason:'Refresh linked account metadata from staged batch'};
+ state.selection.clear();state.selection.add(r.id);
+ state.typeChoices.set(r.id,acc.account_type);
+ await submitGroup();
+}
+
+// --- Preview data loading (7A) ---
 export async function loadFirstPage(){
  if(!isAdmin())return;
  state.previewState='loading';state.previewError=null;R();
@@ -216,7 +551,11 @@ export function cancelLoading(){
 export function setSearch(v){state.search=v;R()}
 export function ensure(hint){
  if(!isAdmin())return;
- if(hint==='infloww-preview'){if(state.previewState===null)loadFirstPage();return}
+ if(hint==='infloww-preview'){
+  if(state.previewState===null)loadFirstPage();
+  if(state.batchesState===null)loadBatches();
+  return;
+ }
  if(state.cardState===null)loadCard();
 }
 function recomputeMatches(){
@@ -240,7 +579,7 @@ function recomputeMatches(){
 
 // --- Event delegation (document-level so it survives re-renders) ---
 document.addEventListener("click",e=>{
- let el=e.target.closest("[data-iw-test],[data-iw-reload-card],[data-iw-reload],[data-iw-next],[data-iw-cancel]");
+ let el=e.target.closest("[data-iw-test],[data-iw-reload-card],[data-iw-reload],[data-iw-next],[data-iw-cancel],[data-iw-stage-start],[data-iw-stage-next],[data-iw-stage-all],[data-iw-stage-cancel],[data-iw-resume],[data-iw-review-batch],[data-iw-review-open],[data-iw-select],[data-iw-selall],[data-iw-selclear],[data-iw-remove],[data-iw-suggest],[data-iw-target],[data-iw-group-submit],[data-iw-group-cancel],[data-iw-refresh]");
  if(!el)return;
  const d=el.dataset;
  if(d.iwTest!==undefined){testConnection();return}
@@ -248,13 +587,38 @@ document.addEventListener("click",e=>{
  if(d.iwReload!==undefined){loadFirstPage();return}
  if(d.iwNext!==undefined){loadNextPage();return}
  if(d.iwCancel!==undefined){cancelLoading();toast("Loading cancelled after the current page.");return}
+ if(d.iwStageStart!==undefined){startBatch();return}
+ if(d.iwStageNext!==undefined){stageNextPage();return}
+ if(d.iwStageAll!==undefined){stageAllPages();return}
+ if(d.iwStageCancel!==undefined){cancelStaging();return}
+ if(d.iwResume!==undefined){resumeBatch(d.iwResume);return}
+ if(d.iwReviewBatch!==undefined){openReviewBatch(d.iwReviewBatch);return}
+ if(d.iwReviewOpen!==undefined){openReview();return}
+ if(d.iwSelect!==undefined){toggleRow(d.iwSelect,!el.checked);return}
+ if(d.iwSelall!==undefined){selectAllFiltered();return}
+ if(d.iwSelclear!==undefined){clearSelection();return}
+ if(d.iwRemove!==undefined){removeRow(d.iwRemove);return}
+ if(d.iwSuggest!==undefined){useSuggestion(Number(d.iwSuggest));return}
+ if(d.iwTarget!==undefined){setTarget(d.iwTarget);return}
+ if(d.iwGroupSubmit!==undefined){submitGroup();return}
+ if(d.iwGroupCancel!==undefined){clearSelection();toast('Decision cancelled. Nothing was applied.');return}
+ if(d.iwRefresh!==undefined){refreshLinkedRow(d.iwRefresh);return}
 });
-document.addEventListener("input",e=>{if(e.target.dataset.iwSearch!==undefined){setSearch(e.target.value);const el=document.querySelector("[data-iw-search]");if(el){const caret=el.selectionStart;R();const el2=document.querySelector("[data-iw-search]");if(el2){el2.focus();try{el2.setSelectionRange(caret,caret)}catch{}}}}});
-document.addEventListener("change",e=>{if(e.target.dataset.iwLoadall!==undefined){if(e.target.checked)loadAllPages();else{cancelLoading();state.loadAll=false;R()}}});
+document.addEventListener("input",e=>{
+ if(e.target.dataset.iwSearch!==undefined){setSearch(e.target.value);const el=document.querySelector("[data-iw-search]");if(el){const caret=el.selectionStart;R();const el2=document.querySelector("[data-iw-search]");if(el2){el2.focus();try{el2.setSelectionRange(caret,caret)}catch{}}}return}
+ if(e.target.dataset.iwName!==undefined){setName(e.target.value);return}
+ if(e.target.dataset.iwReason!==undefined){setReason(e.target.value);return}
+});
+document.addEventListener("change",e=>{
+ if(e.target.dataset.iwLoadall!==undefined){if(e.target.checked)loadAllPages();else{cancelLoading();state.loadAll=false;R()}return}
+ if(e.target.dataset.iwCreator!==undefined){setCreator(e.target.value);return}
+ const typeRow=e.target.dataset.iwType;
+ if(typeRow!==undefined){setType(typeRow,e.target.value);return}
+});
 
 export function createInflowwLive(ctx){
  hooks.render=ctx.render||null;hooks.toast=ctx.toast||null;
- return {ensure,reset,invalidate,loadCard,loadFirstPage,loadNextPage,loadAllPages,cancelLoading,testConnection,setSearch,getState,previewView,centreCard};
+ return {ensure,reset,invalidate,loadCard,loadFirstPage,loadNextPage,loadAllPages,cancelLoading,testConnection,setSearch,getState,previewView,centreCard,startBatch,stageNextPage,stageAllPages,cancelStaging,resumeBatch,loadBatches,openReview,openReviewBatch,toggleRow,selectAllFiltered,clearSelection,useSuggestion,setTarget,setName,setCreator,setReason,setType,submitGroup,refreshLinkedRow};
 }
 function btn(txt,attr,cls=''){return '<button class="'+cls+'" '+attr+'>'+txt+'</button>'}
-export const __test={state:()=>state,applyPage,normalizeCreator,filteredCreators,recomputeMatches,cardView,previewView,resetState,PAGE_SIZE,MAX_LIMIT,COOLDOWN_SECONDS,MAX_PAGES};
+export const __test={state:()=>state,applyPage,normalizeCreator,filteredCreators,recomputeMatches,cardView,previewView,resetState,PAGE_SIZE,MAX_LIMIT,COOLDOWN_SECONDS,MAX_PAGES,GROUP_MAX,ACCOUNT_TYPES,applyStagePage,classifyRow,rowFilter,pendingRows,suggestions,reviewView,stageView,confirmPanel,computeSummary};

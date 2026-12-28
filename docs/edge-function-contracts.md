@@ -85,3 +85,81 @@ collection request is made from this app in the current phase.
 Tests: `scripts/transport.test.mjs` T74–T83 cover call shape, error mapping,
 credential three-state rendering, zero-balance display, cannot-start reasons, the 60 s
 cooldown, failed-refresh preservation, no polling, and the worker lock.
+
+---
+
+## 4. `POST /functions/v1/ccm-infloww-preview` (Phase 7A, already deployed)
+
+Administrator-only. Request body is one of:
+
+- `{ "mode": "status" }` — configuration snapshot (booleans only, no secret values)
+- `{ "mode": "test" }` — explicit connection test, client-cooled (60 s)
+- `{ "mode": "preview", "limit": 1–100, "cursor": string|null }` — connected-creator pages
+
+Response carries `{creators[], has_more, next_cursor}` for preview mode; creators carry
+`external_creator_id, name, nickname, username, platform`. No secrets, Agency OID values
+or raw provider responses reach the browser.
+
+## 5. `POST /functions/v1/ccm-infloww-stage` (Phase 7B, already deployed)
+
+Administrator-only staging entry point for the reviewed creator import. The client
+caller is `inflowwStage(batch_id, page, cursor, limit)` in `src/supabase-historical.js`.
+
+Request body:
+
+| Field | Meaning |
+|---|---|
+| `batch_id` | UUID, required on every call including the first page. The app generates a fresh UUID per batch and the same ID stages every page of that batch |
+| `page` | Integer page number being requested (1-based) |
+| `cursor` | Opaque cursor from the previous response, `null` for page 1 |
+| `limit` | 1–100 rows per page (the app sends 25) |
+
+Only these four fields travel to the function. Creator records are never sent from the
+browser; staged rows are written server-side into `ccm_infloww_import_rows`.
+
+Response fields (JSON):
+
+| Field | Meaning |
+|---|---|
+| `next_page` | Page number to request next |
+| `next_cursor` | Opaque cursor for the next page, `null` when staging is complete |
+| `status` | Batch status: `collecting` while more pages remain, `ready` once complete |
+| `has_more` | `true` while more pages remain; the client also treats a missing `next_cursor` as complete |
+
+Client behavior: the batch (its UUID, page and cursor) is preserved between sessions, so
+staging can be cancelled after the in-flight page and resumed later; review unlocks only
+when `status` is `ready`. Error mapping reuses the Phase 7A categories (bad credentials,
+missing config, IP restriction, agency refusal, rate limit, unavailable) with the same
+status fallbacks (401/403 → permission denied, 404 → not deployed).
+
+## 6. Database actions behind Phase 7B (already applied, not called from here as SQL)
+
+Two admin-only database functions are reached through the authenticated REST RPC surface:
+
+- `ccm_infloww_review_group(p_batch, p_action, p_creator, p_name, p_reason, p_items)` —
+  atomic group decision (`create` new master creator / `link` existing active creator /
+  `reject`), up to 50 items, each `{row_id, expected_version, account_version, account_type}`.
+  Requires a reason; refuses stale row or account versions, legacy-Infloww-ID conflicts and
+  already-linked accounts; refuses to overwrite newer account metadata with an older
+  imported snapshot; writes its own audit events.
+- `ccm_infloww_account_command(p_account, p_expected_version, p_expected_creator, p_action, p)` —
+  per-account commands (`classify`, `archive`, `restore`, `reassign` with explicit
+  confirmation), each returning the new version; same conflict and audit guarantees.
+
+No migration is applied and no function is redeployed by this repository.
+
+---
+
+## Client surface (for tests)
+
+- `providerStatus()` — status call, empty body
+- `providerBalance(provider)` — validates provider, posts `{provider}`
+- `collectionWorkerInvoke(payload?)` — gated worker caller
+- `inflowwStatus()` / `inflowwTest()` / `inflowwPreview(limit,cursor)` — Phase 7A
+- `inflowwStage(batch_id,page,cursor,limit)` — Phase 7B staging (batch UUID required)
+- `loadInflowwBatches()` / `loadInflowwRows(batchId)` / `loadInflowwAccounts()` — RLS reads
+- `inflowwReviewGroup(...)` / `inflowwAccountCommand(...)` — reviewed actions
+
+Tests: `scripts/transport.test.mjs` T74–T83 cover the Phase 6C surface; T89–T100 cover
+Phase 7A; T101–T112 cover the Phase 7B staging, grouping, conflict, authorization and
+session-cleanup behavior.

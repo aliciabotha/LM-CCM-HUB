@@ -1,4 +1,4 @@
-import {configured,signedIn,currentRole,currentUserId,login,logout,disconnect,acceptInvite,inviteRefFromHash,clearInviteRef,setPassword,staffAdmin,loadStaffDirectory,loadMasterCreators,loadMembershipRecords,loadMappingAccounts,loadAuditEvents,restInsert,restUpdate,rpc} from './supabase-historical.js';
+import {configured,signedIn,currentRole,currentUserId,login,logout,disconnect,acceptInvite,inviteRefFromHash,clearInviteRef,setPassword,staffAdmin,loadStaffDirectory,loadMasterCreators,loadMembershipRecords,loadMappingAccounts,loadAuditEvents,restInsert,restUpdate,rpc,loadInflowwAccounts,inflowwAccountCommand} from './supabase-historical.js';
 import {config} from './supabase-config.js';
 /* Live Creator Master Database module. Fictional demo data lives only in the existing prototype screens and never mixes with these records. */
 const esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -10,6 +10,7 @@ const accountStatuses=["unverified","active","restricted","not_working","deleted
 const accountStatusLabels={unverified:"Unverified",active:"Active",restricted:"Restricted",not_working:"Not working",deleted:"Deleted"};
 export function createCreatorMaster({render,head,button,kpi,table,toast,showModal,modal,label,input,area,select,btn}){
  let booted=false,mode=null,staff=[],creators=[],memberships=[],accounts=[],audit=[],directoryError="",loading=false;
+ let iwAccounts=[],iwAccountsError="";
  let tab="Creators",creatorFilter={q:"",status:"",archive:"active"},mappingFilter={q:"",platform:"",status:"",mapped:"unmapped",includeMapped:false},selected=new Set(),confirmState=null,results=null,expandedCreator=null;
  let mappingPage=0;const MAPPING_PAGE_SIZE=100;
  let invite=null,staffDir=[],staffError="",staffBusy=false;
@@ -23,6 +24,8 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
  const membershipsFor=id=>memberships.filter(m=>m.creator_id===id);
  const activeMembershipsFor=id=>membershipsFor(id).filter(m=>!m.ended_at);
  const accountsFor=id=>accounts.filter(a=>a.creator_id===id);
+ const iwFor=id=>iwAccounts.filter(a=>a.creator_id===id);
+ const IW_TYPES=[['main','Main'],['free','Free'],['oftv','OFTV'],['vip','VIP'],['other','Other'],['unclassified','Unclassified']];
  const unmapped=()=>accounts.filter(a=>!a.creator_id);
  const staffName=uid=>staff.find(s=>s.user_id===uid)?.display_name||"Staff member";
  function filterCreators(){
@@ -108,6 +111,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   if(isAdmin())h+='<div class="actions">'+button("Edit creator",'data-cm-edit="'+c.id+'"')+button(c.archived_at?"Restore":"Archive",'data-cm-archive="'+c.id+'"')+(c.archived_at?"":button("Assign CCM",'data-cm-assign="'+c.id+'"')+button("Transfer primary",'data-cm-transfer="'+c.id+'"')+button("Map accounts",'data-cm-map="'+c.id+'"'))+'</div>';
   h+='<div class="split"><section class="panel"><h2>CCM assignments</h2>'+(ms.length?table(["CCM","Role","Primary","Assigned","Coverage","Ended","Reason",""],ms.map(m=>'<tr><td>'+esc(staffName(m.user_id))+'</td><td>'+esc(m.role)+'</td><td>'+(m.is_primary?"Yes":"")+'</td><td>'+dayOnly(m.assigned_at)+'</td><td>'+(m.role==='covering'?dayOnly(m.coverage_start)+" – "+dayOnly(m.coverage_until):"—")+'</td><td>'+(m.ended_at?dayOnly(m.ended_at):"Active")+'</td><td>'+esc(m.ended_reason||(m.handover_note?"Note: "+m.handover_note:"—"))+'</td><td class="si-actions">'+(isAdmin()&&!m.ended_at?button("End",'data-cm-end="'+m.id+'" data-cm-creator="'+c.id+'"',"small"):"")+'</td></tr>')):'<p class="muted">No CCM assignments.</p>')+'</section>';
   h+='<section class="panel"><h2>Mapped social accounts</h2>'+(acs.length?table(["Platform","Handle (current)","Status","Verified"],acs.map(a=>{const u=safe(a.profile_url);return '<tr><td>'+esc(a.platform)+'</td><td>'+(u?'<a href="'+esc(u)+'" target="_blank" rel="noopener noreferrer">'+esc(a.current_handle||a.handle)+'</a>':esc(a.current_handle||a.handle))+'</td><td>'+accPill(a.account_status)+'</td><td>'+dayOnly(a.mapping_verified_at)+'</td></tr>'})):'<p class="muted">No accounts mapped.</p>')+'</section></div>';
+  h+=iwPanel(id);
   h+='<section class="panel"><h2>Audit history (recorded by the database)</h2>'+(events.length?table(["When","Event","Detail"],events.slice(0,50).map(e=>'<tr><td>'+fmt(e.occurred_at)+'</td><td>'+esc(e.event_type)+'</td><td class="audit-detail">'+esc(JSON.stringify(e.detail||{}).slice(0,180))+'</td></tr>')):'<p class="muted">No recorded changes yet.</p>')+'</section>';
   return h;
  }
@@ -176,6 +180,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
    const [cs,ms,acs]=await Promise.all([loadMasterCreators(),loadMembershipRecords(),loadMappingAccounts()]);
    creators=cs;memberships=ms;accounts=acs;
    try{audit=await loadAuditEvents()}catch{audit=[]}
+   try{iwAccounts=await loadInflowwAccounts();iwAccountsError=""}catch(e){iwAccounts=[];iwAccountsError=e.message||"Infloww accounts could not be read."}
    directoryError="";
   }catch(e){
    const msg=e.message||"";
@@ -271,6 +276,54 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
    await refreshData();toast("Mapping saved.");
   });
  }
+ function iwPanel(id){
+  const rows=iwFor(id);
+  let h='<section class="panel"><h2>Linked Infloww accounts</h2>';
+  if(iwAccountsError)h+='<div class="note warning"><strong>Infloww accounts could not be read.</strong><p>'+esc(iwAccountsError)+'</p></div>';
+  else if(!rows.length)h+='<p class="muted">No Infloww accounts are linked to this creator yet. Administrators link accounts through the reviewed Infloww Creator Import.</p>';
+  else{
+   h+=table(["Type","Name","Username","External ID","Status","Last verified",""],rows.map(a=>'<tr><td>'+esc(a.account_type)+'</td><td>'+esc(a.source_name||"—")+'</td><td>'+esc(a.source_username||"—")+'</td><td><code>'+esc(a.external_account_id)+'</code></td><td>'+(a.archived_at?'<span class="badge gray">Archived '+dayOnly(a.archived_at)+'</span>':'<span class="badge green">Active</span>')+'</td><td>'+dayOnly(a.last_verified_at)+'</td><td class="si-actions">'+(isAdmin()?iwActions(a):"")+'</td></tr>'));
+  }
+  return h+'</section>';
+ }
+ function iwActions(a){
+  return button('Classify','data-cm-iw="classify|'+a.id+'|'+a.version+'|'+a.creator_id+'"',"small")+
+   (a.archived_at?button("Restore",'data-cm-iw="restore|'+a.id+'|'+a.version+'|'+a.creator_id+'"',"small"):button("Archive",'data-cm-iw="archive|'+a.id+'|'+a.version+'|'+a.creator_id+'"',"small"))+
+   button("Reassign",'data-cm-iw="reassign|'+a.id+'|'+a.version+'|'+a.creator_id+'"',"small");
+ }
+ function iwCommandForm(action,accountId,expectedVersion,expectedCreator){
+  const a=iwAccounts.find(x=>x.id===accountId);if(!a)return toast("This Infloww account could not be found. Refresh the page.");
+  if(action==="classify"){
+   const current=IW_TYPES.find(x=>x[0]===a.account_type)?.[1]||a.account_type;
+   openForm("Change classification · "+a.external_account_id,
+    label("Current classification",'<div class="note">'+esc(current)+'</div>')+label("New classification",'<select name="account_type">'+IW_TYPES.filter(x=>x[0]!==a.account_type).map(x=>'<option value="'+x[0]+'">'+x[1]+'</option>').join("")+'</select>')+label("Reason *",area("reason","","required"),"full"),
+    async d=>{if(!d.reason.trim())return toast("A reason is required.");await inflowwAccountCommand(a.id,a.version,a.creator_id,"classify",{account_type:d.account_type,reason:d.reason.trim()});await refreshData();toast("Classification updated.")});
+   return;
+  }
+  if(action==="reassign"){
+   const candidates=creators.filter(c=>c.id!==a.creator_id&&!c.archived_at&&c.status==="active");
+   if(!candidates.length)return toast("No other active creator can receive this account.");
+   openForm("Reassign Infloww account · "+a.external_account_id,
+    '<div class="note warning">This account is linked to <strong>'+esc(cname(a.creator_id))+'</strong>. Reassignment moves it to another creator and is recorded in the audit trail.</div>'+
+    label("New creator",'<select name="creator_id" required>'+candidates.map(c=>'<option value="'+c.id+'">'+esc(c.display_name)+'</option>').join("")+'</select>')+
+    label("Type the destination creator's name to confirm *",input("confirm_name","","text","required placeholder='Type the creator name exactly'"),"full")+
+    label("Reason *",area("reason","","required"),"full"),
+    async d=>{
+     const dest=creator(d.creator_id);
+     if(!dest||d.confirm_name.trim().toLowerCase()!==dest.display_name.trim().toLowerCase())return toast("Type the destination creator's name exactly to confirm.");
+     if(!d.reason.trim())return toast("A reason is required.");
+     await inflowwAccountCommand(a.id,a.version,a.creator_id,"reassign",{creator_id:d.creator_id,confirmed:true,reason:d.reason.trim()});
+     await refreshData();toast("Account reassigned.");
+    });
+   return;
+  }
+  const archiving=action==="archive";
+  openForm(archiving?"Archive Infloww account":"Restore Infloww account",label("Reason *",area("reason","","required"),"full"),async d=>{
+   if(!d.reason.trim())return toast("A reason is required.");
+   await inflowwAccountCommand(a.id,a.version,a.creator_id,action,{reason:d.reason.trim()});
+   await refreshData();toast(archiving?"Account archived.":"Account restored.");
+  });
+ }
  function pageRowsIds(){
   const rows=filterAccounts();
   const totalPages=Math.max(1,Math.ceil(rows.length/MAPPING_PAGE_SIZE));
@@ -332,7 +385,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   const demo=e.target.closest("[data-gate-demo]");
   if(demo){mode="demo";render();return}
   if(e.target.closest("[data-cm-exitdemo]")){mode=null;render();return}
-  const el=e.target.closest("[data-cm-tab],[data-cm-action],[data-cm-cfilter],[data-cm-mfilter],[data-cm-select],[data-cm-open],[data-cm-edit],[data-cm-archive],[data-cm-assign],[data-cm-editmap],[data-cm-expand],[data-cm-map],[data-cm-end],[data-cm-transfer],[data-cm-staffresend],[data-cm-staffrevoke],[data-cm-staffreinstate],[data-cm-staffrole]");
+  const el=e.target.closest("[data-cm-tab],[data-cm-action],[data-cm-cfilter],[data-cm-mfilter],[data-cm-select],[data-cm-open],[data-cm-edit],[data-cm-archive],[data-cm-assign],[data-cm-editmap],[data-cm-expand],[data-cm-map],[data-cm-end],[data-cm-transfer],[data-cm-staffresend],[data-cm-staffrevoke],[data-cm-staffreinstate],[data-cm-staffrole],[data-cm-iw]");
   if(!el)return;
   const d=el.dataset;
   if(d.cmTab){tab=d.cmTab;expandedCreator=null;render();return}
@@ -341,7 +394,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   if(d.cmExpand){const h=creatorProfile(d.cmExpand);document.querySelector(".content").innerHTML=h;return}
   if(d.cmCfilter!==undefined){creatorFilter[d.cmCfilter]=el.value;render();return}
   if(d.cmMfilter!==undefined){mappingFilter[d.cmMfilter]=el.value;render();return}
-  if(d.cmAction==="signout"){const b=el;b.disabled=true;logout().finally(()=>{disconnect();mode=null;booted=false;loading=false;creators=[];accounts=[];memberships=[];staff=[];audit=[];selected.clear();mappingPage=0;expandedCreator=null;results=null;confirmState=null;staffDir=[];staffError="";document.dispatchEvent(new Event("ccm-signedout"));render()});return}
+  if(d.cmAction==="signout"){const b=el;b.disabled=true;logout().finally(()=>{disconnect();mode=null;booted=false;loading=false;creators=[];accounts=[];memberships=[];staff=[];audit=[];iwAccounts=[];iwAccountsError="";selected.clear();mappingPage=0;expandedCreator=null;results=null;confirmState=null;staffDir=[];staffError="";document.dispatchEvent(new Event("ccm-signedout"));render()});return}
   if(d.cmAction==="reload"){refreshData();return}
   if(!signedIn())return;
   if(d.cmAction==="staffreload"){loadStaffDir();return}
@@ -357,6 +410,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   if(d.cmEnd){endForm(d.cmCreator,d.cmEnd);return}
   if(d.cmTransfer){transferForm(d.cmTransfer);return}
   if(d.cmEditmap){editMapping(d.cmEditmap,Boolean(d.cmCorrect));return}
+  if(d.cmIw){const [action,id,ver,cr]=d.cmIw.split("|");iwCommandForm(action,id,Number(ver),cr);return}
   if(d.cmMap){tab="Account mapping";mappingFilter.q=creator(d.cmMap)?.display_name||"";render();return}
   if(d.cmAction==="prevpage"){if(mappingPage>0){mappingPage--;render()}return}
   if(d.cmAction==="nextpage"){const rows=filterAccounts();if((mappingPage+1)*MAPPING_PAGE_SIZE<rows.length){mappingPage++;render()}return}

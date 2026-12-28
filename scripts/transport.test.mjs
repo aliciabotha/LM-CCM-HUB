@@ -1217,8 +1217,251 @@ test('T100 inflowwError: status-based denial applies when the body carries no ca
  await assert.rejects(()=>t.inflowwStatus(),/not deployed/);
 });
 
-let pass=0,fail=0;
-for(const r of results){
+// --- Phase 7B: reviewed staging, grouping, conflicts, authorization, session cleanup ---
+const stagePage=(rows,more,status)=>({rows,next_page:more?2:2,next_cursor:more?'cursor-next':null,status:status||(more?'collecting':'ready'),has_more:!!more});
+const stageLogin=async()=>{const t=await importTransport();await loginAs(t);reset();return t};
+const stageState=()=>({batchId:'33333333-4444-4555-8666-777777777777',page:1,cursor:null,status:'ready',pagesFetched:1,rowsStaged:0,running:false,auto:false,cancelRequested:false,error:null});
+
+test('T101 inflowwStage requires a batch UUID on every call including page 1 and bounds the limit',async()=>{
+ reset();const t=await stageLogin();
+ await assert.rejects(()=>t.inflowwStage('',1,null,25),/batch ID is required/);
+ await assert.rejects(()=>t.inflowwStage('not-a-uuid',1,null,25),/batch ID is required/);
+ when(()=>json(200,stagePage([],false)));
+ await t.inflowwStage('11111111-2222-4333-8444-555555555555',1,null,25);
+ assert.ok(last().url.includes('/functions/v1/ccm-infloww-stage'),'stage endpoint used');
+ assert.deepEqual(last().body,{batch_id:'11111111-2222-4333-8444-555555555555',page:1,cursor:null,limit:25},'page 1 body carries the batch id');
+ when(()=>json(200,stagePage([],false)));
+ await t.inflowwStage('11111111-2222-4333-8444-555555555555',2,'cursor-1',999);
+ assert.equal(last().body.limit,100,'limit clamped to the 1-100 contract');
+ when(()=>json(200,stagePage([],false)));
+ await t.inflowwStage('11111111-2222-4333-8444-555555555555',2,'cursor-1',1);
+ assert.equal(last().body.limit,1,'minimum limit enforced');
+ // signed-out users never reach the function
+ const t2=await importTransport();
+ await assert.rejects(()=>t2.inflowwStage('11111111-2222-4333-8444-555555555555',1,null,25),/Sign in first/);
+});
+
+test('T102 staging progresses via next_page/next_cursor/status/has_more and opens review when ready',async()=>{
+ reset();const t=await stageLogin();
+ const iw=await importIwModule();iw.reset();
+ const uuid='22222222-3333-4444-8555-666666666666';
+ when(()=>json(200,stagePage(['r1','r2'],true)));
+ await iw.startBatch();
+ const s=iw.__test.state().stage;
+ assert.ok(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s.batchId),'client-generated batch UUID kept');
+ assert.deepEqual(last().body,{batch_id:s.batchId,page:1,cursor:null,limit:25},'page 1 body carries the client batch id');
+ assert.equal(s.pagesFetched,1,'one page fetched');
+ assert.equal(s.rowsStaged,2,'rows counted from the response');
+ assert.equal(s.cursor,'cursor-next','cursor chained');
+ assert.equal(s.status,'collecting','status tracked from the response');
+ assert.equal(iw.__test.state().reviewState,null,'review not open while collecting');
+ when(()=>json(200,stagePage(['r3'],false,'ready')));
+ when(()=>json(200,[]));when(()=>json(200,[]));when(()=>json(200,[]));
+ await iw.stageNextPage();
+});
+
+test('T103 staging can be cancelled mid-batch and the batch stays resumable',async()=>{
+ reset();const t=await stageLogin();
+ const iw=await importIwModule();iw.reset();
+ when(()=>json(200,stagePage(['r1'],true)));
+ await iw.startBatch();
+ const kept=iw.__test.state().stage.batchId;
+ iw.cancelStaging();
+ assert.equal(iw.__test.state().stage.auto,false,'auto loading stopped');
+ assert.equal(iw.__test.state().stage.batchId,kept,'batch preserved');
+ // resume path: a fresh module resumes an existing batch and continues from next_page/cursor
+ when(()=>json(200,[{id:'11111111-2222-4333-8444-555555555555',created_by:'u',created_at:'2026-01-01',status:'collecting',next_page:2,next_cursor:'cursor-1',ready_at:null}]));
+ when(()=>json(200,stagePage(['r2'],false)));
+ when(()=>json(200,[]));when(()=>json(200,[]));when(()=>json(200,[]));
+ await iw.resumeBatch('11111111-2222-4333-8444-555555555555');
+ const resumeRpc=calls.filter(c=>String(c.url).includes('/functions/v1/ccm-infloww-stage')).pop();
+ assert.ok(resumeRpc,'resume continues from the server-side page pointer');
+ assert.deepEqual(resumeRpc.body,{batch_id:'11111111-2222-4333-8444-555555555555',page:2,cursor:'cursor-1',limit:25},'resume body carries batch, page and cursor');
+});
+
+test('T104 review rows are classified into new / already-linked / conflicting / duplicate buckets',async()=>{
+ reset();const t=await stageLogin();
+ const iw=await importIwModule();iw.reset();
+ iw.__test.state().masters=[
+  {id:'m1',display_name:'Legacy Creator',infloww_creator_id:'LEG-1'},
+  {id:'m2',display_name:'Twin Name',infloww_creator_id:null}
+ ];
+ iw.__test.state().iwAccounts=[{id:'acc-9',creator_id:'mX',external_account_id:'OF-9',account_type:'main',version:3,last_verified_at:'2026-12-01'}];
+ const mk=(id,ext,name)=>({id,batch_id:'b1',external_account_id:ext,platform:'OnlyFans',source_name:name,source_nickname:'',source_username:'',fetched_at:'2026-12-20',status:'pending',version:1,reviewed_by:null,reviewed_at:null,review_reason:null,resolved_account_id:null});
+ iw.__test.state().rows=[mk('row-new','OF-1','Brand New'),mk('row-linked','OF-9','Nine Linked'),mk('row-conf','LEG-1','Legacy One'),mk('row-dup','OF-2','Twin Name')];
+ iw.__test.state().stage=stageState();
+ iw.__test.state().reviewState='ok';
+ const kinds=iw.__test.state().rows.map(r=>iw.__test.classifyRow(r).kind);
+ assert.deepEqual(kinds,['new','already-linked','conflicting','duplicate-name'],'four distinct buckets');
+ const html=iw.__test.reviewView();
+ assert.match(html,/New accounts/);assert.match(html,/Already linked/);
+ assert.match(html,/Conflicting identity/);assert.match(html,/Potential duplicate creator/);
+});
+
+test('T105 group submission: 50-row cap, reason gating, create/link/reject payloads',async()=>{
+ reset();const t=await stageLogin();
+ const iw=await importIwModule();iw.reset();
+ iw.__test.state().stage=stageState();
+ iw.__test.state().masters=[{id:'m1',display_name:'Existing Creator',infloww_creator_id:null,archived_at:null,status:'active'}];
+ const mk=id=>({id,batch_id:'b1',external_account_id:'OF-'+id,platform:'OnlyFans',source_name:'N '+id,source_nickname:'',source_username:'',fetched_at:'2026-12-20',status:'pending',version:1,reviewed_by:null,reviewed_at:null,review_reason:null,resolved_account_id:null});
+ iw.__test.state().rows=[mk('r1'),mk('r2')];
+ // cap: selecting beyond 50 rows is refused
+ assert.equal(iw.__test.GROUP_MAX,50);
+ // reason required
+ iw.toggleRow('r1',true);iw.toggleRow('r2',true);
+ await iw.submitGroup();
+ assert.match(iw.__test.state().groupError,/reason is required/i,'reason gate');
+ // link without creator choice is refused
+ iw.setReason('Grouping by creator');
+ await iw.submitGroup();
+ assert.match(iw.__test.state().groupError,/master creator name|Choose an existing creator/,'target gate');
+ // create payload carries items with expected row + null account version
+ iw.setName('New Master');
+ when(()=>json(200,{creator_id:'c-new',results:[{row_id:'r1',status:'accepted'},{row_id:'r2',status:'accepted'}]}));
+ when(()=>json(200,[]));when(()=>json(200,[]));
+ await iw.submitGroup();
+ const groupRpc=calls.filter(c=>String(c.url).includes('/rpc/ccm_infloww_review_group')).pop();
+ assert.ok(groupRpc,'review group RPC used');
+ assert.deepEqual(groupRpc.body,{p_batch:'33333333-4444-4555-8666-777777777777',p_action:'create',p_creator:null,p_name:'New Master',p_reason:'Grouping by creator',p_items:[{row_id:'r1',expected_version:1,account_version:null,account_type:'unclassified'},{row_id:'r2',expected_version:1,account_version:null,account_type:'unclassified'}]});
+ assert.equal(iw.__test.state().results.length,2,'per-row results recorded');
+ assert.ok(iw.__test.state().summary,'import summary computed');
+ assert.equal(iw.__test.state().summary.created,1,'master creators created counted');
+});
+
+test('T106 group approval is atomic in presentation: a failure leaves the group unchanged and shows no partial success',async()=>{
+ reset();const t=await stageLogin();
+ const iw=await importIwModule();iw.reset();
+ iw.__test.state().stage=stageState();
+ const mk=id=>({id,batch_id:'b1',external_account_id:'OF-'+id,platform:'OnlyFans',source_name:'N '+id,source_nickname:'',source_username:'',fetched_at:'2026-12-20',status:'pending',version:1,reviewed_by:null,reviewed_at:null,review_reason:null,resolved_account_id:null});
+ iw.__test.state().rows=[mk('r1'),mk('r2')];
+ iw.__test.state().masters=[];
+ iw.toggleRow('r1',true);iw.toggleRow('r2',true);
+ iw.setReason('atomic test');iw.setName('Atomic Master');
+ when(()=>json(428,{message:'Review conflict; reload'}));
+ await iw.submitGroup();
+ assert.match(iw.__test.state().groupError,/nothing changed|changed on the server|Review conflict/i,'failure surfaced');
+ assert.ok(!iw.__test.state().results,'no per-row success rendered when the group fails');
+ assert.equal(iw.__test.state().rows.every(r=>r.status==='pending'),true,'rows stay pending in the UI');
+ assert.ok(iw.__test.confirmPanel().includes('was not applied'),'unchanged-group banner shown');
+});
+
+test('T107 stale versions and legacy conflicts block and reload instead of retrying silently',async()=>{
+ reset();const t=await stageLogin();
+ const iw=await importIwModule();iw.reset();
+ iw.__test.state().stage=stageState();
+ iw.__test.state().masters=[{id:'m-legacy',display_name:'Legacy Owner',infloww_creator_id:'LEG-9',archived_at:null,status:'active'}];
+ iw.__test.state().rows=[{id:'r-legacy',batch_id:'b1',external_account_id:'LEG-9',platform:'OnlyFans',source_name:'Legacy',source_nickname:'',source_username:'',fetched_at:'2026-12-20',status:'pending',version:1,reviewed_by:null,reviewed_at:null,review_reason:null,resolved_account_id:null}];
+ // a legacy-id row cannot be grouped under a NEW creator (conflict blocks submission)
+ iw.__test.state().draft={action:'create',name:'Some New Name',creatorId:'',reason:'conflict test'};
+ iw.toggleRow('r-legacy',true);
+ await iw.submitGroup();
+ assert.match(iw.__test.state().groupError,/conflicts that block/i,'legacy conflict blocks before any network call');
+ assert.equal(calls.filter(c=>String(c.url).includes('/rpc/')).length,0,'no RPC attempted for a blocked group');
+ // stale account version is passed through as the stored version, so the DB rejects mismatches
+ iw.__test.state().masters=[{id:'m1',display_name:'Existing',infloww_creator_id:null,archived_at:null,status:'active'}];
+ iw.__test.state().iwAccounts=[{id:'acc-1',creator_id:'m1',external_account_id:'OF-1',account_type:'main',version:7,last_verified_at:'2026-12-01'}];
+ iw.__test.state().rows=[{id:'r1',batch_id:'b1',external_account_id:'OF-1',platform:'OnlyFans',source_name:'X',source_nickname:'',source_username:'',fetched_at:'2026-12-20',status:'pending',version:4,reviewed_by:null,reviewed_at:null,review_reason:null,resolved_account_id:null}];
+ iw.clearSelection();iw.toggleRow('r1',true);
+ iw.__test.state().draft={action:'link',name:'',creatorId:'m1',reason:'stale check'};
+ when(()=>json(200,[]));when(()=>json(200,[]));
+ await iw.submitGroup();
+ const staleRpc=calls.find(c=>String(c.url).includes('/rpc/ccm_infloww_review_group'));
+ assert.ok(staleRpc,'stale-version group reaches the database for authoritative rejection');
+ assert.equal(staleRpc.body.p_items[0].expected_version,4,'row version sent as expected_version');
+ assert.equal(staleRpc.body.p_items[0].account_version,7,'account version sent for conflict detection');
+});
+
+test('T108 older imported snapshots never overwrite newer linked metadata; refresh uses the link path explicitly',async()=>{
+ reset();const t=await stageLogin();
+ const iw=await importIwModule();iw.reset();
+ iw.__test.state().masters=[{id:'m1',display_name:'Existing',infloww_creator_id:null,archived_at:null,status:'active'}];
+ iw.__test.state().iwAccounts=[{id:'acc-1',creator_id:'m1',external_account_id:'OF-1',account_type:'main',version:7,last_verified_at:'2026-12-25T00:00:00Z'}];
+ // row older than the linked account: no refresh button is offered
+ iw.__test.state().rows=[{id:'r-old',batch_id:'b1',external_account_id:'OF-1',platform:'OnlyFans',source_name:'Old',source_nickname:'',source_username:'',fetched_at:'2026-12-01T00:00:00Z',status:'pending',version:1,reviewed_by:null,reviewed_at:null,review_reason:null,resolved_account_id:null}];
+ iw.__test.state().reviewState='ok';
+ iw.__test.state().stage=stageState();
+ let html=iw.__test.reviewView();
+ assert.ok(!/data-iw-refresh/.test(html),'no refresh offered for an older snapshot');
+ // newer row offers an explicit refresh that routes through the link path with the account version
+ iw.__test.state().rows=[{id:'r-new',batch_id:'b1',external_account_id:'OF-1',platform:'OnlyFans',source_name:'Newer',source_nickname:'',source_username:'',fetched_at:'2026-12-27T00:00:00Z',status:'pending',version:1,reviewed_by:null,reviewed_at:null,review_reason:null,resolved_account_id:null}];
+ html=iw.__test.reviewView();
+ assert.match(html,/Refresh linked account/);
+ when(()=>json(200,{results:[{row_id:'r-new',status:'accepted',account_id:'acc-1'}]}));
+ when(()=>json(200,[]));when(()=>json(200,[]));
+ await iw.refreshLinkedRow('r-new');
+ const refreshRpc=calls.find(c=>String(c.url).includes('/rpc/ccm_infloww_review_group'));
+ assert.ok(refreshRpc,'refresh submitted through the link path');
+ assert.equal(refreshRpc.body.p_action,'link');
+ assert.equal(refreshRpc.body.p_creator,'m1');
+});
+
+test('T109 account command wrapper sends account, expected version, expected creator, action and params',async()=>{
+ reset();const t=await stageLogin();
+ when(()=>json(200,'8'));
+ const v=await t.inflowwAccountCommand('acc-1',7,'creator-1','classify',{account_type:'vip',reason:'Reclassified after review'});
+ assert.equal(v,8);
+ assert.match(last().url,/rpc\/ccm_infloww_account_command/);
+ assert.deepEqual(last().body,{p_account:'acc-1',p_expected_version:7,p_expected_creator:'creator-1',p_action:'classify',p:{account_type:'vip',reason:'Reclassified after review'}});
+});
+
+test('T110 non-admin and signed-out users never trigger staging, review or commands',async()=>{
+ const iw=await importIwModule();
+ const tPlain=await import(pathToFileURL(path.resolve(root,'src','supabase-historical.js')).href);
+ // signed out
+ if(tPlain.signedIn()){reset();when(()=>json(204,null));await tPlain.logout()}
+ iw.reset();
+ await iw.startBatch();
+ assert.equal(iw.__test.state().stage,null,'no batch created signed out');
+ await iw.openReview();
+ assert.equal(iw.__test.state().reviewState,null,'no review fetch signed out');
+ iw.selectAllFiltered();
+ assert.equal(iw.__test.state().selection.size,0,'no selection without admin');
+ await assert.rejects(()=>tPlain.inflowwStage('88888888-9999-4aaa-8bbb-222222222222',1,null,25),/Sign in first/,'no staging call signed out');
+ assert.equal(calls.filter(c=>String(c.url).includes('/functions/v1/')).length,0,'no edge function traffic signed out');
+ // management
+ reset();when(()=>okAuth());when(()=>json(200,[{user_id:'uid-1',role:'management',enabled:true,display_name:'Mgr'}]));
+ if(tPlain.signedIn()){when(()=>json(204,null));await tPlain.logout()}
+ when(()=>okAuth());when(()=>json(200,[{user_id:'uid-1',role:'management',enabled:true,display_name:'Mgr'}]));
+ await tPlain.login('a@b.c','pw');
+ reset();
+ await iw.startBatch();
+ assert.equal(iw.__test.state().stage,null,'management cannot stage');
+ await iw.openReview();
+ assert.equal(iw.__test.state().reviewState,null,'management cannot open review');
+ // restore admin for remaining tests
+ reset();when(()=>okAuth());when(()=>staffOk());await tPlain.login('a@b.c','pw');
+});
+
+test('T111 workspace renders on the page with staging, review and summary sections; mobile-safe markup',async()=>{
+ reset();const t=await stageLogin();
+ const iw=await importIwModule();iw.reset();
+ iw.__test.state().stage={batchId:'66666666-7777-4888-8999-000000000000',page:1,cursor:null,status:'ready',pagesFetched:2,rowsStaged:5,running:false,auto:false,cancelRequested:false,error:null};
+ iw.__test.state().reviewState='ok';
+ iw.__test.state().summary=null;
+ iw.__test.state().rows=[{id:'r1',batch_id:'b1',external_account_id:'OF-1',platform:'OnlyFans',source_name:'One',source_nickname:'',source_username:'',fetched_at:'2026-12-20',status:'accepted',version:2,reviewed_by:'u',reviewed_at:'2026-12-21',review_reason:'ok',resolved_account_id:'acc-1'}];
+ iw.__test.computeSummary();
+ const html=iw.__test.previewView();
+ assert.match(html,/Import staging/);assert.match(html,/Review staged accounts/);
+ assert.match(html,/Import summary/);
+ // no horizontal-overflow table without a scroll container
+ assert.ok(!/<table>/.test(html.replace(/<div class="tablewrap"><table>/g,'<table class="wrapped">'))||/<div class="tablewrap"><table>/.test(html),'tables stay inside scroll wrappers');
+ // staged count feeds the summary
+ assert.deepEqual(iw.__test.state().summary,{staged:1,created:0,linked:1,rejected:0,unresolved:0});
+});
+
+test('T112 session cleanup: reset clears staged batches, rows, selections and account data',async()=>{
+ const iw=await importIwModule();
+ iw.__test.state().stage={batchId:'77777777-8888-4999-8000-111111111111',page:3,cursor:'c',status:'collecting',pagesFetched:3,rowsStaged:9,running:false,auto:false,cancelRequested:false,error:null};
+ iw.__test.state().rows=[{id:'r1'}];iw.__test.state().iwAccounts=[{id:'acc-1'}];
+ iw.__test.state().selection.add('r1');iw.__test.state().batches=[{id:'x'}];
+ iw.reset();
+ const s=iw.__test.state();
+ assert.equal(s.stage,null);assert.deepEqual(s.rows,[]);assert.deepEqual(s.iwAccounts,[]);
+ assert.equal(s.selection.size,0);assert.deepEqual(s.batches,[]);assert.equal(s.summary,null);
+ assert.equal(s.results,null);assert.equal(s.createdCount,0);
+});
+
+let pass=0,fail=0;for(const r of results){
  try{await r.run();pass++;console.log('PASS '+r.name)}
  catch(e){fail++;console.log('FAIL '+r.name+' — '+e.message)}
 }

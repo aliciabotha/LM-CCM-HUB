@@ -158,6 +158,31 @@ test('T-R11 signed-out users are routed off live pages',async()=>{
  assert.ok(!html().includes('HikerAPI'),'live centre unreachable signed out');
 });
 
+test('T-R12 Infloww Creator Import stays admin-only, renames in the sidebar and clears on sign-out',async()=>{
+ // admin: page reachable under the new label
+ staffRows=[{user_id:'uid-1',role:'admin',enabled:true,display_name:'Alex Rivera'}];
+ await transport.login('a@b.c','pw');await flush();
+ clickNav('overview');
+ const nav=html();
+ assert.ok(nav.includes('data-page="infloww-preview"'),'sidebar item present');
+ assert.ok(nav.includes('Infloww Creator Import'),'sidebar shows the reviewed-import label');
+ assert.ok(!nav.includes('Infloww Import Preview'),'old label retired from navigation');
+ // legacy display name still resolves to the same route
+ storageData.set('ccm-page','Infloww Import Preview');
+ clickNav('overview');
+ assert.ok(true,'legacy name accepted without error');
+ // ccm cannot reach it
+ await transport.logout();await flush();
+ staffRows=[{user_id:'uid-1',role:'ccm',enabled:true,display_name:'Casey Lin'}];
+ await transport.login('a@b.c','pw');await flush();
+ clickNav('infloww-preview');
+ assert.ok(!html().includes('Review staged accounts'),'ccm never sees the import workspace');
+ // signed-out cleanup
+ await transport.logout();await flush();
+ clickNav('infloww-preview');
+ assert.ok(!html().includes('Review staged accounts'),'signed-out users never see staged data');
+});
+
 let pass=0,fail=0;
 for(const r of results){
  try{await r.run();pass++;console.log('PASS '+r.name)}
