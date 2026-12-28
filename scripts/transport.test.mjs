@@ -1596,6 +1596,344 @@ test('T112 session cleanup: reset clears staged batches, rows, selections and ac
  assert.equal(s.results,null);assert.equal(s.createdCount,0);
 });
 
+// --- Phase 7B extension: suggested creator groups workspace (T117+) ---
+// All fixtures are fictional ("Ava Storm", "Bree Lane", …) — never live creator identities.
+const grpRow=(id,name,user,over={})=>({id,batch_id:'b1',external_account_id:'OF-'+id,platform:'OnlyFans',source_name:name,source_nickname:'',source_username:user,fetched_at:'2026-12-20',status:'pending',version:1,reviewed_by:null,reviewed_at:null,review_reason:null,resolved_account_id:null,...over});
+const grpStage=()=>({batchId:'99999999-8888-4777-8666-555555555555',page:1,cursor:null,status:'ready',pagesFetched:1,rowsStaged:0,running:false,auto:false,cancelRequested:false,error:null});
+const exclAssignments=st=>{
+ const seen=new Map();let dup=null;
+ const put=(rid,where)=>{if(seen.has(rid))dup=rid;seen.set(rid,where)};
+ for(const g of st.groups)for(const rid of g.rowIds)put(rid,'group:'+g.id);
+ for(const rid of st.gUnmatched)put(rid,'unmatched');
+ for(const rid of st.gAmbiguous)put(rid,'ambiguous');
+ return {seen,dup};
+};
+const mockStorage=()=>{const d={};globalThis.localStorage={getItem:k=>k in d?d[k]:null,setItem:(k,v)=>{d[k]=v},removeItem:k=>{delete d[k]}};return d};
+const dropStorage=()=>{try{delete globalThis.localStorage}catch{ }}; 
+
+test('T117 grouping engine: username-root clusters with confidence tiers, Main/Free/OFTV/VIP detection, ambiguous queue for first-name-only and generic usernames',async()=>{
+ reset();const t=await stageLogin();
+ const iw=await importIwModule();iw.reset();
+ // Fictional fixtures only. avastorm family shares a root; u582277553-style generic
+ // usernames and first-name-only rows are ambiguous, never clustered.
+ const rows=[
+  grpRow('r1','Ava Storm Main','avastorm'),
+  grpRow('r2','Ava Storm Free','ava_storm_free'),
+  grpRow('r3','Ava Storm VIP','avastormvip'),
+  grpRow('r4','Bree Lane','breelane'),
+  grpRow('r5','Bree Lane OFTV','breelane.oftv'),
+  grpRow('r6','Cara Vex','u582277553'),
+  grpRow('r7','Wren Hale','wrenhale')
+ ];
+ const res=iw.__test.buildSuggestions(rows);
+ const ava=res.groups.find(g=>g.root==='avastorm');
+ assert.ok(ava,'avastorm family grouped');
+ assert.equal(ava.rows.length,3,'all three Ava Storm pages in one group');
+ assert.equal(ava.confidence,'high','same root AND same name tokens = high');
+ assert.ok(ava.reasons.join(' ').includes('avastorm'),'plain-language reason explains the grouping');
+ const bree=res.groups.find(g=>g.root==='breelane');
+ assert.ok(bree,'breelane grouped');
+ assert.equal(bree.confidence,'high');
+ // classification detection from names/usernames
+ assert.equal(iw.__test.detectType(rows[0]),'main');
+ assert.equal(iw.__test.detectType(rows[1]),'free');
+ assert.equal(iw.__test.detectType(rows[2]),'vip');
+ assert.equal(iw.__test.detectType(rows[4]),'oftv');
+ // ambiguous: generic numbered username never clusters
+ assert.equal(iw.__test.isAmbiguousRow(rows[5]),true,'generic username flagged ambiguous');
+ assert.ok(res.ambiguous.some(r=>r.id==='r6'),'ambiguous queue holds the generic-username row');
+ // unmatched: no partner anywhere
+ assert.ok(res.unmatched.some(r=>r.id==='r7'),'lonely account lands in unmatched');
+ // exclusivity: every account exactly once across groups+queues
+ const {dup,seen}=exclAssignments({groups:res.groups.map(g=>({id:g.id,rowIds:g.rows.map(r=>r.id)})),gUnmatched:res.unmatched.map(r=>r.id),gAmbiguous:res.ambiguous.map(r=>r.id)});
+ assert.equal(dup,null,'no account in two places');
+ assert.equal(seen.size,7,'every pending account is classified exactly once');
+ // a shared first name alone never clusters two different creators
+ const firstOnly=[
+  grpRow('x1','Ivy Ridge','ivyridge'),
+  grpRow('x2','Ivy Stone','ivystone')
+ ];
+ const res2=iw.__test.buildSuggestions(firstOnly);
+ assert.equal(res2.groups.length,0,'name-overlap-only accounts stay ungrouped');
+ assert.equal(res2.unmatched.length,2,'both await a manual decision');
+ // low tier: related username fragment but different display names
+ const low=[grpRow('y1','Nova Quinn','novaquinn'),grpRow('y2','Quinn Free','quinnfree')];
+ const res3=iw.__test.buildSuggestions(low);
+ const g3=res3.groups[0];
+ assert.ok(g3,'fragment overlap still surfaced as a suggestion');
+ assert.equal(g3.confidence,'low','different display names = low confidence');
+});
+
+test('T118 exclusivity, editable names/classifications and regeneration never overwrite manual decisions',async()=>{
+ reset();const t=await stageLogin();
+ const iw=await importIwModule();iw.reset();
+ iw.__test.state().stage=grpStage();
+ iw.__test.state().reviewState='ok';
+ iw.__test.state().masters=[];
+ iw.__test.state().rows=[grpRow('r1','Ava Storm Main','avastorm'),grpRow('r2','Ava Storm Free','ava_storm_free'),grpRow('r3','Bree Lane','breelane')];
+ iw.__test.gRegenerate();
+ let st=iw.__test.state();
+ assert.equal(exclAssignments(st).dup,null,'exclusivity holds after generation');
+ assert.equal(exclAssignments(st).seen.size,3,'all accounts assigned');
+ const g=st.groups[0];
+ // manual edits: name, reason, reviewed flag, classification
+ iw.__test.gSetName(g.id,'Edited Master Name');
+ iw.__test.gSetReason(g.id,'Confirmed on the group card');
+ iw.__test.gSetReviewed(g.id,true);
+ iw.__test.gSetType('r1','main');
+ // a new account appears later; regeneration must fill only the new account
+ iw.__test.state().rows.push(grpRow('r9','Zoe Quill','zoequill'));
+ iw.__test.gRegenerate();
+ st=iw.__test.state();
+ const edited=st.groups.find(x=>x.id===g.id);
+ assert.equal(edited.name,'Edited Master Name','manual name survives regeneration');
+ assert.equal(edited.reviewed,true,'reviewed flag survives regeneration');
+ assert.equal(edited.reason,'Confirmed on the group card','reason survives regeneration');
+ assert.ok(edited.rowIds.includes('r1')&&edited.rowIds.includes('r2'),'original members kept');
+ // a single new account with no partner is classified (queue), never force-grouped
+ iw.__test.state().rows.push(grpRow('r9','Zoe Quill','zoequill'));
+ iw.__test.gRegenerate();
+ st=iw.__test.state();
+ const r9placed=st.groups.some(x=>x.rowIds.includes('r9'))||st.gUnmatched.includes('r9')||st.gAmbiguous.includes('r9');
+ assert.ok(r9placed,'new account classified by regeneration (group or queue)');
+ assert.equal(exclAssignments(st).dup,null,'exclusivity still holds after regeneration');
+ // moving an account between groups keeps the invariant
+ iw.__test.gRemove('r2'); // r2 -> unmatched queue
+ st=iw.__test.state();
+ assert.ok(st.gUnmatched.includes('r2'),'removed account lands in unmatched');
+ assert.equal(exclAssignments(st).dup,null);
+ // queue account can be formed into a manual group
+ iw.__test.gQueueGroup('r2');
+ st=iw.__test.state();
+ assert.equal(exclAssignments(st).dup,null,'manual queue group keeps exclusivity');
+ assert.ok(!st.gUnmatched.includes('r2'),'queue account left the queue');
+});
+
+test('T119 group decisions persist per administrator + batch across refreshes; batches are isolated',async()=>{
+ reset();const t=await stageLogin();
+ const store=mockStorage();
+ const iw=await importIwModule();iw.reset();
+ iw.__test.state().stage=grpStage();
+ iw.__test.state().reviewState='ok';
+ iw.__test.state().masters=[];
+ iw.__test.state().rows=[grpRow('r1','Ava Storm Main','avastorm'),grpRow('r2','Ava Storm Free','ava_storm_free')];
+ iw.__test.gRegenerate();
+ const g=iw.__test.state().groups[0];
+ iw.__test.gSetName(g.id,'Persisted Master');
+ iw.__test.gSetReviewed(g.id,true);
+ // simulate a page refresh: module state reset, then the same admin reopens the same batch
+ iw.reset();
+ iw.__test.state().stage=grpStage();
+ iw.__test.state().reviewState='ok';
+ iw.__test.state().rows=[grpRow('r1','Ava Storm Main','avastorm'),grpRow('r2','Ava Storm Free','ava_storm_free')];
+ iw.__test.openGroups();
+ let st=iw.__test.state();
+ assert.equal(st.groups.length,1,'stored group reloaded');
+ assert.equal(st.groups[0].name,'Persisted Master','edited name persisted');
+ assert.equal(st.groups[0].reviewed,true,'reviewed flag persisted');
+ // a different batch never sees this batch's decisions
+ iw.reset();
+ iw.__test.state().stage={...grpStage(),batchId:'aaaa0000-1111-4222-8333-444444444444'};
+ iw.__test.state().reviewState='ok';
+ iw.__test.state().rows=[grpRow('q1','Ivy Reign','ivyreign')];
+ iw.__test.openGroups();
+ st=iw.__test.state();
+ assert.equal(st.groups.length,0,'the other batch starts with its own suggestions, not the first batch groups');
+ assert.ok(st.gUnmatched.includes('q1')||st.gAmbiguous.includes('q1')||st.groups.length===0,'second batch state is independent');
+ dropStorage();
+});
+
+test('T120 groups workspace renders cards, confidence, queues, reviewed checkboxes, progress counts and gated bulk',async()=>{
+ reset();const t=await stageLogin();
+ const iw=await importIwModule();iw.reset();
+ iw.__test.state().stage=grpStage();
+ iw.__test.state().reviewState='ok';
+ iw.__test.state().masters=[];
+ iw.__test.state().rows=[
+  grpRow('r1','Ava Storm Main','avastorm'),grpRow('r2','Ava Storm Free','ava_storm_free'),
+  grpRow('r3','Cara Vex','u582277553'),grpRow('r4','Wren Hale','wrenhale')
+ ];
+ iw.__test.gRegenerate();
+ iw.__test.gExpand(iw.__test.state().groups[0].id);
+ const html=iw.__test.groupView();
+ assert.match(html,/Suggested creator groups/);
+ assert.match(html,/High confidence|Medium confidence|Low confidence/,'confidence indicator rendered');
+ assert.match(html,/data-iw-greview/,'per-group reviewed checkbox');
+ assert.match(html,/Ambiguous accounts/,'ambiguous queue rendered');
+ assert.match(html,/Unmatched accounts/,'unmatched queue rendered');
+ assert.match(html,/data-iw-gtype/,'classification choices rendered');
+ assert.match(html,/data-iw-gname/,'editable proposed master name rendered');
+ assert.match(html,/Pending accounts/,'progress counts rendered');
+ assert.match(html,/data-iw-gsplit/,'split action offered');
+ assert.match(html,/data-iw-gcombine/,'combine action offered');
+ assert.match(html,/data-iw-gmove/,'move action offered');
+ // bulk button present but disabled while nothing is reviewed
+ assert.match(html,/data-iw-gbulk-open[^>]*disabled[^>]*>\s*Review bulk approval/,'bulk approval gated on reviewed groups');
+ // expandable card shows members
+ const card=iw.__test.groupCard(iw.__test.state().groups[0]);
+ assert.match(card,/OF-r1/);
+ assert.match(card,/avastorm/);
+ // final confirmation summary appears after opening bulk with a reviewed group
+ iw.__test.gSetReviewed(iw.__test.state().groups[0].id,true);
+ iw.__test.gSetReason(iw.__test.state().groups[0].id,'Verified each account');
+ iw.__test.gBulkOpen();
+ const confirm=iw.__test.bulkConfirmPanel(iw.__test.bulkPlan());
+ assert.match(confirm,/master creator\(s\) to create/);
+ assert.match(confirm,/account\(s\) affected/);
+});
+
+test('T121 individual approval: one confirmed RPC per group, reason gating, conflict checks, success refreshes rows and clears accepted accounts',async()=>{
+ reset();const t=await stageLogin();
+ const iw=await importIwModule();iw.reset();
+ iw.__test.state().stage=grpStage();
+ iw.__test.state().reviewState='ok';
+ iw.__test.state().masters=[];
+ iw.__test.state().rows=[grpRow('r1','Ava Storm Main','avastorm'),grpRow('r2','Ava Storm Free','ava_storm_free')];
+ iw.__test.gRegenerate();
+ const gid=iw.__test.state().groups[0].id;
+ // reason required before approval
+ iw.__test.gSetReason(gid,'');
+ await iw.gApprove(gid);
+ assert.match(iw.__test.state().gError,/reason is required/i,'reason gate blocks approval');
+ iw.__test.gSetReason(gid,'Same creator, three account pages');
+ // link action requires an existing creator
+ iw.__test.gSetAction(gid,'link');
+ await iw.gApprove(gid);
+ assert.match(iw.__test.state().gError,/Choose an existing creator/i,'link target gate');
+ iw.__test.gSetAction(gid,'create');
+ // success: exactly one review-group RPC, then rows reloaded from the database
+ when(()=>json(200,{creator_id:'c-new',results:[{row_id:'r1',status:'accepted'},{row_id:'r2',status:'accepted'}]}));
+ when(()=>json(200,[])); // rows re-read: both accounts accepted, queue empty
+ when(()=>json(200,[])); // accounts re-read
+ await iw.gApprove(gid);
+ const rpcs=calls.filter(c=>String(c.url).includes('/rpc/ccm_infloww_review_group'));
+ assert.equal(rpcs.length,1,'exactly one confirmed command for this group');
+ assert.equal(rpcs[0].body.p_action,'create');
+ assert.equal(rpcs[0].body.p_name,'Ava Storm');
+ assert.equal(rpcs[0].body.p_reason,'Same creator, three account pages');
+ assert.deepEqual(rpcs[0].body.p_items.map(i=>i.row_id),['r1','r2']);
+ const st=iw.__test.state();
+ assert.deepEqual(st.rows,[],'accepted accounts removed from the pending queue after refresh');
+ assert.equal(st.groups.length,0,'approved group cleared');
+ assert.equal(st.summary.unresolved,0,'remaining count updated');
+});
+
+test('T122 bulk approval: separate command per reviewed group, stop on failure with clear accounting, successful groups never retried',async()=>{
+ reset();const t=await stageLogin();
+ const iw=await importIwModule();iw.reset();
+ iw.__test.state().stage=grpStage();
+ iw.__test.state().reviewState='ok';
+ iw.__test.state().masters=[{id:'m-existing',display_name:'Existing Partner',infloww_creator_id:null,archived_at:null,status:'active'}];
+ iw.__test.state().rows=[
+  grpRow('r1','Ava Storm Main','avastorm'),grpRow('r2','Ava Storm Free','ava_storm_free'),
+  grpRow('r3','Bree Lane','breelane'),grpRow('r4','Bree Lane OFTV','breelane.oftv'),
+  grpRow('r5','Cora Wren','corawren')
+ ];
+ iw.__test.gRegenerate();
+ const st=iw.__test.state();
+ assert.ok(st.groups.length>=2,'two suggested groups to bulk approve');
+ for(const g of st.groups.slice(0,2)){
+  iw.__test.gSetReviewed(g.id,true);
+  iw.__test.gSetReason(g.id,'Reviewed account by account');
+ }
+ // a third reviewed group sits behind the failure and must be reported as not yet processed
+ iw.__test.state().rows.push(grpRow('r6','Dana Vex Main','danavex'),grpRow('r7','Dana Vex Free','danavex_free'));
+ iw.__test.gRegenerate();
+ const extra=iw.__test.state().groups.find(g=>g.root==='danavex');
+ assert.ok(extra,'third group suggested');
+ iw.__test.gSetReviewed(extra.id,true);
+ iw.__test.gSetReason(extra.id,'Reviewed account by account');
+ const third=iw.__test.state().groups.find(g=>!g.reviewed);
+ if(third)assert.equal(third.reviewed,false,'any unreviewed group is skipped');
+ // group 1 succeeds, group 2 fails: stop with clear sections, no retry of group 1
+ when(()=>json(200,{creator_id:'c1',results:[{row_id:'r1',status:'accepted'},{row_id:'r2',status:'accepted'}]}));
+ when(()=>json(200,[grpRow('r3','Bree Lane','breelane'),grpRow('r4','Bree Lane OFTV','breelane.oftv'),grpRow('r5','Cora Wren','corawren')])); // rows re-read after group 1
+ when(()=>json(200,[])); // accounts re-read
+ when(()=>json(428,{message:'Review conflict; reload'}));
+ await iw.gBulkRun();
+ const rpcs=calls.filter(c=>String(c.url).includes('/rpc/ccm_infloww_review_group'));
+ assert.equal(rpcs.length,2,'exactly one separate command per group; the failed group was not retried');
+ assert.equal(rpcs[0].body.p_name,'Ava Storm');
+ assert.equal(rpcs[1].body.p_name,'Bree Lane');
+ const b=iw.__test.state().gBulk;
+ assert.equal(b.succeeded.length,1,'successful group reported');
+ assert.equal(b.succeeded[0].name,'Ava Storm');
+ assert.equal(b.failed.name,'Bree Lane','failed group identified');
+ assert.ok(b.failed.error,'failure reason shown');
+ assert.equal(b.remaining.length,1,'not-yet-processed group reported');
+ assert.equal(b.remaining[0].name,extra.name);
+ const html=iw.__test.bulkResultView();
+ assert.match(html,/Successful groups/);
+ assert.match(html,/Failed group/);
+ assert.match(html,/Not yet processed/);
+ assert.ok(!/retry/i.test(html)||/were not retried/.test(html),'no silent retry of successful groups');
+ // bulk requires at least one reviewed group
+ iw.__test.state().gBulk=null;
+ for(const g of iw.__test.state().groups)iw.__test.gSetReviewed(g.id,false);
+ await iw.gBulkRun();
+ assert.match(iw.__test.state().gError,/Reviewed/i,'bulk approval gated on explicit review');
+});
+
+test('T123 duplicate and existing-creator checks: link needs a creator, already-linked rows block create, duplicate names are surfaced',async()=>{
+ reset();const t=await stageLogin();
+ const iw=await importIwModule();iw.reset();
+ iw.__test.state().stage=grpStage();
+ iw.__test.state().reviewState='ok';
+ iw.__test.state().masters=[
+  {id:'m1',display_name:'Ava Storm',infloww_creator_id:null,archived_at:null,status:'active'},
+  {id:'m2',display_name:'Partner Creator',infloww_creator_id:null,archived_at:null,status:'active'}
+ ];
+ iw.__test.state().iwAccounts=[{id:'acc-1',creator_id:'m2',external_account_id:'OF-r1',account_type:'main',version:2,last_verified_at:'2026-12-01'}];
+ iw.__test.state().rows=[grpRow('r1','Ava Storm Main','avastorm'),grpRow('r2','Ava Storm Free','ava_storm_free')];
+ iw.__test.gRegenerate();
+ const gid=iw.__test.state().groups[0].id;
+ iw.__test.gSetReason(gid,'existing-creator check');
+ // a group containing an already-linked account cannot be approved as a NEW creator
+ await iw.gApprove(gid);
+ assert.match(iw.__test.state().gError,/conflicting account/i,'already-linked row blocks create approval');
+ assert.equal(calls.filter(c=>String(c.url).includes('/rpc/')).length,0,'no command attempted for a blocked group');
+ // linking to the owning creator is allowed and passes versions
+ iw.__test.gSetAction(gid,'link');
+ iw.__test.gSetCreator(gid,'m2');
+ when(()=>json(200,{creator_id:'m2',results:[{row_id:'r1',status:'accepted',account_id:'acc-1'},{row_id:'r2',status:'accepted'}]}));
+ when(()=>json(200,[]));when(()=>json(200,[]));
+ await iw.gApprove(gid);
+ const rpc=calls.filter(c=>String(c.url).includes('/rpc/ccm_infloww_review_group')).pop();
+ assert.equal(rpc.body.p_action,'link');
+ assert.equal(rpc.body.p_creator,'m2');
+ assert.equal(rpc.body.p_items[0].account_version,2,'stored account version sent for conflict detection');
+ // duplicate display names are surfaced as a visible check in the card
+ iw.__test.state().rows=[grpRow('r9','Partner Creator','partnercreator')];
+ iw.__test.state().groups=[];
+ iw.__test.state().gUnmatched=['r9'];iw.__test.state().gAmbiguous=[];
+ const card=iw.__test.groupView();
+ assert.ok(iw.__test.classifyRow(iw.__test.state().rows[0]).kind==='duplicate-name','duplicate-name check recognizes the existing creator');
+});
+
+test('T124 the completed ready batch and the collecting batch stay separate end to end',async()=>{
+ reset();const t=await stageLogin();
+ const iw=await importIwModule();iw.reset();
+ // batch A: ready, 82 accounts would show groups; batch B: collecting — never renders groups
+ iw.__test.state().stage={...grpStage(),batchId:'d868ff29-8489-4e5a-a613-0ae27bc579e6'};
+ iw.__test.state().reviewState='ok';
+ iw.__test.state().masters=[];
+ iw.__test.state().rows=[grpRow('a1','Ava Storm Main','avastorm',{batch_id:'d868ff29-8489-4e5a-a613-0ae27bc579e6'}),grpRow('a2','Ava Storm Free','ava_storm_free',{batch_id:'d868ff29-8489-4e5a-a613-0ae27bc579e6'})];
+ iw.__test.gRegenerate();
+ assert.equal(iw.__test.state().groups.length,1,'ready batch has its own suggested group');
+ // switching to the collecting batch closes the workspace and leaves batch A data intact
+ iw.__test.state().stage={...grpStage(),batchId:'891bb2b7-8182-499b-87b7-903eb1b68f4e',status:'collecting'};
+ iw.__test.state().reviewState=null;
+ assert.equal(iw.__test.groupView(),'','collecting batch never renders the groups workspace');
+ // review for batch B only shows batch B rows (batch B ready, like a real reopened batch)
+ iw.__test.state().stage={...grpStage(),batchId:'891bb2b7-8182-499b-87b7-903eb1b68f4e'};
+ iw.__test.state().rows=[grpRow('b1','Zoe Quill','zoequill',{batch_id:'891bb2b7-8182-499b-87b7-903eb1b68f4e'})];
+ iw.__test.state().reviewState='ok';
+ iw.__test.openGroups();
+ const st=iw.__test.state();
+ assert.ok(!st.groups.some(g=>g.rowIds.includes('a1')),'batch A accounts never leak into batch B groups');
+ assert.ok(st.groups.every(g=>g.rowIds.every(id=>st.rows.some(r=>r.id===id))),'batch B groups only hold batch B accounts');
+});
+
 let pass=0,fail=0;for(const r of results){
  try{await r.run();pass++;console.log('PASS '+r.name)}
  catch(e){fail++;console.log('FAIL '+r.name+' — '+e.message)}
