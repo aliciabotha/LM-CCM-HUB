@@ -227,7 +227,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   if(d.cmExpand){const h=creatorProfile(d.cmExpand);document.querySelector(".content").innerHTML=h;return}
   if(d.cmCfilter!==undefined){creatorFilter[d.cmCfilter]=el.value;render();return}
   if(d.cmMfilter!==undefined){mappingFilter[d.cmMfilter]=el.value;render();return}
-  if(d.cmAction==="signout"){disconnect();mode=null;creators=[];accounts=[];memberships=[];staff=[];audit=[];render();return}
+  if(d.cmAction==="signout"){disconnect();mode=null;booted=false;loading=false;creators=[];accounts=[];memberships=[];staff=[];audit=[];render();return}
   if(d.cmAction==="reload"){refreshData();return}
   if(!signedIn())return;
   if(d.cmAction==="newcreator"){creatorForm();return}

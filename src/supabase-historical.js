@@ -16,9 +16,9 @@ export async function login(email,password){
 }
 export function disconnect(){token=null;uid=null;role=null}
 async function detectRole(){
- const r=await fetch(config.url+'/rest/v1/ccm_staff?select=role&user_id=eq.'+uid,{headers:{apikey:config.key,Authorization:'Bearer '+token}});
+ const r=await fetch(config.url+'/rest/v1/ccm_staff?select=role,enabled&user_id=eq.'+uid,{headers:{apikey:config.key,Authorization:'Bearer '+token}});
  if(!r.ok)return null;const rows=await r.json();
- for(const wanted of ['admin','management','ccm'])if(rows.some(x=>x.role===wanted))return wanted;
+ for(const wanted of ['admin','management','ccm'])if(rows.some(x=>x.enabled&&x.role===wanted))return wanted;
  return null;
 }
 async function all(table,columns,order){
