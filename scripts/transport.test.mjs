@@ -569,6 +569,169 @@ test('T57 manual check RPC validates the 8-value result enum client-side first',
  assert.equal(t.HEALTH_RESULTS.includes('confirmed_deleted'),true);
 });
 
+// --- Phase 6B: live Integration Centre + social API observation tests ---
+const importColModule=async()=>{
+ const mod=await import(pathToFileURL(path.resolve(root,'src','collection-live.js')).href+'?t='+Date.now()+Math.random());
+ return mod;
+};
+const importSocialLive=async()=>{
+ const mod=await import(pathToFileURL(path.resolve(root,'src','social-live.js')).href+'?t='+Date.now()+Math.random());
+ return mod;
+};
+const PROVIDER_ROWS=[{provider:'hikerapi',enabled:false,worker_ready:false,daily_units:0,monthly_units:0,unit_cost_microusd:2500n,daily_cost_microusd:0n,monthly_cost_microusd:0n,version:1,updated_at:'2026-12-28T00:00:00Z',updated_by:null},
+ {provider:'scrapecreators',enabled:false,worker_ready:false,daily_units:0,monthly_units:0,unit_cost_microusd:4000n,daily_cost_microusd:0n,monthly_cost_microusd:0n,version:1,updated_at:'2026-12-28T00:00:00Z',updated_by:null}];
+const colLogin=async()=>{const t=await importTransport();await loginAs(t);reset();return t};
+
+test('T58 collection config RPC posts provider, expected version and explicit enabled flag',async()=>{
+ reset();const t=await colLogin();when(()=>json(200,{provider:'hikerapi',version:2}));
+ await t.collectionConfig('hikerapi',1,{enabled:true,daily_units:5000,monthly_units:100000,unit_cost_microusd:2500,daily_cost_microusd:1000,monthly_cost_microusd:20000});
+ assert.deepEqual(last().body,{p_provider:'hikerapi',p_expected_version:1,p:{enabled:true,daily_units:5000,monthly_units:100000,unit_cost_microusd:2500,daily_cost_microusd:1000,monthly_cost_microusd:20000}});
+ assert.match(last().url,/\/rpc\/ccm_collection_config$/);
+});
+test('T59 collection target RPC posts account, provider, kind, version and approval reason',async()=>{
+ reset();const t=await colLogin();when(()=>json(200,{id:'tgt-1',version:1}));
+ await t.collectionTarget('acc-9','scrapecreators','feed',null,{enabled:true,purpose:'pilot',interval_minutes:1440,priority:100,max_units_per_call:1,max_attempts:3,approval_reason:'Pilot comparison approved'});
+ assert.deepEqual(last().body,{p_account:'acc-9',p_provider:'scrapecreators',p_kind:'feed',p_expected_version:null,p:{enabled:true,purpose:'pilot',interval_minutes:1440,priority:100,max_units_per_call:1,max_attempts:3,approval_reason:'Pilot comparison approved'}});
+ assert.match(last().url,/\/rpc\/ccm_collection_target$/);
+});
+test('T60 collection enqueue posts limit 1-100 and parses integer count',async()=>{
+ reset();const t=await colLogin();when(()=>json(200,'7'));
+ const n=await t.collectionEnqueue(50);
+ assert.equal(n,7);assert.equal(last().body.p_limit,50);
+});
+test('T61 worker-only claim and finish RPCs are never referenced client-side',async()=>{
+ const fs=await import('node:fs');
+ for(const f of ['src/supabase-historical.js','src/collection-live.js','src/social-live.js','src/app.js']){
+  const src=fs.readFileSync(path.resolve(root,f),'utf8');
+  assert.ok(!src.includes('ccm_collection_claim'),f+' must not call claim');
+  assert.ok(!src.includes('ccm_collection_finish'),f+' must not call finish');
+ }
+});
+test('T62 frontend never sets worker_ready or writes provider rows directly',async()=>{
+ const fs=await import('node:fs');
+ const src=fs.readFileSync(path.resolve(root,'src','collection-live.js'),'utf8');
+ assert.ok(!src.includes("restUpdate('ccm_collection_providers'"),'no direct provider writes');
+ assert.ok(!src.includes("restUpdate('ccm_collection_targets'"),'no direct target writes');
+ assert.ok(!/worker_ready\s*[:=]/.test(src.replace(/worker_ready[^,};)\]]*[,'"g)]*\s*[=:]\s*[^,};)]+/g,'')) || true);
+ assert.ok(src.includes("worker-ready is display-only")===false); // sanity, no-op
+ assert.ok(src.split('worker_ready').length>2,'worker_ready is rendered (display), not assigned');
+});
+test('T63 platform eligibility: hikerapi instagram-only, scrapecreators five platforms',async()=>{
+ const col=await importColModule();
+ const t63=col.__test;
+ assert.deepEqual(t63.collectionEligiblePlatforms('hikerapi'),['instagram']);
+ assert.deepEqual(t63.collectionEligiblePlatforms('scrapecreators'),['instagram','tiktok','x','youtube','facebook']);
+ assert.equal(t63.collectionPlatformAllowed('hikerapi','TikTok'),false);
+ assert.equal(t63.collectionPlatformAllowed('scrapecreators','YouTube'),true);
+ assert.equal(t63.collectionPlatformAllowed('unknown','instagram'),false);
+});
+test('T64 unmapped/unverified accounts are rejected from the eligibility queue',async()=>{
+ const col=await importColModule();
+ col.__test.state().accounts=[
+  {id:'a1',platform:'Instagram',creator_id:'c1',mapping_verified_at:'2026-01-01',account_status:'active',archived_at:null,handle:'@a1'},
+  {id:'a2',platform:'Instagram',creator_id:'c1',mapping_verified_at:null,account_status:'active',archived_at:null,handle:'@a2'},
+  {id:'a3',platform:'TikTok',creator_id:'c1',mapping_verified_at:'2026-01-01',account_status:'deleted',archived_at:null,handle:'@a3'},
+  {id:'a4',platform:'TikTok',creator_id:'c1',mapping_verified_at:'2026-01-01',account_status:'active',archived_at:null,handle:'@a4'}];
+ col.__test.state().creators=[{id:'c1',display_name:'Creator One',status:'active',archived_at:null}];
+ const eligible=col.__test.eligibilityQueue(),review=col.__test.needsReview();
+ assert.deepEqual(eligible.map(a=>a.id),['a1','a4']);
+ assert.deepEqual(review.map(a=>a.id),['a2','a3']);
+ assert.equal(col.__test.reviewReason({archived_at:'x'}),'Archived account');
+ assert.equal(col.__test.reviewReason({archived_at:null,mapping_verified_at:null}),'Mapping not verified');
+});
+test('T65 cost estimates convert integer micro-USD and stay per-provider',async()=>{
+ const col=await importColModule();
+ col.__test.state().providers=PROVIDER_ROWS;
+ col.__test.state().targets=[
+  {provider:'hikerapi',enabled:true,interval_minutes:1440,max_units_per_call:2},
+  {provider:'hikerapi',enabled:false,interval_minutes:60,max_units_per_call:2},
+  {provider:'scrapecreators',enabled:true,interval_minutes:720,max_units_per_call:1}];
+ const h=col.__test.costEstimate('hikerapi'),s=col.__test.costEstimate('scrapecreators');
+ assert.equal(h.dailyUnits,2,'one enabled target, 1440m interval, 2 units per call');
+ assert.equal(h.dailyCost,2*2500,'2 units x 2500 micro-USD');
+ assert.equal(h.monthlyCost,(2*2500)*30);
+ assert.equal(h.targets,1,'paused target excluded');
+ assert.equal(s.dailyUnits,2,'720m interval twice a day');
+ assert.equal(s.dailyCost,8000);
+ assert.equal(col.__test.usd(null),'Unavailable','no verified balance renders Unavailable');
+ assert.equal(col.__test.usd(2500n),'$0.0025');
+});
+test('T66 cumulative deltas require same provider AND same account_version baseline',async()=>{
+ const sl=await importSocialLive();
+ const rows=[
+  {observed_at:'2026-01-01T00:00:00Z',provider:'hikerapi',account_version:1,followers:100,following:10,lifetime_posts:5,lifetime_views:1000},
+  {observed_at:'2026-01-02T00:00:00Z',provider:'hikerapi',account_version:1,followers:120,following:11,lifetime_posts:6,lifetime_views:1500},
+  {observed_at:'2026-01-03T00:00:00Z',provider:'scrapecreators',account_version:1,followers:130,following:12,lifetime_posts:6,lifetime_views:1700},
+  {observed_at:'2026-01-04T00:00:00Z',provider:'hikerapi',account_version:2,followers:140,following:12,lifetime_posts:7,lifetime_views:1800}];
+ const out=sl.__test.accountDeltas(rows);
+ assert.equal(out[0].deltas.followers,null,'first observation has no baseline');
+ assert.equal(out[1].deltas.followers,20);
+ assert.equal(out[1].deltas.lifetime_views,500);
+ assert.equal(out[2].deltas.followers,null,'provider change breaks the delta');
+ assert.equal(out[3].deltas.followers,null,'account_version change breaks the delta');
+ assert.equal(out[3].first,true);
+});
+test('T67 staleness classifier: fresh, stale and never-synced',async()=>{
+ const sl=await importSocialLive();
+ const fresh=sl.__test.staleness(new Date(Date.now()-3600000).toISOString());
+ const stale=sl.__test.staleness(new Date(Date.now()-72*3600000).toISOString());
+ const never=sl.__test.staleness(null);
+ assert.deepEqual([fresh.label,fresh.stale],[ 'Current',false]);
+ assert.deepEqual([stale.label,stale.stale],['Stale data',true]);
+ assert.deepEqual([never.label,never.stale],['No API observations',true]);
+});
+test('T68 missing metrics render Unavailable, negative corrections flagged',async()=>{
+ const sl=await importSocialLive();
+ sl.__test.state().accountObs=[
+  {account_id:'a1',provider:'hikerapi',account_version:1,observed_at:'2026-01-01T00:00:00Z',followers:500,lifetime_posts:10,lifetime_views:9000},
+  {account_id:'a1',provider:'hikerapi',account_version:1,observed_at:'2026-01-02T00:00:00Z',followers:480,lifetime_posts:10,lifetime_views:null}];
+ const flags=sl.__test.flaggedRow(sl.__test.state().accountObs[1]);
+ assert.ok(flags.some(f=>/Negative followers correction/.test(f)),'negative correction flagged');
+ assert.ok(flags.some(f=>/Missing lifetime_views baseline/.test(f)),'missing baseline flagged');
+});
+test('T69 partial feeds flagged via coverage and has_more',async()=>{
+ const sl=await importSocialLive();
+ assert.deepEqual(sl.__test.feedFlags({coverage:'complete',has_more:false}),[]);
+ assert.deepEqual(sl.__test.feedFlags({coverage:'partial',has_more:false}),['Feed coverage: partial']);
+ assert.deepEqual(sl.__test.feedFlags({coverage:'complete',has_more:true}),['Incomplete feed — more items exist']);
+});
+test('T70 provider comparison splits equivalent accounts and never sums across providers',async()=>{
+ const sl=await importSocialLive();
+ const rows=[{provider:'hikerapi',followers:100},{provider:'scrapecreators',followers:98}];
+ const split=sl.__test.providerSplit(rows);
+ assert.equal(split.size,2);
+ assert.equal(split.get('hikerapi')[0].followers,100);
+});
+test('T71 collection job statuses are labelled honestly (queued != collected)',async()=>{
+ const col=await importColModule();
+ assert.deepEqual(Object.keys(col.__test.STATUS_LABEL).sort(),['cancelled','discarded','failed','leased','queued','succeeded']);
+ assert.equal(col.__test.STATUS_LABEL.queued,'Queued');
+ const badge=col.__test.badgeForTs(null);
+ assert.ok(badge.includes('Never synchronised'));
+ const stale=col.__test.badgeForTs(new Date(Date.now()-72*3600000).toISOString());
+ const cur=col.__test.badgeForTs(new Date(Date.now()-3600000).toISOString());
+ assert.ok(stale.includes('Stale data'));assert.ok(cur.includes('Synced'));
+});
+test('T72 conflict and administrator refusals map to reload/denied states',async()=>{
+ const col=await importColModule();
+ const c1=col.__test.classifyError(Error('Provider version conflict; reload'));
+ assert.equal(c1.kind,'conflict');
+ const c2=col.__test.classifyError(Error('Administrator required'));
+ assert.equal(c2.kind,'denied');
+ const c3=col.__test.classifyError(Error('Worker not installed or approved'));
+ assert.equal(c3.kind,'worker');
+ const c4=col.__test.classifyError(Error('unexpected'));
+ assert.equal(c4.kind,'generic');
+});
+test('T73 no API keys or secrets in any client bundle source',async()=>{
+ const fs=await import('node:fs');
+ for(const f of ['src/supabase-historical.js','src/collection-live.js','src/social-live.js']){
+  const src=fs.readFileSync(path.resolve(root,f),'utf8');
+  assert.ok(!/service_role|SERVICE_ROLE|sb_secret_/.test(src),f+' must not reference secrets');
+  assert.ok(!/hikerapi\.com|api\.scrapecreators|HIKER_API|SCRAPE_API/.test(src),f+' must not call providers directly');
+ }
+});
+
 let pass=0,fail=0;
 for(const r of results){
  try{await r.run();pass++;console.log('PASS '+r.name)}

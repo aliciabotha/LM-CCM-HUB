@@ -282,6 +282,58 @@ export async function linkCreateTicket(p_kind,p_id,p){
 export async function loadImportQueue(){
  return all('ccm_link_import_queue','id,batch_id,source_name,source_row,creator_label,platform,handle,raw_url,label,campaign,state,created_by,created_at,reviewed_by,reviewed_at,review_reason,accepted_link_id','state,created_at.desc');
 }
+// --- Phase 6B: live collection foundation (read-only + three authorized admin RPCs) ---
+// Worker-only claim/finish RPCs are intentionally NOT exposed here (service-role only).
+export const COLLECTION_STATUSES=['queued','leased','succeeded','failed','cancelled','discarded'];
+export const COLLECTION_OUTCOMES=['succeeded','failed','cancelled','discarded'];
+export function collectionEligiblePlatforms(provider){
+ return provider==='hikerapi'?['instagram']:provider==='scrapecreators'?['instagram','tiktok','x','youtube','facebook']:[];
+}
+export function collectionPlatformAllowed(provider,platform){
+ return collectionEligiblePlatforms(provider).includes(String(platform||'').toLowerCase());
+}
+export async function loadCollectionProviders(){
+ return all('ccm_collection_providers','*','provider');
+}
+export async function loadCollectionTargets(){
+ return all('ccm_collection_targets','*','provider,priority,account_id');
+}
+export async function loadCollectionJobs(limit=200){
+ const qs=new URLSearchParams({select:'*',order:'queued_at.desc',limit:String(Math.max(1,Math.min(1000,limit)))});
+ const r=await fetch(config.url+'/rest/v1/ccm_collection_jobs?'+qs,{headers:{apikey:config.key,Authorization:'Bearer '+token}});
+ if(!r.ok)throw Error('Collection job history read failed ('+r.status+').');
+ return await r.json();
+}
+export async function loadCollectionAttempts(limit=200){
+ const qs=new URLSearchParams({select:'*',order:'reserved_at.desc',limit:String(Math.max(1,Math.min(1000,limit)))});
+ const r=await fetch(config.url+'/rest/v1/ccm_collection_attempts?'+qs,{headers:{apikey:config.key,Authorization:'Bearer '+token}});
+ if(!r.ok)throw Error('Collection attempt history read failed ('+r.status+').');
+ return await r.json();
+}
+export async function loadCollectionUsage(){
+ return all('ccm_collection_usage','*','usage_day.desc,provider');
+}
+export async function loadApiAccountObservations(){
+ return all('ccm_api_account_observations','*','observed_at.desc');
+}
+export async function loadApiFeedObservations(){
+ return all('ccm_api_feed_observations','*','observed_at.desc');
+}
+export async function loadApiPostObservations(){
+ return all('ccm_api_post_observations','*','observed_at.desc');
+}
+// Admin-only, version-checked provider configuration (budgets, unit costs, enable).
+export function collectionConfig(p_provider,p_expected_version,p){
+ return rpc('ccm_collection_config',{p_provider,p_expected_version,p});
+}
+// Admin-only, version-checked target enrolment (requires explicit enabled flag + approval reason).
+export function collectionTarget(p_account,p_provider,p_kind,p_expected_version,p){
+ return rpc('ccm_collection_target',{p_account,p_provider,p_kind,p_expected_version,p});
+}
+// Admin-only queueing (1-100); gated in the database on worker readiness + enabled targets.
+export function collectionEnqueue(p_limit){
+ return rpc('ccm_collection_enqueue',{p_limit}).then(r=>typeof r==='string'?Number(r):r);
+}
 export async function loadSharedHistorical(){
  const [reports,accounts,posts,snapshots,observations]=await Promise.all([
  all('ccm_import_reports','id,filename,report_date,scope,first_post,last_post,reconciled','id'),
