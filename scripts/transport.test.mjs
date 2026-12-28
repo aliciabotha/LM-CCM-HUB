@@ -241,6 +241,19 @@ test('T23 SLA rule update patches by priority and reports permission rejection',
  await assert.rejects(()=>t.slaRuleUpdate('High',{provisional:false}),/rejected by database permissions/);
 });
 
+test('T23b SLA transport matches deployed resolve_minutes column and preserves UI naming',async()=>{
+ reset();loginDefault();when(()=>json(200,[{priority:'High',acknowledge_minutes:15,action_minutes:30,resolve_minutes:120,escalation_minutes:60,criteria:'High priority',provisional:false}]));
+ const t=await importTransport();await t.login('a@b.c','pw');
+ const rows=await t.loadSlaRules();
+ assert.equal(rows[0].resolution_minutes,120);
+ assert.ok(last().url.includes('resolve_minutes'));
+ assert.ok(!last().url.includes('resolution_minutes'));
+ when(()=>json(200,[{priority:'High',resolve_minutes:90,provisional:true}]));
+ await t.slaRuleUpdate('High',{resolution_minutes:90,provisional:true});
+ assert.equal(last().body.resolve_minutes,90);
+ assert.equal('resolution_minutes' in last().body,false);
+});
+
 test('T24 department member update patches composite key, insert uses enabled flag',async()=>{
  reset();loginDefault();when(()=>json(200,[{department_id:'chat',user_id:'u1',enabled:false}],{'content-range':'0-0/1'}));
  const t=await importTransport();await t.login('a@b.c','pw');

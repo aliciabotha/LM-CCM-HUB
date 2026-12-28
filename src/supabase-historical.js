@@ -158,10 +158,16 @@ export async function loadDepartments(){
  return all('ccm_departments','id,name,enabled','id');
 }
 export async function loadSlaRules(){
- return all('ccm_ticket_sla_rules','priority,acknowledge_minutes,action_minutes,resolution_minutes,escalation_minutes,criteria,provisional,approved_at,approved_by,updated_at','priority');
+ const rows=await all('ccm_ticket_sla_rules','priority,acknowledge_minutes,action_minutes,resolve_minutes,escalation_minutes,criteria,provisional','priority');
+ return rows.map(row=>({...row,resolution_minutes:row.resolve_minutes}));
 }
 export async function slaRuleUpdate(priority,patch){
- const r=await fetch(config.url+'/rest/v1/ccm_ticket_sla_rules?priority=eq.'+encodeURIComponent(priority),{method:'PATCH',headers:headers({'Content-Type':'application/json',Prefer:'return=representation'}),body:JSON.stringify(patch)});
+ const dbPatch={...patch};
+ if(Object.prototype.hasOwnProperty.call(dbPatch,'resolution_minutes')){
+  dbPatch.resolve_minutes=dbPatch.resolution_minutes;
+  delete dbPatch.resolution_minutes;
+ }
+ const r=await fetch(config.url+'/rest/v1/ccm_ticket_sla_rules?priority=eq.'+encodeURIComponent(priority),{method:'PATCH',headers:headers({'Content-Type':'application/json',Prefer:'return=representation'}),body:JSON.stringify(dbPatch)});
  if(!r.ok){const body=await r.text();throw Error('SLA update failed ('+r.status+'). '+body.slice(0,200))}
  const rows=await r.json();
  if(!rows.length)throw Error('SLA update rejected by database permissions.');
