@@ -20,21 +20,33 @@ const json = (status: number, body: unknown) =>
   });
 
 // Provider-safe error buckets (mirrors the Phase 7A categories the client maps).
-function safeError(status: number, message: string): { status: number; error: string } {
+// Each bucket also carries a short category code so the caller can identify the real
+// cause. Order matters: key/credential checks precede the agency/permission checks so a
+// bad key is never mislabelled as a scope refusal.
+function safeError(status: number, message: string): { status: number; error: string; category: string; upstream_status: number } {
   const m = String(message || '');
   if (/invalid|expired key|unauthorized|unauthorised/i.test(m) && !/agency|permission|role|session/i.test(m))
-    return { status: 502, error: 'The Infloww API key is invalid or expired.' };
+    return { status: 502, error: 'The Infloww API key is invalid or expired.', category: 'invalid_key', upstream_status: status };
   if (/missing|not configured/i.test(m))
-    return { status: 502, error: 'Infloww credentials are not fully configured on the server.' };
+    return { status: 502, error: 'Infloww credentials are not fully configured on the server.', category: 'missing_config', upstream_status: status };
   if (/ip|restricted|allowlist|allow-list/i.test(m))
-    return { status: 502, error: 'The Infloww server rejected this address (IP restriction).' };
+    return { status: 502, error: 'The Infloww server rejected this address (IP restriction).', category: 'ip_restricted', upstream_status: status };
+  // Creator-scope refusal BEFORE the generic permission wording: the transactions endpoint
+  // validates creatorId/platformCode/oid together and refuses creators outside the
+  // agency's connected set or the key's permitted creators.
+  if (/creator/i.test(m))
+    return { status: 502, error: 'Infloww refused this creator: the account is not connected to the linked Infloww agency or is outside the API key\u2019s permitted creators.', category: 'creator_scope', upstream_status: status };
   if (/agency|permission|forbidden|access/i.test(m))
-    return { status: 502, error: 'Infloww refused the request: the agency account or its permissions do not allow this action.' };
+    return { status: 502, error: 'Infloww refused the request: the agency account or its permissions do not allow this action.', category: 'agency_scope', upstream_status: status };
+  // Live-verified provider behaviour: any window including today (or a future date) is
+  // refused with upstream 400 even though it fits the 31-day limit. Completed ranges only.
+  if (status === 400)
+    return { status: 502, error: 'Infloww rejected the request parameters: use a completed date range (no today or future dates), at most 31 days per request. No settings were changed.', category: 'invalid_request', upstream_status: status };
   if (/rate|429|too many/i.test(m))
-    return { status: 429, error: 'Infloww rate limit reached. Wait a moment and try again.' };
+    return { status: 429, error: 'Infloww rate limit reached. Wait a moment and try again.', category: 'rate_limited', upstream_status: status };
   if (/timeout|unavailable|5\d\d/i.test(m))
-    return { status: 502, error: 'Infloww is temporarily unavailable.' };
-  return { status: 502, error: 'Infloww request failed.' };
+    return { status: 502, error: 'Infloww is temporarily unavailable.', category: 'provider_outage', upstream_status: status };
+  return { status: 502, error: 'Infloww request failed.', category: 'unknown_provider_error', upstream_status: status };
 }
 
 interface TxRow {
@@ -220,6 +232,9 @@ Deno.serve(async (req: Request) => {
     url.searchParams.set('startTime', String(Math.round(startMs)));
     url.searchParams.set('endTime', String(Math.round(endMs)));
     url.searchParams.set('creatorId', externalId);
+    // Docs list platformCode as optional (default OnlyFans) but validate it together with
+    // creatorId and the agency oid — sent explicitly to remove any ambiguity.
+    url.searchParams.set('platformCode', 'OnlyFans');
     url.searchParams.set('limit', String(providerLimit));
     if (payload.cursor !== undefined && payload.cursor !== null && String(payload.cursor) !== '') {
       url.searchParams.set('cursor', String(payload.cursor));
@@ -236,12 +251,12 @@ Deno.serve(async (req: Request) => {
         let msg = '';
         try { msg = String((JSON.parse(text) as Record<string, unknown>)?.errorMessage ?? ''); } catch { msg = text.slice(0, 200); }
         const mapped = safeError(res.status, msg || ('HTTP ' + res.status));
-        return json(mapped.status, { error: mapped.error });
+        return json(mapped.status, { error: mapped.error, category: mapped.category, upstream_status: mapped.upstream_status });
       }
       providerJson = await res.json();
     } catch (err) {
       const mapped = safeError(0, err instanceof Error ? err.message : 'network');
-      return json(mapped.status, { error: mapped.error });
+      return json(mapped.status, { error: mapped.error, category: mapped.category, upstream_status: mapped.upstream_status });
     }
 
     const data = (providerJson?.data ?? {}) as Record<string, unknown>;

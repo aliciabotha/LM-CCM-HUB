@@ -2198,6 +2198,16 @@ test('P8A-4 revenue error mapping: import gate, provider buckets, denial fallbac
  await assert.rejects(()=>t.revenuePreview(ACC,1704067200000,1706745600000),/Permission denied/);
  reset();when(()=>json(429,{error:'Infloww rate limit reached. Wait a moment and try again.'}));
  await assert.rejects(()=>t.revenuePreview(ACC,1704067200000,1706745600000),/rate limit/i);
+ reset();when(()=>json(502,{error:'Infloww rejected the request parameters: use a completed date range (no today or future dates), at most 31 days per request. No settings were changed.',category:'invalid_request',upstream_status:400}));
+ let reqErr=null;try{await t.revenuePreview(ACC,1704067200000,1706745600000)}catch(e){reqErr=e}
+ assert.ok(reqErr,'upstream 400 surfaces as an error');
+ assert.equal(reqErr.kind,'invalid_request');
+ assert.match(reqErr.message,/completed date range/i);
+ reset();when(()=>json(502,{error:'Infloww refused this creator: the account is not connected to the linked Infloww agency or is outside the API key’s permitted creators. No settings were changed.',category:'creator_scope',upstream_status:400}));
+ let scopeErr=null;try{await t.revenuePreview(ACC,1704067200000,1706745600000)}catch(e){scopeErr=e}
+ assert.ok(scopeErr,'creator-scope refusal surfaces as an error');
+ assert.equal(scopeErr.kind,'creator_scope','categorised as creator scope, not agency or outage');
+ assert.ok(!/temporarily unavailable|agency account or its permissions/.test(scopeErr.message),'distinct from agency-scope and outage wordings');
 });
 
 test('P8A-5 revenue reads go through private-schema RPC wrappers and stay read-only',async()=>{

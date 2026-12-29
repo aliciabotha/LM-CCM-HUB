@@ -88,6 +88,8 @@ function inflowwError(status,body){
  if(/invalid|expired key|unauthorized|unauthorised/i.test(msg)&&!/agency|permission|role|session/i.test(msg))return edgeError('bad_credentials','The Infloww API key is invalid or expired. Update the server-side credential and try again.');
  if(/missing|not configured/i.test(msg))return edgeError('missing_config','Infloww credentials are not fully configured on the server. Set the API key and Agency OID secrets.');
  if(/ip|restricted|allowlist|allow-list/i.test(msg))return edgeError('ip_restricted','The Infloww server rejected this address (IP restriction). Confirm this server is allow-listed with Infloww.');
+ if(/creator/i.test(msg))return edgeError('creator_scope','Infloww refused this creator: the account is not connected to the linked Infloww agency or is outside the API key’s permitted creators. No settings were changed.');
+ if(/rejected the request parameters/i.test(msg))return edgeError('invalid_request','Infloww rejected the request parameters: use a completed date range (no today or future dates), at most 31 days per request. No settings were changed.');
  if(/agency|permission|forbidden|access/i.test(msg))return edgeError('agency','Infloww refused the request: the agency account or its permissions do not allow this action.');
  if(/rate|429|too many/i.test(msg))return edgeError('rate_limited','Infloww rate limit reached. Wait a moment and try again.');
  if(/unavailable|timeout|5\d\d/i.test(msg))return edgeError('unavailable','Infloww is temporarily unavailable. Try again shortly.');
