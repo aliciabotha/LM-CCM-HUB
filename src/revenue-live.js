@@ -23,7 +23,7 @@ function freshState(){
   accounts:null,accountsError:null,accountId:'',
   from:'',to:'',previewState:null,previewError:null,preview:null,previewBusy:false,
   runsState:null,runsError:null,runs:[],
-  ledgerState:null,ledgerError:null,transactions:[],refunds:[],
+  ledgerState:null,ledgerError:null,transactions:[],refunds:[],ccmAgg:[],
   ledgerFrom:'',ledgerTo:'',ledgerCreator:''
  };
 }
@@ -58,10 +58,17 @@ export function createRevenueLive({render,toast:toastFn}){
  async function loadLedger(){
   state.ledgerState='loading';state.ledgerError=null;R();
   try{
-   const txFilters={},refFilters={};
-   if(state.ledgerCreator){txFilters.creator_id='eq.'+state.ledgerCreator;refFilters.creator_id='eq.'+state.ledgerCreator}
-   const [tx,rf]=await Promise.all([t.loadRevenueTransactions(txFilters),t.loadRevenueRefunds(refFilters)]);
-   state.transactions=tx||[];state.refunds=rf||[];state.ledgerState='ok';
+   if(isCcm()){
+    // CCM path: aggregate-only RPC — never individual rows, membership re-checked per call.
+    const fromIso=state.ledgerFrom?state.ledgerFrom+'T00:00:00.000Z':null;
+    const toIso=state.ledgerTo?state.ledgerTo+'T23:59:59.999Z':null;
+    const agg=await t.loadCcmRevenueAggregate(fromIso,toIso)||[];
+    state.ccmAgg=agg;state.transactions=[];state.refunds=[];state.ledgerState='ok';
+   }else{
+    const f={creator_id:state.ledgerCreator||null,from:state.ledgerFrom?state.ledgerFrom+'T00:00:00.000Z':null,to:state.ledgerTo?state.ledgerTo+'T23:59:59.999Z':null};
+    const [tx,rf]=await Promise.all([t.loadRevenueTransactions(f),t.loadRevenueRefunds(f)]);
+    state.ccmAgg=[];state.transactions=tx||[];state.refunds=rf||[];state.ledgerState='ok';
+   }
   }catch(err){state.ledgerState=err&&err.kind==='auth'?'expired':'error';state.ledgerError=err.message||'Revenue records could not be read.'}
   R();
  }
@@ -161,11 +168,36 @@ export function createRevenueLive({render,toast:toastFn}){
    '</tbody></table></div>';
   return h+'</section>';
  }
+ function ccmAggView(){
+  let h='<p class="muted">Aggregated revenue for the creators currently assigned to you. The database re-checks your staff status and active assignments on every load and returns totals only — never individual transaction rows. Detailed records and synchronisation history are restricted to administrators and management.</p>';
+  h+='<div class="filters"><label>From <input type="date" data-rv-ledger-from value="'+esc(state.ledgerFrom)+'"></label>'+
+   '<label>To <input type="date" data-rv-ledger-to value="'+esc(state.ledgerTo)+'"></label>'+
+   '<button class="small" data-rv-ledger-reload>Refresh aggregates</button></div>';
+  const rows=state.ccmAgg||[];
+  if(state.ledgerState==='loading')h+='<p class="muted">Loading aggregates…</p>';
+  else if(state.ledgerState==='error'||state.ledgerState==='expired')h+='<div class="note warning"><strong>Aggregates could not be read.</strong><p>'+esc(state.ledgerError||'')+'</p></div>';
+  else if(!rows.length)h+='<div class="note"><strong>No imported revenue for your portfolio yet.</strong><p class="muted">Revenue imports have never run (imports stay disabled by design until approved). This is “information not yet imported” — different from a verified zero-revenue period.</p></div>';
+  else{
+   const covered=rows.some(r=>r.coverage_label==='complete'),partial=rows.some(r=>r.coverage_label==='partial');
+   h+='<div class="note '+(covered&&!partial?'':'warning')+'"><strong>Data coverage: '+(covered&&!partial?'complete for imported periods':partial?'partial — some assigned creators have no complete import coverage':'no complete import coverage yet')+'.</strong><p class="muted">“Complete” means an imported, contiguous covered window exists for a creator; “partial” means records exist but coverage is incomplete; “not imported” means nothing was imported. Absence of rows is never a verified zero.</p></div>';
+   h+='<div class="tablewrap"><table><thead><tr><th>Creator</th><th>Type</th><th>Currency</th><th>Transactions</th><th>Gross</th><th>Fees</th><th>Net</th><th>Missing amounts</th><th>Refunds</th><th>Refunded total</th><th>Coverage</th></tr></thead><tbody>';
+   h+=rows.map(r=>'<tr><td>'+esc(String(r.creator_id||'').slice(0,8)+'…')+'</td><td>'+esc(TYPE_LABEL[r.tx_type]||r.tx_type)+'</td><td>'+esc(r.currency||'n/a')+'</td><td>'+esc(String(r.tx_count||0))+'</td><td>'+money(r.amount_sum===null?null:r.amount_sum,r.currency||'',Number(r.amount_missing||0))+'</td><td>'+money(r.fee_sum===null?null:r.fee_sum,r.currency||'',Number(r.fee_missing||0))+'</td><td>'+money(r.net_sum===null?null:r.net_sum,r.currency||'',Number(r.net_missing||0))+'</td><td>'+esc(String(Number(r.amount_missing||0)+Number(r.fee_missing||0)+Number(r.net_missing||0)))+'</td><td>'+esc(String(r.refund_count||0))+'</td><td>'+money(r.refund_amount_sum===null?null:r.refund_amount_sum,r.currency||'',Number(r.refund_amount_missing||0))+'</td><td>'+coverageBadge(r.coverage_label)+'</td></tr>').join('');
+   h+='</tbody></table></div>';
+  }
+  return h;
+ }
+ function coverageBadge(label){
+  const cls=label==='complete'?'green':label==='partial'?'amber':'gray';
+  const text=label==='complete'?'Complete':label==='partial'?'Partial':'Not imported';
+  return '<span class="badge '+cls+'">'+esc(text)+'</span>';
+ }
  function ledgerView(){
   let h='<section class="panel" style="margin-top:16px"><h2>'+(isCcm()?'My portfolio revenue':'Detailed revenue records')+'</h2>';
-  if(isCcm())h+='<p class="muted">Aggregated revenue for the creators currently assigned to you. The database only returns your own portfolio; detailed synchronisation history and configuration are restricted to administrators and management.</p>';
-  else h+='<p class="muted">Detailed transaction and refund records as imported. Aggregated totals per currency below; nothing is combined across currencies.</p>';
+  if(isCcm())return h+ccmAggView()+'</section>';
+  h+='<p class="muted">Detailed transaction and refund records as imported. Aggregated totals per currency below; nothing is combined across currencies. Individual financial records are restricted to administrators and management by the database.</p>';
   h+='<div class="filters"><label>Creator <select data-rv-ledger-creator><option value="">All visible</option>'+creatorOptions().map(c=>'<option value="'+esc(c.id)+'" '+(state.ledgerCreator===c.id?'selected':'')+'>'+esc(c.label)+'</option>').join('')+'</select></label>'+
+   '<label>From <input type="date" data-rv-ledger-from value="'+esc(state.ledgerFrom)+'"></label>'+
+   '<label>To <input type="date" data-rv-ledger-to value="'+esc(state.ledgerTo)+'"></label>'+
    '<button class="small" data-rv-ledger-reload>Refresh records</button></div>';
   if(state.ledgerState==='loading')h+='<p class="muted">Loading records…</p>';
   else if(state.ledgerState==='error'||state.ledgerState==='expired')h+='<div class="note warning"><strong>Records could not be read.</strong><p>'+esc(state.ledgerError||'')+'</p></div>';
@@ -243,6 +275,8 @@ export function createRevenueLive({render,toast:toastFn}){
   if(d.rvFrom!==undefined){state.from=e.target.value;return}
   if(d.rvTo!==undefined){state.to=e.target.value;return}
   if(d.rvLedgerCreator!==undefined){state.ledgerCreator=e.target.value;loadLedger();return}
+  if(d.rvLedgerFrom!==undefined){state.ledgerFrom=e.target.value;return}
+  if(d.rvLedgerTo!==undefined){state.ledgerTo=e.target.value;return}
  });
 
  return {ensure,reset,getState,revenueView,runPreview,

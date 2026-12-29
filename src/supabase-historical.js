@@ -149,43 +149,39 @@ export async function revenuePreview(accountId,startMs,endMs,limit,cursor){
  const n=limit==null||limit===''?25:Math.max(1,Math.min(100,Math.round(Number(limit))||25));
  return revenueCall({mode:'preview',account_id:accountId,start_ms:Math.round(start),end_ms:Math.round(end),limit:n,cursor:cursor||null});
 }
-// Reads through the ccm_revenue schema (RLS decides rows: admin/management full, assigned
-// CCM portfolio-scoped). Read-only surface only — no write helper exists on purpose.
-async function revAll(table,columns,order,filters){
- if(!token)throw Error('Sign in to the staging database first.');
- const result=[];
- for(let offset=0;;offset+=1000){
-  const qs=new URLSearchParams({select:columns,order,offset:String(offset),limit:'1000'});
-  for(const [k,v] of Object.entries(filters||{}))qs.set(k,v);
-  const r=await fetch(config.url+'/rest/v1/'+table+'?'+qs,{headers:{apikey:config.key,Authorization:'Bearer '+token,'Accept-Profile':'ccm_revenue'}});
-  if(!r.ok)throw Error('Revenue read denied or unavailable; your role may not allow these records.');const rows=await r.json();
-  result.push(...rows);if(rows.length<1000)break;
- }
- return result;
+// Read-only financial reads go through narrowly scoped SECURITY DEFINER RPC wrappers in
+// the public schema (the ccm_revenue schema itself stays private — the Data API never
+// reaches it). Each wrapper re-checks the caller's enabled staff role inside the
+// database; the CCM wrapper additionally re-verifies active membership per call.
+// Error wordings avoid the Infloww provider buckets on purpose.
+function revenueDenial(message){return Object.assign(new Error(message),{kind:'denied'})}
+function mapRevError(err){
+ const m=String(err&&err.message||'');
+ if(m.includes('ADMIN_ONLY'))throw revenueDenial('Administrator role required for this revenue view.');
+ if(m.includes('STAFF_ONLY'))throw revenueDenial('Administrator or management role required for detailed revenue records.');
+ if(m.includes('CCM_ONLY'))throw revenueDenial('Portfolio aggregates are only available to CCM staff with active creator assignments.');
+ if(m.includes('INVALID_KIND'))throw revenueDenial('The requested revenue record type is not recognised.');
+ if(m.includes('permission denied')||m.includes('42501'))throw revenueDenial('Revenue reads are restricted to authorised staff roles.');
+ throw err;
 }
 export function loadRevenueSettings(){
- return revAll('settings','reporting_timezone,sync_interval_minutes,lookback_days,max_window_days,max_pages_per_run,rate_limit_per_second,imports_enabled,updated_by,updated_at','id');
+ return rpc('ccm_revenue_settings',{p_updated_since:null}).catch(mapRevError);
 }
-export function loadRevenueSyncRuns(){
- return revAll('sync_runs','id,started_by,started_at,finished_at,mode,status,window_start,window_end,accounts_requested,rows_inserted,rows_updated,rows_skipped,rows_failed,safe_error','started_at.desc');
-}
-export function loadRevenueSyncErrors(runId){
- return revAll('sync_run_errors','id,run_id,occurred_at,scope,safe_message','occurred_at.desc',{run_id:'eq.'+runId});
+export function loadRevenueSyncRuns(limit){
+ return rpc('ccm_revenue_sync_history',{p_limit:limit||50}).catch(mapRevError);
 }
 export function loadRevenueTransactions(filters){
- return revAll('transactions','id,infloww_account_id,creator_id,external_tx_id,provider_created_at,tx_type,tx_status,currency,amount,fee,net,captured_at,run_id','provider_created_at.desc',filters);
+ return rpc('ccm_revenue_detail',{p_kind:'transactions',p_creator_id:filters&&filters.creator_id||null,p_from:filters&&filters.from||null,p_to:filters&&filters.to||null,p_limit:1000,p_offset:0})
+  .catch(mapRevError)
+  .then(rows=>(rows||[]).map(r=>({...r,external_tx_id:r.external_ref})));
 }
 export function loadRevenueRefunds(filters){
- return revAll('refunds','id,infloww_account_id,creator_id,external_refund_id,related_external_tx_id,provider_created_at,currency,amount,fee,net,captured_at,run_id','provider_created_at.desc',filters);
+ return rpc('ccm_revenue_detail',{p_kind:'refunds',p_creator_id:filters&&filters.creator_id||null,p_from:filters&&filters.from||null,p_to:filters&&filters.to||null,p_limit:1000,p_offset:0})
+  .catch(mapRevError)
+  .then(rows=>(rows||[]).map(r=>({...r,external_refund_id:r.external_ref})));
 }
-export function loadRevenueWatermarks(){
- return revAll('import_watermarks','infloww_account_id,last_window_end,updated_at,updated_run_id','infloww_account_id');
-}
-export function loadRevenueCoverage(filters){
- return revAll('coverage_ranges','id,infloww_account_id,window_start,window_end,status,run_id,created_at','window_start.desc',filters);
-}
-export function loadRevenueAttribution(filters){
- return revAll('creator_attribution','id,infloww_account_id,from_creator,to_creator,performed_by,performed_at,reason','performed_at.desc',filters);
+export function loadCcmRevenueAggregate(fromIso,toIso){
+ return rpc('ccm_revenue_ccm_aggregate',{p_from:fromIso||null,p_to:toIso||null}).catch(mapRevError);
 }
 export async function logout(){
  if(token)try{await fetch(config.url+'/auth/v1/logout',{method:'POST',headers:{apikey:config.key,Authorization:'Bearer '+token}})}catch{}

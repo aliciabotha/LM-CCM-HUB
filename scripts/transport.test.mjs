@@ -2200,18 +2200,20 @@ test('P8A-4 revenue error mapping: import gate, provider buckets, denial fallbac
  await assert.rejects(()=>t.revenuePreview(ACC,1704067200000,1706745600000),/rate limit/i);
 });
 
-test('P8A-5 ccm_revenue reads use the Accept-Profile header and stay read-only',async()=>{
+test('P8A-5 revenue reads go through private-schema RPC wrappers and stay read-only',async()=>{
  reset();const t=await revLogin();
- when(()=>json(200,[{id:'run-1',status:'completed',mode:'preview'}]));
+ when(()=>json(200,[{run_id:'run-1',status:'completed',mode:'preview'}]));
  const runs=await t.loadRevenueSyncRuns();
- assert.ok(last().url.includes('/rest/v1/sync_runs?'));
- assert.equal(last().headers['Accept-Profile'],'ccm_revenue');
+ assert.ok(last().url.includes('/rest/v1/rpc/ccm_revenue_sync_history'));
  assert.equal(runs[0].status,'completed');
- assert.ok(last().url.includes('order=started_at.desc'));
- // transactions scoped by creator filter travel as eq filter
+ assert.ok(last().url.includes('/rest/v1/rpc/ccm_revenue_detail')===false,'sync history does not hit the detail wrapper');
+ // transactions travel through the detail wrapper with kind + creator filter
  when(()=>json(200,[]));
- await t.loadRevenueTransactions({creator_id:'eq.c1'});
- assert.ok(last().url.includes('creator_id=eq.c1'));
+ await t.loadRevenueTransactions({creator_id:'c1'});
+ const call=last();
+ assert.ok(call.url.includes('/rest/v1/rpc/ccm_revenue_detail'));
+ assert.equal(call.body.p_kind,'transactions');
+ assert.equal(call.body.p_creator_id,'c1');
  // no write helpers exist on the ccm_revenue surface
  for(const fn of ['insertRevenue','updateRevenue','deleteRevenue','restInsertRevenue'])assert.equal(typeof t[fn],'undefined',fn+' must not exist');
  assert.equal(typeof t.loadRevenueTransactions,'function');

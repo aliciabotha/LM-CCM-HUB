@@ -126,15 +126,9 @@ Deno.serve(async (req: Request) => {
 
     const mode = String(payload.mode ?? 'status');
     const settingsId = 'global';
-    const { data: settings } = await admin
-      .from('ccm_revenue_settings_view')
-      .select('*')
-      .eq('id', settingsId)
-      .maybeSingle()
-      .catch(() => ({ data: null }));
 
     // Read settings through the raw table (service role bypasses RLS but not grants —
-    // service_role has been granted SELECT in the migration).
+    // service_role holds schema USAGE plus SELECT on this table since migration 007).
     const { data: settingsRow, error: settingsError } = await admin
       .schema('ccm_revenue')
       .from('settings')
@@ -205,9 +199,11 @@ Deno.serve(async (req: Request) => {
       return json(502, { error: 'Infloww credentials are not fully configured on the server.' });
     }
 
-    const numericCreator = Number(account.external_account_id);
-    if (!Number.isFinite(numericCreator)) {
-      return json(502, { error: 'This account has no numeric platform identifier; revenue preview is not possible for it.' });
+    // External account identifiers travel exactly as stored — string passthrough, no
+    // numeric conversion (truncation of large ids is a real risk with Number()).
+    const externalId = String(account.external_account_id ?? '').trim();
+    if (!externalId) {
+      return json(502, { error: 'This linked account has no platform identifier; the revenue preview cannot run for it.' });
     }
 
     // Query the provider transactions endpoint with pacing: one request here (page 1
@@ -216,7 +212,7 @@ Deno.serve(async (req: Request) => {
     const url = new URL('https://openapi.infloww.com/v1/transactions');
     url.searchParams.set('startTime', String(Math.round(startMs)));
     url.searchParams.set('endTime', String(Math.round(endMs)));
-    url.searchParams.set('creatorId', String(numericCreator));
+    url.searchParams.set('creatorId', externalId);
     url.searchParams.set('limit', String(providerLimit));
     if (payload.cursor !== undefined && payload.cursor !== null && String(payload.cursor) !== '') {
       url.searchParams.set('cursor', String(payload.cursor));
@@ -285,6 +281,7 @@ Deno.serve(async (req: Request) => {
     return json(200, {
       mode: 'preview',
       account_id: account.id,
+      external_account_id: externalId,
       creator_id: account.creator_id,
       platform: account.platform,
       window_start_ms: Math.round(startMs),
@@ -309,7 +306,10 @@ Deno.serve(async (req: Request) => {
         };
       }),
       sample,
-      note: 'Read-only preview. No financial records were written. Import mode is not available in this build.',
+      // Single-page result: labelled partial whenever more provider pages exist, so a
+      // one-page preview can never be mistaken for a complete date-range total.
+      completeness: data.hasMore === true ? 'partial' : 'page_only',
+      note: 'Read-only preview of the first provider page only — not a complete date-range total. No financial records were written. Import mode is not available in this build.',
     });
   } catch {
     return json(500, { error: 'Unexpected server error.' });
