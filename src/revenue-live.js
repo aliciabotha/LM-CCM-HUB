@@ -39,6 +39,8 @@ function freshState(){
   scope:'single',multiIds:[],creatorScope:'',allConfirmed:false,
   full:null,fullBusy:false,
   healthState:null,healthError:null,health:[],healthBusyId:'',
+  healthQuery:'',healthStatus:'all',healthType:'all',healthCreator:'all',healthSort:'account',healthDir:1,
+  tab:'overview',
   prepAccount:'',prepState:null,prepError:null,prep:null
  };
 }
@@ -559,25 +561,104 @@ export function createRevenueLive({render,toast:toastFn}){
   return h;
  }
 
- function healthView(){
-  let h='<section class="panel" style="margin-top:16px"><h2>Account connection health</h2>';
-  if(state.healthState==='loading')h+='<p class="muted">Loading health history…</p>';
-  else if(state.healthState==='denied'||state.healthState==='error'||state.healthState==='expired')h+='<div class="note warning"><strong>Connection health could not be read.</strong><p>'+esc(state.healthError||'')+'</p></div>';
+ function latestHealthMap(){
   const latest=new Map();
   for(const r of state.health||[])if(!latest.has(r.infloww_account_id))latest.set(r.infloww_account_id,r);
-  h+='<div class="inline"><button class="small" data-rv-health-all '+(state.healthBusyId?'disabled':'')+'>'+(state.healthBusyId?'Checking…':'Check all connections')+'</button><span class="muted">History is kept for '+esc(String((state.settings&&state.settings.health_retention_days)||90))+' days (configurable) and is the only data a preview may record.</span></div>';
+  return latest;
+ }
+ function healthFiltered(){
+  const latest=latestHealthMap();
+  const q=state.healthQuery.trim().toLowerCase();
+  let rows=(state.accounts||[]).filter(a=>!a.archived_at).map(a=>{
+   const l=latest.get(a.id)||null;
+   return {a,l,result:l?l.result:'unchecked',creatorName:creatorName(a.creator_id)};
+  });
+  if(state.healthStatus!=='all')rows=rows.filter(r=>r.result===state.healthStatus);
+  if(state.healthType!=='all')rows=rows.filter(r=>String(r.a.account_type||'other')===state.healthType);
+  if(state.healthCreator!=='all')rows=rows.filter(r=>String(r.a.creator_id||'')===state.healthCreator);
+  if(q)rows=rows.filter(r=>(r.a.source_name||r.a.source_username||r.a.id||'').toLowerCase().includes(q)||r.creatorName.toLowerCase().includes(q)||String(r.a.external_account_id||'').includes(q)||(r.l&&r.l.safe_message||'').toLowerCase().includes(q));
+  const dir=state.healthDir;
+  const val=r=>{
+   if(state.healthSort==='account')return String(r.a.source_name||r.a.source_username||r.a.id||'').toLowerCase();
+   if(state.healthSort==='type')return String(r.a.account_type||'other').toLowerCase();
+   if(state.healthSort==='status')return r.result;
+   if(state.healthSort==='checked')return r.l?new Date(r.l.checked_at).getTime():0;
+   if(state.healthSort==='latency')return r.l?Number(r.l.latency_ms||0):0;
+   return '';
+  };
+  // Master creator is always the primary grouping key; the chosen column sorts within.
+  rows.sort((x,y)=>{
+   const cx=x.creatorName.toLowerCase(),cy=y.creatorName.toLowerCase();
+   if(cx!==cy)return cx<cy?-1:1;
+   if(state.healthSort==='creator')return 0;
+   const a=val(x),b=val(y);return (a<b?-1:a>b?1:0)*dir;
+  });
+  return rows;
+ }
+ function healthStatusBadge(result){
+  const cls=result==='healthy'?'green':result==='unchecked'?'gray':'red';
+  const label=result==='unchecked'?'Not checked yet':HEALTH_LABEL[result]||result;
+  return '<span class="badge '+cls+'">'+esc(label)+'</span>';
+ }
+ function sortableHealthHead(key,label){
+  const arrow=state.healthSort===key?(state.healthDir<0?' ▼':' ▲'):'';
+  return '<th><button class="ghost rv-hsort" data-rv-hsort="'+key+'">'+esc(label)+arrow+'</button></th>';
+ }
+ function healthView(){
+  let h='<section class="panel"><h2>Account connection health</h2>';
+  if(state.healthState==='loading')h+='<p class="muted">Loading health history…</p>';
+  else if(state.healthState==='denied'||state.healthState==='error'||state.healthState==='expired')h+='<div class="note warning"><strong>Connection health could not be read.</strong><p>'+esc(state.healthError||'')+'</p></div>';
   const accs=(state.accounts||[]).filter(a=>!a.archived_at);
-  h+='<div class="rv-healthcards">'+accs.map(a=>{
+  const latest=latestHealthMap();
+  const counts={healthy:0,issues:0,unchecked:0};let lastCheck=null;
+  for(const a of accs){
    const l=latest.get(a.id);
-   const res=l?l.result:'unchecked';
-   const cls=res==='healthy'?'green':res==='unchecked'?'gray':'red';
-   return '<div class="rv-health-card rv-health-'+esc(res)+'"><div class="cap">'+esc(a.source_name||a.source_username||a.id)+' <span class="badge '+cls+'">'+esc(res==='unchecked'?'Not checked yet':HEALTH_LABEL[res]||res)+'</span></div>'+
-    '<small>'+(l?esc(fmt(l.checked_at))+' · '+esc(String(l.latency_ms||0))+' ms · '+esc(l.safe_message||''):'Run a probe to record the first health check.')+'</small>'+
-    '<div class="inline"><button class="small" data-rv-health="'+esc(a.id)+'" '+(state.healthBusyId?'disabled':'')+'>'+(state.healthBusyId===a.id?'Probing…':'Check')+'</button></div></div>';
-  }).join('')+'</div>';
-  if((state.health||[]).length)h+='<h3>Recent checks</h3><div class="tablewrap"><table><thead><tr><th>Account</th><th>Result</th><th>Checked</th><th>Latency</th><th>Detail</th></tr></thead><tbody>'+
-   state.health.slice(0,25).map(r=>'<tr><td>'+esc(r.source_name||String(r.infloww_account_id).slice(0,8)+'…')+'</td><td>'+(r.result==='healthy'?'<span class="badge green">Healthy</span>':'<span class="badge red">'+esc(HEALTH_LABEL[r.result]||r.result)+'</span>')+'</td><td>'+esc(fmt(r.checked_at))+'</td><td>'+esc(String(r.latency_ms||0))+' ms</td><td>'+esc(r.safe_message||'')+'</td></tr>').join('')+
-   '</tbody></table></div>';
+   if(!l){counts.unchecked++;continue}
+   if(l.result==='healthy')counts.healthy++;else counts.issues++;
+   const ts=new Date(l.checked_at).getTime();
+   if(Number.isFinite(ts)&&(!lastCheck||ts>lastCheck))lastCheck=ts;
+  }
+  h+='<div class="kpis">'+
+   kpi('Linked accounts',esc(String(accs.length)),'All non-archived Infloww connections')+
+   kpi('Healthy',esc(String(counts.healthy)),'Last probe responded normally')+
+   kpi('With problems',esc(String(counts.issues)),'Refused, rate-limited or unreachable')+
+   kpi('Not checked yet',esc(String(counts.unchecked)),lastCheck?'Run a probe to record the first check':'No probes recorded yet')+
+   (lastCheck?kpi('Last check',esc(fmt(lastCheck)),'Most recent probe across all accounts'):'')+
+  '</div>';
+  const types=[...new Set(accs.map(a=>String(a.account_type||'other')))].sort();
+  const creators=[...new Set(accs.map(a=>String(a.creator_id||'')))].filter(Boolean).sort();
+  h+='<div class="filters">'+
+   '<label>Search <input type="search" data-rv-health-q value="'+esc(state.healthQuery)+'" placeholder="Account, creator, reference or error…"></label>'+
+   '<label>Status <select data-rv-health-status>'+
+    ['all','healthy','refused','rate_limited','unreachable','missing_config','unchecked'].map(v=>'<option value="'+v+'" '+(state.healthStatus===v?'selected':'')+'>'+esc(v==='all'?'All statuses':v==='unchecked'?'Not checked yet':HEALTH_LABEL[v]||v)+'</option>').join('')+'</select></label>'+
+   '<label>Type <select data-rv-health-type><option value="all">All types</option>'+types.map(v=>'<option value="'+esc(v)+'" '+(state.healthType===v?'selected':'')+'>'+esc(v)+'</option>').join('')+'</select></label>'+
+   '<label>Creator <select data-rv-health-creator><option value="all">All creators</option>'+creators.map(v=>'<option value="'+esc(v)+'" '+(state.healthCreator===v?'selected':'')+'>'+esc(creatorName(v))+'</option>').join('')+'</select></label>'+
+   (isAdmin()?'<button class="small" data-rv-health-all '+(state.healthBusyId?'disabled':'')+'>'+(state.healthBusyId?'Checking…':'Check all connections')+'</button>':'')+
+  '</div>';
+  h+='<p class="muted">History is kept for '+esc(String((state.settings&&state.settings.health_retention_days)||90))+' days (configurable) and is the only data a preview may record.'+(isAdmin()?'':' Recheck actions are administrator-only.')+'</p>';
+  const rows=healthFiltered();
+  if(!rows.length)h+='<p class="muted">No accounts match the current filters.</p>';
+  else{
+   h+='<div class="tablewrap"><table><thead><tr>'+
+    sortableHealthHead('account','Account')+sortableHealthHead('creator','Master creator')+
+    '<th>Status</th>'+sortableHealthHead('type','Type')+sortableHealthHead('checked','Last check')+sortableHealthHead('latency','Latency')+'<th>Error reason</th>'+(isAdmin()?'<th>Recheck</th>':'')+
+   '</tr></thead><tbody>';
+   let lastCreator=null;
+   for(const r of rows){
+    if(r.creatorName!==lastCreator){
+     h+='<tr class="rv-group-row"><th colspan="'+(isAdmin()?8:7)+'">'+esc(r.creatorName)+'</th></tr>';
+     lastCreator=r.creatorName;
+    }
+    h+='<tr><td>'+esc(r.a.source_name||r.a.source_username||r.a.id)+'</td><td>'+esc(r.creatorName)+'</td><td>'+healthStatusBadge(r.result)+'</td><td>'+esc(r.a.account_type||'—')+'</td><td>'+(r.l?esc(fmt(r.l.checked_at)):'—')+'</td><td>'+(r.l?esc(String(r.l.latency_ms||0))+' ms':'—')+'</td><td>'+(r.l?esc(r.l.safe_message||'—'):'—')+'</td>'+
+     (isAdmin()?'<td><button class="small" data-rv-health="'+esc(r.a.id)+'" '+(state.healthBusyId?'disabled':'')+'>'+(state.healthBusyId===r.a.id?'Probing…':'Check')+'</button></td>':'')+'</tr>';
+   }
+   h+='</tbody></table></div>';
+  }
+  if((state.health||[]).length){
+   h+='<h3 style="margin-top:14px">Recent checks</h3><div class="tablewrap"><table><thead><tr><th>Account</th><th>Result</th><th>Checked</th><th>Latency</th><th>Detail</th></tr></thead><tbody>'+
+    state.health.slice(0,25).map(r=>'<tr><td>'+esc(r.source_name||String(r.infloww_account_id).slice(0,8)+'…')+'</td><td>'+healthStatusBadge(r.result)+'</td><td>'+esc(fmt(r.checked_at))+'</td><td>'+esc(String(r.latency_ms||0))+' ms</td><td>'+esc(r.safe_message||'')+'</td></tr>').join('')+
+    '</tbody></table></div>';
+  }
   return h+'</section>';
  }
 
@@ -654,10 +735,20 @@ export function createRevenueLive({render,toast:toastFn}){
    '<span class="muted">Real imports stay disabled until the preview is verified against Infloww and separately approved.</span></div>';
   h+=adminFullControls();
   h+=fullPreviewView();
-  h+=otherInvestigationView();
-  h+=creatorRankingView();
-  h+=summariesView();
+  h+=overviewCurrencyView();
   return h+'</section>';
+ }
+ // Consolidated per-currency totals with a run-level data-coverage badge.
+ function overviewCurrencyView(){
+  if(!state.full||!state.full.reconciliation)return '<p class="muted">Run the full date-range preview to see consolidated totals per currency with data-coverage badges.</p>';
+  const rec=state.full.reconciliation;
+  const statuses=state.full.accounts.map(a=>a.status);
+  const complete=statuses.length&&statuses.every(s=>s==='done');
+  const anyBad=statuses.some(s=>['partial','cancelled','failed','expired'].includes(s));
+  const coverage=complete?'<span class="badge green">Complete</span>':anyBad?'<span class="badge amber">Partial</span>':'<span class="badge amber">Provisional</span>';
+  return '<h3>Currency totals</h3><div class="tablewrap"><table><thead><tr><th>Currency</th><th>Confirmed</th><th>Provisional</th><th>Refunds</th><th>Net after refunds</th><th>Unresolved</th><th>Coverage</th></tr></thead><tbody>'+
+   rec.perCurrency.map(c=>'<tr><td>'+esc(c.currency)+'</td><td>'+money(c.confirmed.sum,c.currency,c.confirmed.missing)+'</td><td>'+money(c.provisional.sum,c.currency,c.provisional.missing)+'</td><td>'+money(c.refunds.sum,c.currency,c.refunds.missing)+'</td><td>'+money(c.net_after_refunds,c.currency,0)+'</td><td>'+(c.unresolved.count?'<span class="badge amber">'+c.unresolved.count+' difference(s)</span>':'<span class="badge green">None</span>')+'</td><td>'+coverage+'</td></tr>').join('')+
+   '</tbody></table></div>';
  }
  function syncHistoryView(){
   let h='<section class="panel" style="margin-top:16px"><h2>Synchronisation history</h2>';
@@ -732,17 +823,64 @@ export function createRevenueLive({render,toast:toastFn}){
  }
  function kpi(label,value,sub){return '<div class="kpi"><div class="cap">'+label+'</div><div class="value">'+value+'</div><small>'+esc(sub)+'</small></div>'}
 
+ function tabBar(){
+  const canSync=canSeeSync();
+  const tabs=[['overview','Revenue Overview']];
+  if(!isCcm())tabs.push(['creators','Creator Performance'],['transactions','Transactions'],['refunds','Refunds']);
+  if(canSync)tabs.push(['health','Account Health']);
+  if(!isCcm())tabs.push(['imports','Import Centre']);
+  if(canSync)tabs.push(['history','Sync History']);
+  return '<div class="tabs rv-tabs" role="tablist">'+tabs.map(([id,label])=>
+   '<button data-rv-tab="'+id+'" '+(state.tab===id?'class="active"':'')+' role="tab">'+esc(label)+'</button>').join('')+'</div>';
+ }
+ function tabPanels(){
+  const role=t.currentRole();
+  let h='';
+  if(isCcm())return ledgerView();
+  if(state.tab==='overview'){
+   if(isAdmin())h+=adminView();
+   h+='<section class="panel" style="margin-top:16px"><h2>Currency totals</h2>'+overviewCurrencyView()+summariesView()+'</section>';
+  }
+  else if(state.tab==='creators'&&!isCcm())h+='<section class="panel"><h2>Creator performance</h2><p class="muted">Ranked by preview totals; click a creator to filter the daily, weekly and monthly summaries. Currencies are never combined.</p>'+creatorRankingView()+summariesView()+'</section>';
+  else if(state.tab==='transactions'&&!isCcm())h+=transactionsTabView();
+  else if(state.tab==='refunds'&&!isCcm())h+=refundsTabView();
+  else if(state.tab==='health'&&canSeeSync())h+=healthView();
+  else if(state.tab==='imports'&&!isCcm())h+=importPrepView()+otherInvestigationView();
+  else if(state.tab==='history'&&canSeeSync())h+=syncHistoryView();
+  else h='<p class="muted">Choose a tab.</p>';
+  return h;
+ }
+ function transactionsTabView(){
+  const f=state.full;
+  let h='<section class="panel"><h2>Transactions</h2>';
+  if(!f||!f.accounts){h+='<p class="muted">Run the full date-range preview to see retrieved transactions here. Detailed imported records remain available below.</p>'}
+  else{
+   const rows=f.accounts.flatMap(a=>a.rows.map(r=>({...r,account:a.label})));
+   h+='<p class="muted">'+rows.length+' transaction(s) retrieved by the latest full preview. Full preview results are shown in Revenue Overview; the tables below are imported detailed records.</p>';
+  }
+  h+=ledgerView();
+  return h+'</section>';
+ }
+ function refundsTabView(){
+  const f=state.full;
+  let h='<section class="panel"><h2>Refunds</h2>';
+  if(f&&f.reconciliation){
+   const rec=f.reconciliation;
+   h+='<h3>Reconciliation by currency</h3><div class="tablewrap"><table><thead><tr><th>Currency</th><th>Refunds</th><th>Matched to confirmed</th><th>Matched to reversed (never re-deducted)</th><th>Unresolved differences</th></tr></thead><tbody>'+
+    rec.perCurrency.map(c=>'<tr><td>'+esc(c.currency)+'</td><td>'+money(c.refunds.sum,c.currency,c.refunds.missing)+' ('+c.refunds.count+')</td><td>'+esc(String(c.refunds_matched_confirmed))+'</td><td>'+esc(String(c.refunds_matched_reversed))+'</td><td>'+(c.unresolved.count?'<span class="badge amber">'+c.unresolved.count+' difference(s): '+esc(Number(c.unresolved.sum).toFixed(4))+'</span>':'<span class="badge green">None</span>')+'</td></tr>').join('')+
+    '</tbody></table></div>';
+  }else h+='<p class="muted">Run the full date-range preview to reconcile refunds here.</p>';
+  h+=ledgerView();
+  return h+'</section>';
+ }
  function revenueView(){
   if(!t.signedIn())return headless('Infloww Revenue','Sign in to view revenue reporting.')+'<div class="panel"><p class="muted">Revenue reporting is available to administrators, management and assigned CCMs.</p></div>';
   const role=t.currentRole();
   if(!['admin','management','ccm'].includes(role))return headless('Infloww Revenue','Access denied')+'<div class="panel"><div class="note warning"><strong>Access denied.</strong><p>Your staff role is not permitted to view revenue data.</p></div></div>';
   let h=headless('Infloww Revenue','Operational revenue reporting from the Infloww connection. FIN remains the company financial system — these figures are operational indicators, not accounting records.')+
-   '<div class="note"><strong>Preview stage.</strong><p class="muted">Real imports and scheduled synchronisation are disabled. Totals appear only after an approved import; the preview below reads the provider directly without writing anything. Only connection-health probes are recorded.</p></div>';
-  if(role==='admin')h+=adminView();
-  if(canSeeSync())h+=healthView();
-  if(canSeeSync())h+=syncHistoryView();
-  h+=ledgerView();
-  if(role==='admin')h+=importPrepView();
+   '<div class="note"><strong>Preview stage.</strong><p class="muted">Real imports and scheduled synchronisation are disabled. Totals appear only after an approved import; the preview reads the provider directly without writing anything. Only connection-health probes are recorded.</p></div>';
+  h+=tabBar();
+  h+=tabPanels();
   return h;
  }
  function headless(title,sub){return '<div class="header"><div><h1>'+esc(title)+'</h1><p>'+esc(sub)+'</p></div></div>'}
@@ -752,6 +890,7 @@ export function createRevenueLive({render,toast:toastFn}){
   const role=t.currentRole();
   if(state.loaded&&state.role===role)return;
   state.role=role;state.loaded=true;
+  state.tab='overview';
   const jobs=[];
   if(role==='admin'){
    jobs.push(loadStatus(),loadAccounts(),loadCreators());
@@ -765,8 +904,14 @@ export function createRevenueLive({render,toast:toastFn}){
  function getState(){return state}
 
  document.addEventListener('click',async e=>{
-  const el=e.target.closest('[data-rv-preview],[data-rv-reload],[data-rv-ledger-reload],[data-rv-full],[data-rv-cancel],[data-rv-health],[data-rv-health-all],[data-rv-rank]');
+  const el=e.target.closest('[data-rv-preview],[data-rv-reload],[data-rv-ledger-reload],[data-rv-full],[data-rv-cancel],[data-rv-health],[data-rv-health-all],[data-rv-rank],[data-rv-tab],[data-rv-hsort]');
   if(!el)return;
+  if(el.dataset.rvTab!==undefined){state.tab=el.dataset.rvTab;R();return}
+  if(el.dataset.rvHsort!==undefined){
+   const key=el.dataset.rvHsort;
+   if(state.healthSort===key)state.healthDir=-state.healthDir;else{state.healthSort=key;state.healthDir=1}
+   R();return;
+  }
   if(el.dataset.rvPreview!==undefined){await runPreview();return}
   if(el.dataset.rvReload!==undefined){await loadStatus();return}
   if(el.dataset.rvLedgerReload!==undefined){await loadLedger();return}
@@ -784,6 +929,10 @@ export function createRevenueLive({render,toast:toastFn}){
   if(d.rvLedgerCreator!==undefined){state.ledgerCreator=e.target.value;loadLedger();return}
   if(d.rvLedgerFrom!==undefined){state.ledgerFrom=e.target.value;return}
   if(d.rvLedgerTo!==undefined){state.ledgerTo=e.target.value;return}
+  if(d.rvHealthQ!==undefined){state.healthQuery=e.target.value;R();return}
+  if(d.rvHealthStatus!==undefined){state.healthStatus=e.target.value;R();return}
+  if(d.rvHealthType!==undefined){state.healthType=e.target.value;R();return}
+  if(d.rvHealthCreator!==undefined){state.healthCreator=e.target.value;R();return}
   if(d.rvScope!==undefined){state.scope=e.target.value;R();return}
   if(d.rvMulti!==undefined){
    const id=e.target.value;
@@ -797,6 +946,6 @@ export function createRevenueLive({render,toast:toastFn}){
  });
 
  return {ensure,reset,getState,revenueView,runPreview,runFullPreview,cancelFullPreview,
-  __test:{aggregate,money,scopeAccounts,reconcile,summarize,importWindows,cancelFullPreview,healthCheck,loadPrep,loadHealth,
+  __test:{aggregate,money,scopeAccounts,reconcile,summarize,importWindows,cancelFullPreview,healthCheck,loadPrep,loadHealth,setTab:id=>{state.tab=id},
    setAccounts:rows=>{state.accounts=rows},state:()=>state}};
 }

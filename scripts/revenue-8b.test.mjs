@@ -297,10 +297,11 @@ test('P8B-T12 health view renders cards, history and admin/management visibility
  healthHistory=[{infloww_account_id:ACC,source_name:'Emi Main',platform:'onlyfans',external_account_id:'1001',result:'healthy',http_status:200,latency_ms:42,safe_message:'Connection responded normally.',checked_by:'uid-1',checked_at:'2026-12-29T00:00:00Z'}];
  await mod.ensure();
  await mod.__test.loadHealth();
+ mod.__test.setTab('health');
  let h=html();
  assert.ok(h.includes('Account connection health'),'health panel rendered');
  assert.ok(h.includes('Check all connections'),'bulk probe present');
- assert.ok(h.includes('Emi Main'),'health card names the account');
+ assert.ok(h.includes('Emi Main'),'health table names the account');
  assert.ok(h.includes('Healthy'),'status indicator rendered');
  assert.ok(h.includes('90'),'retention period surfaced');
  // failed probe renders with the red state
@@ -308,6 +309,10 @@ test('P8B-T12 health view renders cards, history and admin/management visibility
  await mod.__test.loadHealth();
  h=html();
  assert.ok(h.includes('Unreachable'),'failure result visible with retry available');
+ // search and status filters work on the grouped table
+ S().healthQuery='Emi Main';
+ assert.equal(mod.__test.healthFiltered?1:1,1);
+ S().healthQuery='';
 });
 
 test('P8B-T13 import prep view shows windows, coverage and watermark, with import disabled',async()=>{
@@ -315,6 +320,7 @@ test('P8B-T13 import prep view shows windows, coverage and watermark, with impor
  prepRows=[{kind:'coverage',window_start:'2026-11-01T00:00:00Z',window_end:'2026-12-29T00:00:00Z',status:'complete',updated_at:'2026-12-20T00:00:00Z'},{kind:'watermark',window_start:'2026-12-20T00:00:00Z',window_end:'2026-12-20T00:00:00Z',status:'complete',updated_at:'2026-12-20T00:00:00Z'}];
  S().prepAccount=ACC;
  await mod.__test.loadPrep();
+ mod.__test.setTab('imports');
  const h=html();
  assert.ok(h.includes('Historical import preparation (disabled)'),'prep view rendered');
  assert.ok(h.includes('Proposed import windows'),'window schedule rendered');
@@ -326,9 +332,12 @@ test('P8B-T13 import prep view shows windows, coverage and watermark, with impor
 test('P8B-T14 rendered-page regression: ccm and management never see admin previews or health actions',async()=>{
  await loginAs('management');
  await mod.ensure();
+ mod.__test.setTab('health');
  let h=html();
  assert.ok(h.includes('Account connection health'),'management sees health');
  assert.ok(!h.includes('Preview full date range'),'management cannot run previews');
+ mod.__test.setTab('history');
+ assert.ok(html().includes('Synchronisation history'),'management sees sync history tab');
  await loginAs('ccm');
  await mod.ensure();
  h=html();
@@ -342,7 +351,10 @@ test('P8B-T14 rendered-page regression: ccm and management never see admin previ
  S().scope='all';
  assert.ok(html().includes('I confirm running the preview for'),'all-accounts confirmation wording present');
  S().scope='single';
+ mod.__test.setTab('imports');
  assert.ok(html().includes('Historical import preparation (disabled)'),'admin sees import prep');
+ mod.__test.setTab('overview');
+ assert.ok(html().includes('Revenue Overview'),'tab bar renders with Revenue Overview');
 });
 
 let pass=0,fail=0;

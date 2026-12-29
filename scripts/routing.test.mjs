@@ -199,7 +199,9 @@ test('T-R13 Infloww Revenue renders under Creator Operations for admin, manageme
  assert.ok(h.includes('data-rv-account'),'account selector present');
  assert.ok(h.includes('data-rv-from')&&h.includes('data-rv-to'),'date-range picker present');
  assert.ok(h.includes('Run preview'),'preview button present');
- assert.ok(h.includes('Synchronisation history'),'sync history panel present');
+ assert.ok(h.includes('Sync History'),'sync history tab present');
+ assert.ok(h.includes('Account Health'),'account health tab present');
+ assert.ok(h.includes('Import Centre'),'import centre tab present');
  assert.ok(h.includes('disabled'),'import confirmation disabled');
  // management: sync history yes, admin preview no
  await transport.logout();await flush();
@@ -208,7 +210,7 @@ test('T-R13 Infloww Revenue renders under Creator Operations for admin, manageme
  clickNav('infloww-revenue');await flush(300);
  h=html();
  assert.ok(h.includes('data-page="infloww-revenue"'),'management sees the nav item');
- assert.ok(h.includes('Synchronisation history'),'management sees sync history');
+ assert.ok(h.includes('Sync History'),'management sees sync history tab');
  assert.ok(!h.includes('Run preview'),'management cannot run previews');
  // ccm: portfolio aggregates only
  await transport.logout();await flush();
@@ -219,7 +221,7 @@ test('T-R13 Infloww Revenue renders under Creator Operations for admin, manageme
  assert.ok(h.includes('data-page="infloww-revenue"'),'ccm sees the nav item');
  assert.ok(h.includes('My portfolio revenue'),'ccm portfolio view renders');
  assert.ok(!h.includes('Run preview'),'ccm cannot run previews');
- assert.ok(!h.includes('Synchronisation history'),'ccm never sees sync history');
+ assert.ok(!h.includes('Sync History'),'ccm never sees sync history');
  // signed-out: item and page disappear entirely
  await transport.logout();await flush();
  clickNav('infloww-revenue');

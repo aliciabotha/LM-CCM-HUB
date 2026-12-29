@@ -104,18 +104,22 @@ test('P8A-T3 admin view shows preview, disabled import and empty-history messagi
  assert.ok(h.includes('Read-only revenue preview'),'preview panel present');
  assert.ok(h.includes('disabled'),'import confirmation rendered disabled');
  assert.ok(h.includes('disabled — imports not approved'),'import gate wording present');
- assert.ok(h.includes('No synchronisation has run yet'),'absence of runs explained, not treated as zero');
- assert.ok(h.includes('No imported revenue records'),'empty ledger explains missing-vs-zero');
- assert.ok(h.includes('different from a verified zero-revenue period'),'zero vs not-imported distinction stated');
+ mod.__test.setTab('history');
+ assert.ok(html().includes('No synchronisation has run yet'),'absence of runs explained, not treated as zero');
+ mod.__test.setTab('transactions');
+ assert.ok(html().includes('No imported revenue records'),'empty ledger explains missing-vs-zero');
+ assert.ok(html().includes('different from a verified zero-revenue period'),'zero vs not-imported distinction stated');
  detailTxRows=[{record_id:'t1',infloww_account_id:'11111111-2222-4333-8444-555555555555',creator_id:'c-1',external_ref:'tx-1',related_external_ref:null,provider_created_at:'2026-12-01T10:00:00Z',tx_type:'subscription',tx_status:'done',currency:'USD',amount:'25.0000',fee:'1.2500',net:'23.7500',captured_at:null,run_id:null}];
  detailRefundRows=[];
  mod.reset();await mod.ensure();
+ mod.__test.setTab('transactions');
  assert.ok(html().includes('Gross by currency'),'aggregate table appears once rows exist');
 });
 
 test('P8A-T4 preview result distinguishes genuine empty from unavailable',async()=>{
  await loginAs('admin');
  await mod.ensure();
+ mod.__test.setTab('overview');
  when(()=>json(200,previewBody));
  mod.__test.state().accountId='11111111-2222-4333-8444-555555555555';
  mod.__test.state().from='2026-12-01';mod.__test.state().to='2026-12-07';
@@ -152,6 +156,7 @@ test('P8A-T5 ccm role sees aggregate-only portfolio view, never detail rows, syn
 test('P8A-T6 management sees sync history but not the admin preview',async()=>{
  await loginAs('management');
  await mod.ensure();
+ mod.__test.setTab('history');
  const h=html();
  assert.ok(h.includes('Synchronisation history'),'management sees sync history');
  assert.ok(!h.includes('Read-only revenue preview'),'management does not run previews');

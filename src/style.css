@@ -81,3 +81,8 @@ label.check input[type="checkbox"]{width:auto;min-width:16px}
 .rv-rank-row.rv-rank-active{border-color:var(--accent);background:var(--soft);color:var(--accent)}
 .rv-rank-pos{display:grid;place-items:center;width:30px;height:30px;border-radius:50%;background:var(--soft);color:var(--accent);font-weight:800;font-size:13px}
 @media(max-width:700px){.rv-bar-row{grid-template-columns:70px 1fr auto}.rv-kpi .value{font-size:19px}.rv-bar-row small{max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+/* Phase 8C: revenue workspace tabs + health table */
+.rv-tabs{margin-bottom:16px}
+.rv-hsort{border:0;background:none;padding:0;font-weight:700;color:var(--ink);font-size:13px}
+.rv-hsort:hover{color:var(--accent);filter:none}
+.rv-group-row th{text-align:left;background:var(--soft);color:var(--accent);font-size:12px;text-transform:uppercase;letter-spacing:.04em;padding:8px 12px}
