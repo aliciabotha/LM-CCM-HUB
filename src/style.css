@@ -35,3 +35,49 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;back
 .tabs button.active{background:var(--soft);border-color:var(--accent);color:var(--accent)}
 label.check{display:flex;align-items:center;gap:8px;flex-direction:row}
 label.check input[type="checkbox"]{width:auto;min-width:16px}
+
+/* Phase 8B: Infloww Revenue full preview — shares existing theme tokens (no purple). */
+.rv-kpi{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px;display:grid;gap:3px;min-width:0}
+.rv-kpi .cap{font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--muted)}
+.rv-kpi .value{font-size:22px;font-weight:800;letter-spacing:-.02em}
+.rv-kpi.amber .value{color:var(--warn)}
+.rv-kpi small{color:var(--muted)}
+.rv-chart svg{width:100%;max-width:760px;height:auto;display:block}
+.rv-axis{stroke:var(--line);stroke-width:1.5}
+.rv-line{fill:none;stroke:var(--good);stroke-width:2.5;stroke-linecap:round}
+.rv-dot{fill:var(--good)}
+.rv-chart-x{display:flex;justify-content:space-between;max-width:760px;color:var(--muted);font-size:11px}
+.rv-donutwrap{display:flex;gap:18px;align-items:center;flex-wrap:wrap}
+.rv-donutwrap svg{width:170px;height:170px;flex:none}
+.rv-legend{display:grid;gap:7px}
+.rv-legend-item{display:flex;align-items:center;gap:8px;font-size:13px}
+.rv-legend-item i{width:12px;height:12px;border-radius:3px;flex:none}
+.rv-legend-item small{margin-left:auto;color:var(--muted)}
+.rv-bars{display:grid;gap:10px;max-width:640px}
+.rv-bar-row{display:grid;grid-template-columns:90px 1fr auto;gap:12px;align-items:center}
+.rv-bar-label{font-weight:600;font-size:13px}
+.rv-bar{height:14px;background:var(--line);border-radius:8px;overflow:hidden}
+.rv-bar i{display:block;height:100%;background:linear-gradient(90deg,var(--good),var(--accent));border-radius:8px}
+.rv-progress{display:grid;gap:6px;margin:10px 0}
+.rv-progress-bar{height:12px;background:var(--line);border-radius:8px;overflow:hidden}
+.rv-progress-bar i{display:block;height:100%;background:var(--accent);border-radius:8px;transition:width .3s ease}
+.rv-cards{display:grid;gap:10px;margin:12px 0}
+.rv-acc-card{border:1px solid var(--line);border-radius:10px;background:var(--panel);padding:10px 14px}
+.rv-acc-card summary{display:flex;align-items:center;gap:10px;flex-wrap:wrap;cursor:pointer;list-style:none}
+.rv-acc-card summary::-webkit-details-marker{display:none}
+.rv-acc-fail{border-color:var(--danger)}
+.rv-healthcards{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px;margin:12px 0}
+.rv-health-card{border:1px solid var(--line);border-radius:12px;background:var(--panel);padding:12px 14px;display:grid;gap:7px}
+.rv-health-healthy{border-left:4px solid var(--good)}
+.rv-health-refused,.rv-health-unreachable,.rv-health-rate_limited,.rv-health-missing_config{border-left:4px solid var(--danger)}
+.rv-scopebar{gap:14px}
+.rv-scope{display:flex;align-items:center;gap:6px;flex-direction:row;font-weight:500}
+.rv-scope input{width:auto;min-width:15px}
+.rv-check{display:flex;align-items:center;gap:8px;flex-direction:row;font-weight:500}
+.rv-check input{width:auto;min-width:15px}
+.rv-multiselect{display:flex;flex-wrap:wrap;gap:4px 16px;max-height:150px;overflow:auto;border:1px solid var(--line);border-radius:8px;padding:10px;width:100%}
+.rv-ranking{display:grid;gap:8px;max-width:640px}
+.rv-rank-row{display:grid;grid-template-columns:34px 1fr auto;gap:10px;align-items:center;text-align:left}
+.rv-rank-row.rv-rank-active{border-color:var(--accent);background:var(--soft);color:var(--accent)}
+.rv-rank-pos{display:grid;place-items:center;width:30px;height:30px;border-radius:50%;background:var(--soft);color:var(--accent);font-weight:800;font-size:13px}
+@media(max-width:700px){.rv-bar-row{grid-template-columns:70px 1fr auto}.rv-kpi .value{font-size:19px}.rv-bar-row small{max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}

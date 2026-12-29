@@ -1,9 +1,16 @@
-// Phase 8A: Infloww revenue — read-only preview, sync history and portfolio aggregates.
-// Administrator: settings snapshot + date-range preview through the ccm-infloww-revenue
-// edge function (preview only; the import confirm action is rendered disabled because no
-// import mode exists in this build). Management: sync history. CCM: aggregate revenue for
-// their own assigned portfolio only (rows filtered by the database, never the browser).
-// Currencies are never summed together; missing amounts render as Unavailable, not zero.
+// Phase 8B: Infloww revenue — full-range read-only preview, connection health and
+// historical import preparation, on the Phase 8A foundation.
+// Administrator: single-page preview (unchanged), "Preview full date range" with account
+// scoping (single / multi-select / by master creator / all linked accounts — the last
+// requires explicit confirmation), per-account and overall progress, cancellation,
+// retries, duplicate filtering across pages, stuck-cursor detection, separate refund
+// pages with reconciliation (no double deductions; unresolved differences shown), KPI
+// cards, daily/weekly/monthly summaries in the reporting timezone, trend/donut/bar
+// charts, creator rankings, connection health cards and import planning (windows of at
+// most 31 days; the Confirm-import action stays disabled). Management: sync history +
+// connection health. CCM: aggregate revenue for assigned creators only (filtered by the
+// database). No financial record is ever written during preview — only approved
+// connection-health probes are persisted, and that happens server-side.
 import * as t from './supabase-historical.js';
 
 const esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -13,18 +20,26 @@ function R(){if(hooks.render)hooks.render()}
 function toast(msg){if(hooks.toast)hooks.toast(msg)}
 
 const TYPE_LABEL={subscription:'Subscription',recurring_subscription:'Recurring subscription',tips:'Tips',messages:'Messages',streams:'Streams',posts:'Posts',referrals:'Referrals',other:'Other'};
-const TX_STATUS_LABEL={loading:'Loading (provider still finalising)',done:'Final',undo:'Reversed',pending_return:'Refund pending'};
+const TX_STATUS_LABEL={loading:'Loading (provider still finalising)',done:'Final',undo:'Reversed',pending_return:'Refund pending',unknown:'Unknown (never counted as a sale)'};
+const HEALTH_LABEL={healthy:'Healthy',refused:'Refused',rate_limited:'Rate limited',unreachable:'Unreachable',missing_config:'Credentials missing'};
+
+const ACCENT_COLORS=['#2e7d6b','#3d8fbf','#b8863d','#7a6bd6','#bf5d5d','#5d8f4a','#a2607e','#607d8b'];
 
 let state=freshState();
 function freshState(){
  return {
   role:null,loaded:false,
   statusState:null,statusError:null,settings:null,
-  accounts:null,accountsError:null,accountId:'',
+  accounts:null,accountsError:null,accountId:'',creators:null,
   from:'',to:'',previewState:null,previewError:null,preview:null,previewBusy:false,
   runsState:null,runsError:null,runs:[],
   ledgerState:null,ledgerError:null,transactions:[],refunds:[],ccmAgg:[],
-  ledgerFrom:'',ledgerTo:'',ledgerCreator:''
+  ledgerFrom:'',ledgerTo:'',ledgerCreator:'',
+  // Phase 8B full preview
+  scope:'single',multiIds:[],creatorScope:'',allConfirmed:false,
+  full:null,fullBusy:false,
+  healthState:null,healthError:null,health:[],healthBusyId:'',
+  prepAccount:'',prepState:null,prepError:null,prep:null
  };
 }
 export function createRevenueLive({render,toast:toastFn}){
@@ -36,6 +51,8 @@ export function createRevenueLive({render,toast:toastFn}){
 
  function daysAgoIso(n){const d=new Date(Date.now()-n*86400000);return d.toISOString().slice(0,10)}
  function isoMs(dayIso,endOfDay){const d=new Date(dayIso+'T'+(endOfDay?'23:59:59.999Z':'00:00:00.000Z'));return d.getTime()}
+
+ function sleep(ms){return new Promise(res=>setTimeout(res,ms))}
 
  async function loadStatus(){
   state.statusState='loading';state.statusError=null;R();
@@ -49,10 +66,21 @@ export function createRevenueLive({render,toast:toastFn}){
   catch(err){state.accountsError=err.message||'Linked Infloww accounts could not be read.'}
   R();
  }
+ async function loadCreators(){
+  try{state.creators=await t.loadCcmCreatorsLite()||[]}
+  catch{state.creators=null}
+  R();
+ }
  async function loadRuns(){
   state.runsState='loading';state.runsError=null;R();
   try{state.runs=await t.loadRevenueSyncRuns()||[];state.runsState='ok'}
   catch(err){state.runsState=err&&err.kind==='auth'?'expired':'error';state.runsError=err.message||'Synchronisation history could not be read.'}
+  R();
+ }
+ async function loadHealth(){
+  state.healthState='loading';state.healthError=null;R();
+  try{state.health=await t.loadRevenueConnectionHealth(300)||[];state.healthState='ok'}
+  catch(err){state.healthState=err&&err.kind==='denied'?'denied':'error';state.healthError=err.message||'Connection health could not be read.'}
   R();
  }
  async function loadLedger(){
@@ -90,6 +118,257 @@ export function createRevenueLive({render,toast:toastFn}){
   state.previewBusy=false;R();
  }
 
+ // ===================== Phase 8B: full-range preview runner =====================
+
+ // Resolves the account list for the chosen scope. Excludes archived accounts.
+ function scopeAccounts(){
+  const rows=(state.accounts||[]).filter(a=>!a.archived_at);
+  if(state.scope==='single')return state.accountId?rows.filter(a=>a.id===state.accountId):[];
+  if(state.scope==='multi')return rows.filter(a=>state.multiIds.includes(a.id));
+  if(state.scope==='creator')return state.creatorScope?rows.filter(a=>a.creator_id===state.creatorScope):[];
+  if(state.scope==='all')return state.allConfirmed?rows.slice():[];
+  return [];
+ }
+
+ // Pace between provider requests using the settings rate limit (shared limiter also
+ // protects on the server; this keeps one user from saturating it).
+ function paceMs(){const per=Number(state.settings&&state.settings.rate_limit_per_second)||10;return Math.max(150,Math.round(1000/Math.max(1,per)))}
+
+ async function fetchAllPages(account,startMs,endMs,kind){
+  // Pages one provider endpoint until exhausted; dedupes by unique reference, detects
+  // non-advancing cursors, retries transient failures, honours cancellation.
+  const out=[];const seen=new Set();
+  let cursor=null,page=0,source=kind==='refunds'?'provider':null,note=null;
+  const maxPages=(state.settings&&state.settings.max_pages_per_run)||40;
+  while(true){
+   if(state.full.cancelRequested)return {rows:out,complete:false,source,note:'Cancelled after '+page+' page(s).',pages:page};
+   if(page>=maxPages)return {rows:out,complete:false,source,note:'Page guard reached ('+maxPages+' pages).',pages:page};
+   let body=null,attempts=0,lastErr=null;
+   while(attempts<=2){
+    if(state.full.cancelRequested)return {rows:out,complete:false,source,note:'Cancelled after '+page+' page(s).',pages:page};
+    try{
+     await sleep(attempts===0?paceMs():1500*attempts);
+     body=kind==='refunds'
+      ?await t.revenueRefundsPage(account.id,startMs,endMs,100,cursor)
+      :await t.revenuePreviewRows(account.id,startMs,endMs,100,cursor);
+     lastErr=null;break;
+    }catch(err){
+     lastErr=err;
+     const msg=String(err&&err.message||'');
+     const transient=(err&&err.kind==='rate_limited')||(err&&err.kind==='unavailable')||/rate limit|temporarily unavailable/i.test(msg);
+     if(!transient)break;
+     attempts++;
+    }
+   }
+   if(lastErr)throw lastErr;
+   if(!body||typeof body!=='object')throw new Error('The provider response could not be read.');
+   if(kind==='refunds'&&body.refund_source==='unavailable'){source='unavailable';note=body.note||'Refund listing is unavailable for this account.';return {rows:out,complete:true,source,note,pages:page}}
+   const rows=Array.isArray(body.rows)?body.rows:[];
+   let fresh=0;
+   for(const r of rows){
+    const ref=String(kind==='refunds'?(r.external_refund_id||''):r.external_tx_id||'');
+    if(ref){if(seen.has(ref))continue;seen.add(ref)}
+    out.push(r);fresh++;
+   }
+   page++;
+   const nextCursor=body.next_cursor||null;
+   const stuck=body.has_more===true&&nextCursor!==null&&nextCursor===cursor;
+   if(stuck)return {rows:out,complete:false,source,note:'Pagination stopped advancing safely (repeated cursor). Rows up to this point are shown; the rest of the window is marked partial.',pages:page};
+   if(body.has_more===true&&!nextCursor)return {rows:out,complete:false,source,note:'The provider reported more pages without a cursor to continue. Rows up to this point are shown.',pages:page};
+   if(body.has_more!==true)return {rows:out,complete:true,source,note,pages:page};
+   cursor=nextCursor;
+  }
+ }
+
+ // Reconcile refunds against transactions per currency: refunds matched to a reversed
+ // (undo) transaction are NOT subtracted again; unmatched refunds are unresolved diffs.
+ function reconcile(txRows,refundRows){
+  const txById=new Map(txRows.map(r=>[String(r.external_tx_id||''),r]));
+  const perCur=new Map();
+  const bucket=cur=>{
+   const c=String(cur||'UNKNOWN').toUpperCase();
+   if(!perCur.has(c))perCur.set(c,{confirmed:{count:0,sum:0,missing:0},provisional:{count:0,sum:0,missing:0},reversed:{count:0,sum:0},pending_return:{count:0,sum:0},unknown:{count:0,sum:0},refunds:{count:0,sum:0,missing:0},refunds_matched_confirmed:0,refunds_matched_reversed:0,unresolved:{count:0,sum:0,missing:0}});
+   return perCur.get(c);
+  };
+  const add=(b,k,amount)=>{b[k].count++;if(amount===null||amount===undefined)b[k].missing++;else b[k].sum+=Number(amount)};
+  for(const r of txRows){
+   const b=bucket(r.currency);
+   const amt=r.amount===undefined?null:r.amount;
+   if(r.status==='done')add(b,'confirmed',amt);
+   else if(r.status==='loading')add(b,'provisional',amt);
+   else if(r.status==='undo')add(b,'reversed',amt);
+   else if(r.status==='pending_return')add(b,'pending_return',amt);
+   else add(b,'unknown',amt);
+  }
+  const unresolved=[];
+  for(const r of refundRows){
+   const b=bucket(r.currency);
+   const amt=r.amount===undefined||r.amount===null?null:Number(r.amount);
+   const related=String(r.related_external_tx_id||'');
+   const tx=related?txById.get(related):null;
+   if(tx&&tx.status==='undo'){b.refunds_matched_reversed++;/* already excluded from sales — never subtracted again */}
+   else{
+    add(b,'refunds',amt);
+    if(tx&&tx.status==='done')b.refunds_matched_confirmed++;
+    else{b.unresolved.count++;if(amt===null)b.unresolved.missing++;else b.unresolved.sum+=amt;unresolved.push(r)}
+   }
+  }
+  const out=[...perCur.entries()].map(([currency,b])=>{
+   const net=b.confirmed.sum-b.refunds.sum;
+   return {currency,confirmed:b.confirmed,provisional:b.provisional,reversed:b.reversed,pending_return:b.pending_return,unknown:b.unknown,refunds:b.refunds,refunds_matched_confirmed:b.refunds_matched_confirmed,refunds_matched_reversed:b.refunds_matched_reversed,unresolved:b.unresolved,net_after_refunds:b.refunds.missing>0?null:net};
+  }).sort((a,b)=>a.currency.localeCompare(b.currency));
+  return {perCurrency:out,unresolved};
+ }
+
+ // Daily / weekly / monthly summaries grouped in the reporting timezone; original
+ // timestamps are never altered. Deltas appear only when both periods have data.
+ function tzDay(ts,tz){
+  try{return new Intl.DateTimeFormat('en-CA',{timeZone:tz||'UTC'}).format(new Date(ts))}
+  catch{return new Date(ts).toISOString().slice(0,10)}
+ }
+ function summarize(rows,tz){
+  const daily=new Map(),weekly=new Map(),monthly=new Map();
+  for(const r of rows){
+   if(r.status!=='done'&&r.status!=='loading')continue;
+   const ts=Date.parse(r.created_at);
+   if(!Number.isFinite(ts))continue;
+   const day=tzDay(ts,tz);
+   const d=new Date(ts);
+   const jan=new Date(Date.UTC(d.getUTCFullYear(),0,1));
+   const week='W'+String(Math.ceil((((d-jan)/86400000)+jan.getUTCDay()+1)/7)).padStart(2,'0')+' '+d.getUTCFullYear();
+   const month=day.slice(0,7);
+   const cur=String(r.currency||'UNKNOWN').toUpperCase();
+   const amt=r.amount===null||r.amount===undefined?null:Number(r.amount);
+   for(const [map,key] of [[daily,day],[weekly,week],[monthly,month]]){
+    const k=key+'|'+cur;
+    if(!map.has(k))map.set(k,{period:key,currency:cur,count:0,sum:0,missing:0});
+    const g=map.get(k);g.count++;
+    if(amt===null)g.missing++;else g.sum+=amt;
+   }
+  }
+  const render=m=>[...m.values()].sort((a,b)=>a.period.localeCompare(b.period)||a.currency.localeCompare(b.currency));
+  return {daily:render(daily),weekly:render(weekly),monthly:render(monthly)};
+ }
+
+ async function runFullPreview(){
+  if(!isAdmin()||state.fullBusy)return;
+  if(!state.from||!state.to){toast('Choose a start and end date first.');return}
+  if(state.scope==='all'&&!state.allConfirmed){toast('Confirm running all linked accounts first.');return}
+  const accounts=scopeAccounts();
+  if(!accounts.length){toast('No accounts match the chosen scope.');return}
+  const startMs=isoMs(state.from,false),endMs=isoMs(state.to,true);
+  const maxDays=(state.settings&&state.settings.max_window_days)||31;
+  if((endMs-startMs)/86400000>maxDays){toast('The date range exceeds the configured window limit ('+maxDays+' days).');return}
+  state.fullBusy=true;
+  state.full={running:true,cancelRequested:false,accounts:accounts.map(a=>({id:a.id,label:a.source_name||a.source_username||a.id,accountType:a.account_type||'',creator_id:a.creator_id,status:'pending',pages:0,tx:0,refunds:0,error:null,rows:[],refundRows:[]})),startedAt:Date.now(),finishedAt:null};
+  R();
+  const tz=String(state.settings&&state.settings.reporting_timezone||'UTC');
+  for(const acc of state.full.accounts){
+   if(state.full.cancelRequested){acc.status='skipped';continue}
+   acc.status='running';R();
+   try{
+    const txRes=await fetchAllPages(acc,startMs,endMs,'transactions');
+    acc.rows=txRes.rows;acc.pages=txRes.pages;
+    if(state.full.cancelRequested&&!txRes.complete){acc.status='cancelled'}
+    else if(!txRes.complete)acc.status='partial';
+    else acc.status='tx_done';
+    if(txRes.note)acc.error=txRes.note;
+    R();
+    const rfRes=await fetchAllPages(acc,startMs,endMs,'refunds');
+    acc.refundRows=rfRes.rows;
+    acc.refundSource=rfRes.source;
+    if(!rfRes.complete&&acc.status!=='cancelled')acc.status='partial';
+    if(rfRes.note)acc.refundNote=rfRes.note;
+    acc.tx=acc.rows.length;acc.refunds=acc.refundRows.length;
+    if(acc.status==='tx_done')acc.status=rfRes.complete?'done':'partial';
+   }catch(err){
+    acc.status=err&&err.kind==='auth'?'expired':'failed';
+    acc.error=err.message||'The preview could not be run for this account.';
+   }
+   R();
+  }
+  finishFullRun(tz);
+ }
+ function finishFullRun(tz){
+  const allTx=state.full.accounts.flatMap(a=>a.rows.map(r=>({...r,account_id:a.id,account_label:a.label,account_type:a.accountType})));
+  const allRf=state.full.accounts.flatMap(a=>a.refundRows.map(r=>({...r,account_id:a.id})));
+  state.full.reconciliation=reconcile(allTx,allRf);
+  state.full.byCreator=aggregateBy(allTx,'creator_label',r=>r.creator_id||'(unlinked)');
+  state.full.byAccount=aggregateBy(allTx,'account',r=>r.account_label);
+  state.full.byAccountType=aggregateBy(allTx,'account_type',r=>r.account_type||'other');
+  state.full.summaries=summarize(allTx,tz);
+  state.full.rawOther=collectRawOther(allTx);
+  state.full.cancelled=state.full.cancelRequested;
+  state.full.running=false;state.full.finishedAt=Date.now();
+  state.fullBusy=false;R();
+ }
+ function aggregateBy(rows,key,keyOf){
+  const m=new Map();
+  for(const r of rows){
+   const k=String(keyOf(r));
+   const cur=String(r.currency||'UNKNOWN').toUpperCase();
+   const kk=k+'|'+cur;
+   if(!m.has(kk))m.set(kk,{key,label:k,group:key,currency:cur,count:0,sum:0,missing:0,confirmed:0,provisional:0});
+   const g=m.get(kk);g.count++;
+   const amt=r.amount===null||r.amount===undefined?null:Number(r.amount);
+   if(amt===null)g.missing++;else g.sum+=amt;
+   if(r.status==='done')g.confirmed++;else if(r.status==='loading')g.provisional++;
+  }
+  return [...m.values()].sort((a,b)=>b.sum-a.sum||a.label.localeCompare(b.label));
+ }
+ function collectRawOther(rows){
+  const m=new Map();
+  for(const r of rows)if(r.type==='other'&&r.raw_type)m.set(r.raw_type,(m.get(r.raw_type)||0)+1);
+  return [...m.entries()].map(([raw_type,count])=>({raw_type,count})).sort((a,b)=>b.count-a.count);
+ }
+ function cancelFullPreview(){
+  if(state.full&&state.full.running){state.full.cancelRequested=true;toast('Cancelling after the current page…');R()}
+ }
+ async function healthCheck(accountId){
+  if(state.healthBusyId)return;
+  state.healthBusyId=accountId;R();
+  try{await t.revenueHealthCheck(accountId)}
+  catch(err){toast(err.message||'The health probe failed.')}
+  state.healthBusyId='';
+  await loadHealth();
+ }
+ async function healthCheckAll(){
+  if(state.healthBusyId)return;
+  const rows=(state.accounts||[]).filter(a=>!a.archived_at);
+  for(const a of rows){
+   state.healthBusyId=a.id;R();
+   try{await t.revenueHealthCheck(a.id)}catch(err){toast(err.message||'A health probe failed.')}
+   await sleep(paceMs());
+  }
+  state.healthBusyId='';
+  await loadHealth();
+ }
+ async function loadPrep(){
+  if(!state.prepAccount){state.prep=null;state.prepState=null;R();return}
+  state.prepState='loading';state.prepError=null;R();
+  try{
+   state.prep=await t.loadRevenueImportPrep(state.prepAccount)||[];
+   state.prepState='ok';
+  }catch(err){state.prepState=err&&err.kind==='denied'?'denied':'error';state.prepError=err.message||'Import preparation could not be read.'}
+  R();
+ }
+ // Import window schedule: completed days only, at most max_window_days per window,
+ // backwards from yesterday to the lookback limit.
+ function importWindows(){
+  const maxDays=(state.settings&&state.settings.max_window_days)||31;
+  const lookback=(state.settings&&state.settings.lookback_days)||365;
+  const windows=[];let end=daysAgoIso(1);
+  const cutoff=daysAgoIso(lookback);
+  while(end>=cutoff){
+   const startIdx=new Date(end).getTime()-(maxDays-1)*86400000;
+   let start=new Date(startIdx).toISOString().slice(0,10);
+   if(start<cutoff)start=cutoff;
+   windows.push({start,end});
+   end=new Date(new Date(start).getTime()-86400000).toISOString().slice(0,10);
+  }
+  return windows;
+ }
+
  // Aggregation helper (also exercised by tests): groups ledger rows per currency and
  // per direction. Missing amounts are counted separately and never treated as zero.
  function aggregate(rows,moneyKey){
@@ -110,6 +389,10 @@ export function createRevenueLive({render,toast:toastFn}){
   if(total===null)return missing>0?'<span class="badge amber">Unavailable — '+missing+' record(s) without amount</span>':'<span class="badge gray">No amount recorded</span>';
   return esc(Number(total).toLocaleString('en-US',{minimumFractionDigits:4}))+' '+esc(currency)+(missing?' <span class="badge amber">+'+missing+' missing</span>':'');
  }
+ function badgeFor(status){
+  const cls=status==='completed'||status==='done'||status==='healthy'?'green':status==='failed'?'red':status==='running'||status==='partial'||status==='loading'?'amber':'gray';
+  return '<span class="badge '+cls+'">'+esc(status)+'</span>';
+ }
 
  function previewBucketsView(){
   const p=state.preview;
@@ -117,7 +400,7 @@ export function createRevenueLive({render,toast:toastFn}){
   const buckets=p.buckets||[];
   let h='<section class="panel" style="margin-top:16px"><h2>Preview result</h2>'+
    '<p class="muted">Account platform reference '+esc(p.platform||'—')+' · window '+esc(new Date(p.window_start_ms).toISOString().slice(0,10))+' → '+esc(new Date(p.window_end_ms).toISOString().slice(0,10))+' · '+esc(String(p.rows_in_page))+' transaction(s) in this page. '+esc(p.note||'')+'</p>';
-  h+='<div class="listitem"><small>Provider finalisation</small><strong>'+esc(String(p.status_done))+' final · '+esc(String(p.status_loading))+' still loading</strong><br><small>“Loading” rows are re-checked by the provider; their amounts can still change and are never imported as final.</small></div>';
+  h+='<div class="listitem"><small>Provider finalisation</small><strong>'+esc(String(p.status_done))+' final · '+esc(String(p.status_loading))+' still loading</strong><br><small>“Loading” rows are re-checked by the provider; their amounts can still change and are never imported as final. Unknown provider statuses are counted separately and never as confirmed sales.</small></div>';
   if(!buckets.length)h+='<p class="muted">No transactions in this window. This is a genuine empty result for the selected account and dates — not missing data.</p>';
   else h+='<div class="tablewrap"><table><thead><tr><th>Type</th><th>Currency</th><th>Count</th><th>Gross</th><th>Fees</th><th>Net</th></tr></thead><tbody>'+
    buckets.map(b=>'<tr><td>'+esc(TYPE_LABEL[b.type]||b.type)+'</td><td>'+esc(b.currency)+'</td><td>'+esc(String(b.count))+'</td><td>'+money(b.amount_sum,b.currency,b.amount_missing)+'</td><td>'+money(b.fee_sum,b.currency,b.fee_missing)+'</td><td>'+money(b.net_sum,b.currency,b.net_missing)+'</td></tr>').join('')+
@@ -132,6 +415,219 @@ export function createRevenueLive({render,toast:toastFn}){
    '<span class="muted">Real imports stay disabled until the preview is verified against Infloww and separately approved.</span></div>';
   return h+'</section>';
  }
+ // ---------- Phase 8B visual components (SVG, theme-token based) ----------
+ function trendChart(daily,currencyLabel){
+  const pts=daily.filter(d=>d.currency===currencyLabel);
+  if(!pts.length)return '';
+  const max=Math.max(...pts.map(d=>d.sum),0.0001);
+  const w=Math.max(320,Math.min(760,pts.length*46)),h=150,pad=26;
+  const step=pts.length>1?(w-pad*2)/(pts.length-1):0;
+  const xy=pts.map((d,i)=>[pad+i*step,h-pad-(d.sum/max)*(h-pad*2)]);
+  const line=xy.map((p,i)=>(i?'L':'M')+p[0].toFixed(1)+' '+p[1].toFixed(1)).join(' ');
+  const dots=pts.map((d,i)=>'<circle cx="'+xy[i][0].toFixed(1)+'" cy="'+xy[i][1].toFixed(1)+'" r="4" class="rv-dot"><title>'+esc(d.period)+': '+esc(Number(d.sum).toFixed(2))+' '+esc(d.currency)+' ('+d.count+' transaction(s))</title></circle>').join('');
+  return '<div class="rv-chart"><svg viewBox="0 0 '+w+' '+h+'" role="img" aria-label="Daily revenue trend" preserveAspectRatio="xMidYMid meet">'+
+   '<line x1="'+pad+'" y1="'+(h-pad)+'" x2="'+(w-pad)+'" y2="'+(h-pad)+'" class="rv-axis"/>'+
+   '<path d="'+line+'" class="rv-line"/><circle/>'+dots+'</svg>'+
+   '<div class="rv-chart-x">'+pts.map(d=>'<span>'+esc(d.period.slice(5))+'</span>').join('')+'</div></div>';
+ }
+ function donutChart(buckets){
+  const rows=buckets.filter(b=>b.amount_sum!==null&&Number(b.amount_sum)>0);
+  const total=rows.reduce((s,b)=>s+Number(b.amount_sum),0);
+  if(!rows.length)return '<p class="muted">No revenue to chart for this range yet.</p>';
+  let acc=0;const r=52,c=2*Math.PI*r;
+  const segs=rows.map((b,i)=>{
+   const frac=Number(b.amount_sum)/total;const dash=(frac*c).toFixed(2);
+   const off=(acc*c).toFixed(2);acc+=frac;
+   return '<circle r="'+r+'" cx="70" cy="70" fill="none" stroke="'+ACCENT_COLORS[i%ACCENT_COLORS.length]+'" stroke-width="20" stroke-dasharray="'+dash+' '+(c-dash).toFixed(2)+'" stroke-dashoffset="-'+off+'" transform="rotate(-90 70 70)"><title>'+esc(TYPE_LABEL[b.type]||b.type)+': '+esc(Number(b.amount_sum).toFixed(2))+' '+esc(b.currency)+'</title></circle>';
+  }).join('');
+  const legend=rows.map((b,i)=>'<div class="rv-legend-item"><i style="background:'+ACCENT_COLORS[i%ACCENT_COLORS.length]+'"></i><span>'+esc(TYPE_LABEL[b.type]||b.type)+'</span><small>'+esc((Number(b.amount_sum)/total*100).toFixed(1))+'% · '+esc(b.currency)+'</small></div>').join('');
+  return '<div class="rv-donutwrap"><svg viewBox="0 0 140 140" role="img" aria-label="Revenue by type">'+segs+'</svg><div class="rv-legend">'+legend+'</div></div>';
+ }
+ function barCompare(byAccountType){
+  const rows=byAccountType.filter(b=>b.currency);
+  const byType=new Map();
+  for(const b of rows){
+   if(!byType.has(b.label))byType.set(b.label,{label:b.label,total:0,missing:0,currency:b.currency});
+   const g=byType.get(b.label);g.total+=Number(b.sum||0);g.missing+=Number(b.missing||0);
+  }
+  const list=[...byType.values()].sort((a,b)=>b.total-a.total);
+  if(!list.length)return '<p class="muted">No account-type comparison available yet.</p>';
+  const max=Math.max(...list.map(x=>x.total),0.0001);
+  return '<div class="rv-bars">'+list.map(x=>{
+   const pct=Math.max(2,Math.round(x.total/max*100));
+   const label=String(x.label||'other').toLowerCase();
+   return '<div class="rv-bar-row"><span class="rv-bar-label">'+esc(label==='main'?'Main':label==='free'?'Free':label==='vip'?'VIP':label)+'</span><div class="rv-bar"><i style="width:'+pct+'%"></i></div><small>'+esc(Number(x.total).toFixed(2))+' '+esc(x.currency)+(x.missing?' · '+x.missing+' unavailable':'')+'</small></div>';
+  }).join('')+'</div>';
+ }
+ function kpiCard(label,value,sub,cls){
+  return '<div class="rv-kpi'+(cls?' '+cls:'')+'"><div class="cap">'+esc(label)+'</div><div class="value">'+value+'</div><small>'+esc(sub)+'</small></div>';
+ }
+
+ function fullPreviewKpis(rec){
+  const cur=rec.perCurrency[0];
+  const gross=rec.perCurrency.reduce((s,c)=>s+c.confirmed.sum,0);
+  const prov=rec.perCurrency.reduce((s,c)=>s+c.provisional.sum,0);
+  const refunds=rec.perCurrency.reduce((s,c)=>s+c.refunds.sum,0);
+  const net=rec.perCurrency.reduce((s,c)=>s+(c.net_after_refunds===null?0:c.net_after_refunds),0);
+  const fees=rec.perCurrency.reduce((s,c)=>s+(c.confirmed.missing?0:0),0);
+  const txCount=rec.perCurrency.reduce((s,c)=>s+c.confirmed.count+c.provisional.count,0);
+  const mixed=rec.perCurrency.length>1?'<small>Currencies listed separately below — never summed.</small>':'';
+  return '<div class="kpis">'+
+   kpiCard('Confirmed revenue',esc(Number(gross).toFixed(2))+' '+esc(cur?cur.currency:''),'Finalised transactions only')+
+   kpiCard('Provisional revenue',esc(Number(prov).toFixed(2))+' '+esc(cur?cur.currency:''),'Still loading at the provider — can change','amber')+
+   kpiCard('Refunds',esc(Number(refunds).toFixed(2))+' '+esc(cur?cur.currency:''),'Matched to confirmed transactions; reversed originals never deducted twice')+
+   kpiCard('Net after refunds',esc(Number(net).toFixed(2))+' '+esc(cur?cur.currency:''),'Confirmed minus matched refunds')+
+   kpiCard('Transactions',esc(String(txCount)),'Confirmed + provisional; unknown statuses excluded')+
+  '</div>'+mixed;
+ }
+
+ function fullPreviewView(){
+  if(!state.full)return '';
+  const f=state.full;
+  const done=f.accounts.filter(a=>['done','partial','cancelled','failed','expired'].includes(a.status)).length;
+  const pct=f.accounts.length?Math.round(done/f.accounts.length*100):0;
+  let h='<section class="panel" style="margin-top:16px"><h2>Full date-range preview</h2>';
+  if(f.running){
+   h+='<div class="rv-progress"><div class="rv-progress-bar"><i style="width:'+pct+'%"></i></div><small>'+esc(String(done))+' of '+esc(String(f.accounts.length))+' account(s) · page-by-page, paced to the shared rate limit</small></div>';
+   h+='<div class="inline"><button class="small" data-rv-cancel>Cancel preview</button></div>';
+  }
+  h+='<div class="rv-cards">'+f.accounts.map(a=>{
+   const cls=a.status==='done'?'green':a.status==='failed'||a.status==='expired'?'red':['running','partial','tx_done'].includes(a.status)?'amber':'gray';
+   const statusLabel={pending:'Pending',running:'Running…',tx_done:'Transactions done',done:'Complete',partial:'Partial',cancelled:'Cancelled',failed:'Failed',skipped:'Skipped',expired:'Session expired'}[a.status]||a.status;
+   return '<details class="rv-acc-card'+(a.status==='failed'||a.status==='expired'?' rv-acc-fail':'')+'"><summary><span class="badge '+cls+'">'+esc(statusLabel)+'</span><strong>'+esc(a.label)+'</strong><small>'+esc(String(a.tx))+' transaction(s) · '+esc(String(a.refunds))+' refund(s) · '+esc(String(a.pages))+' page(s)</small></summary>'+
+    '<div>'+(a.refundNote?'<p class="muted">'+esc(a.refundNote)+'</p>':'')+
+    (a.error?'<div class="note warning"><strong>Detail:</strong><p>'+esc(a.error)+'</p></div>':'')+
+    (a.rows.length?'<div class="tablewrap"><table><thead><tr><th>Reference</th><th>Occurred</th><th>Type</th><th>Provider label</th><th>Status</th><th>Amount</th></tr></thead><tbody>'+
+     a.rows.slice(0,50).map(r=>'<tr><td>'+esc(String(r.external_tx_id||'—'))+'</td><td>'+esc(fmt(r.created_at?Number(r.created_at)||r.created_at:null))+'</td><td>'+esc(TYPE_LABEL[r.type]||r.type)+'</td><td>'+esc(r.raw_type||'—')+'</td><td>'+esc(TX_STATUS_LABEL[r.status]||r.status)+'</td><td>'+(r.amount===null||r.amount===undefined?'<span class="badge gray">Unavailable</span>':esc(Number(r.amount).toFixed(4))+' '+esc(r.currency||''))+'</td></tr>').join('')+
+     '</tbody></table></div>'+(a.rows.length>50?'<p class="muted">Showing the first 50 of '+a.rows.length+'.</p>':''):'<p class="muted">No transactions retrieved for this account.</p>')+
+    '</div></details>';
+  }).join('')+'</div>';
+  const failed=f.accounts.filter(a=>['failed','expired'].includes(a.status));
+  if(failed.length)h+='<div class="note warning"><strong>Failed or inaccessible accounts.</strong><p>'+failed.map(a=>esc(a.label)+': '+esc(a.error||'unknown failure')).join('<br>')+'</p></div>';
+  if(!f.running&&f.reconciliation){
+   const rec=f.reconciliation;
+   if(f.cancelled)h+='<div class="note warning"><strong>Preview cancelled — results are partial.</strong><p class="muted">Everything retrieved before cancellation is shown and labelled partial. Nothing was written.</p></div>';
+   h+=fullPreviewKpis(rec);
+   h+='<h3>Reconciliation by currency</h3><div class="tablewrap"><table><thead><tr><th>Currency</th><th>Confirmed</th><th>Provisional</th><th>Reversed</th><th>Refund pending</th><th>Unknown</th><th>Refunds</th><th>Net after refunds</th><th>Unresolved</th></tr></thead><tbody>'+
+    rec.perCurrency.map(c=>'<tr><td>'+esc(c.currency)+'</td><td>'+money(c.confirmed.sum,c.currency,c.confirmed.missing)+' ('+c.confirmed.count+')</td><td>'+money(c.provisional.sum,c.currency,c.provisional.missing)+' ('+c.provisional.count+')</td><td>'+esc(String(c.reversed.count))+' reversal(s)</td><td>'+esc(String(c.pending_return.count))+' pending</td><td>'+esc(String(c.unknown.count))+'</td><td>'+money(c.refunds.sum,c.currency,c.refunds.missing)+' ('+c.refunds.count+')</td><td>'+money(c.net_after_refunds,c.currency,0)+'</td><td>'+(c.unresolved.count?'<span class="badge amber">'+c.unresolved.count+' difference(s): '+esc(Number(c.unresolved.sum).toFixed(4))+'</span>':'<span class="badge green">None</span>')+'</td></tr>').join('')+
+    '</tbody></table></div>'+
+    '<p class="muted">Refunds matched to a reversed transaction are never subtracted again. Reversed and refund-pending transactions are excluded from sales before any refund is applied. Differences that cannot be matched are shown separately, never absorbed.</p>';
+   const topCurrency=rec.perCurrency[0]?rec.perCurrency[0].currency:'USD';
+   const daily=(state.full.summaries?state.full.summaries.daily:[]).filter(d=>d.currency===topCurrency);
+   if(daily.length)h+='<h3>Daily trend ('+esc(topCurrency)+')</h3>'+trendChart(daily,topCurrency);
+   const typeBuckets=new Map();
+   for(const a of f.accounts)for(const r of a.rows){
+    const cur=String(r.currency||'UNKNOWN').toUpperCase();
+    const k=r.type+'|'+cur;
+    if(!typeBuckets.has(k))typeBuckets.set(k,{type:r.type,currency:cur,amount_sum:0});
+    const b=typeBuckets.get(k);
+    if(r.amount!==null&&r.amount!==undefined&&(r.status==='done'||r.status==='loading'))b.amount_sum+=Number(r.amount);
+   }
+   h+='<h3>Revenue by transaction type ('+esc(topCurrency)+' shown)</h3>'+donutChart([...typeBuckets.values()].filter(b=>b.currency===topCurrency));
+   h+='<h3>Accounts compared by type</h3>'+barCompare(state.full.byAccountType);
+  }
+  h+='<div class="inline" style="margin-top:12px"><button class="primary" disabled title="Import mode is not available in this build">Confirm import (disabled — imports not approved)</button>'+
+   '<span class="muted">Real imports stay disabled until the preview is verified against Infloww and separately approved.</span></div>';
+  return h+'</section>';
+ }
+
+ function adminFullControls(){
+  const accs=(state.accounts||[]).filter(a=>!a.archived_at);
+  const yesterday=daysAgoIso(1);
+  const scopeRadio=(val,label)=>'<label class="rv-scope"><input type="radio" name="rv-scope" value="'+val+'" '+(state.scope===val?'checked':'')+' data-rv-scope> '+esc(label)+'</label>';
+  let h='<h3 style="margin-top:18px">Full date-range preview</h3><p class="muted">Retrieves every page for the chosen scope with progress, cancellation, retries and duplicate protection. Refunds are fetched separately and reconciled. Nothing is stored — only connection-health probes are recorded, server-side.</p>';
+  h+='<div class="filters rv-scopebar">'+
+   scopeRadio('single','One account')+scopeRadio('multi','Selected accounts')+scopeRadio('creator','All accounts of one creator')+scopeRadio('all','All linked accounts')+
+   '<label>From <input type="date" data-rv-from value="'+esc(state.from)+'" max="'+esc(yesterday)+'"></label>'+
+   '<label>To <input type="date" data-rv-to value="'+esc(state.to)+'" max="'+esc(yesterday)+'"></label>'+
+  '</div>';
+  h+='<div class="filters">';
+  if(state.scope==='single'){
+   h+='<label>Linked Infloww account <select data-rv-account>'+['<option value="">— Choose an account —',...accs.map(a=>'<option value="'+esc(a.id)+'" '+(state.accountId===a.id?'selected':'')+'>'+esc(a.source_name||a.source_username||a.id)+' ('+esc(a.account_type||a.platform||'')+')')].join('')+'</select></label>';
+  }else if(state.scope==='multi'){
+   h+='<div class="rv-multiselect">'+accs.map(a=>'<label class="rv-check"><input type="checkbox" data-rv-multi value="'+esc(a.id)+'" '+(state.multiIds.includes(a.id)?'checked':'')+'> '+esc(a.source_name||a.source_username||a.id)+'</label>').join('')+'</div>';
+  }else if(state.scope==='creator'){
+   const creators=[...new Map(accs.map(a=>[a.creator_id,a.creator_id])).keys()];
+   h+='<label>Master creator <select data-rv-creator-scope><option value="">— Choose a creator —'+creators.map(c=>{const nm=(state.creators||[]).find(x=>x.id===c);return '<option value="'+esc(c)+'" '+(state.creatorScope===c?'selected':'')+'>'+esc(nm?nm.display_name:c.slice(0,8)+'…')+'</option>'}).join('')+'</select></label>';
+  }else{
+   h+='<label class="rv-check"><input type="checkbox" data-rv-all-confirm '+(state.allConfirmed?'checked':'')+'> I confirm running the preview for <strong>all '+esc(String(accs.length))+' linked accounts</strong> (one page at a time, rate-limited).</label>';
+  }
+  const ready=state.scope==='single'?state.accountId:state.scope==='multi'?state.multiIds.length>0:state.scope==='creator'?state.creatorScope:state.allConfirmed;
+  h+='<button class="primary" data-rv-full '+(state.fullBusy||!ready?'disabled':'')+'>'+(state.fullBusy?'Running full preview…':'Preview full date range')+'</button>'+
+   '<button class="small" data-rv-reload>Reload settings</button>';
+  h+='</div>';
+  return h;
+ }
+
+ function healthView(){
+  let h='<section class="panel" style="margin-top:16px"><h2>Account connection health</h2>';
+  if(state.healthState==='loading')h+='<p class="muted">Loading health history…</p>';
+  else if(state.healthState==='denied'||state.healthState==='error'||state.healthState==='expired')h+='<div class="note warning"><strong>Connection health could not be read.</strong><p>'+esc(state.healthError||'')+'</p></div>';
+  const latest=new Map();
+  for(const r of state.health||[])if(!latest.has(r.infloww_account_id))latest.set(r.infloww_account_id,r);
+  h+='<div class="inline"><button class="small" data-rv-health-all '+(state.healthBusyId?'disabled':'')+'>'+(state.healthBusyId?'Checking…':'Check all connections')+'</button><span class="muted">History is kept for '+esc(String((state.settings&&state.settings.health_retention_days)||90))+' days (configurable) and is the only data a preview may record.</span></div>';
+  const accs=(state.accounts||[]).filter(a=>!a.archived_at);
+  h+='<div class="rv-healthcards">'+accs.map(a=>{
+   const l=latest.get(a.id);
+   const res=l?l.result:'unchecked';
+   const cls=res==='healthy'?'green':res==='unchecked'?'gray':'red';
+   return '<div class="rv-health-card rv-health-'+esc(res)+'"><div class="cap">'+esc(a.source_name||a.source_username||a.id)+' <span class="badge '+cls+'">'+esc(res==='unchecked'?'Not checked yet':HEALTH_LABEL[res]||res)+'</span></div>'+
+    '<small>'+(l?esc(fmt(l.checked_at))+' · '+esc(String(l.latency_ms||0))+' ms · '+esc(l.safe_message||''):'Run a probe to record the first health check.')+'</small>'+
+    '<div class="inline"><button class="small" data-rv-health="'+esc(a.id)+'" '+(state.healthBusyId?'disabled':'')+'>'+(state.healthBusyId===a.id?'Probing…':'Check')+'</button></div></div>';
+  }).join('')+'</div>';
+  if((state.health||[]).length)h+='<h3>Recent checks</h3><div class="tablewrap"><table><thead><tr><th>Account</th><th>Result</th><th>Checked</th><th>Latency</th><th>Detail</th></tr></thead><tbody>'+
+   state.health.slice(0,25).map(r=>'<tr><td>'+esc(r.source_name||String(r.infloww_account_id).slice(0,8)+'…')+'</td><td>'+(r.result==='healthy'?'<span class="badge green">Healthy</span>':'<span class="badge red">'+esc(HEALTH_LABEL[r.result]||r.result)+'</span>')+'</td><td>'+esc(fmt(r.checked_at))+'</td><td>'+esc(String(r.latency_ms||0))+' ms</td><td>'+esc(r.safe_message||'')+'</td></tr>').join('')+
+   '</tbody></table></div>';
+  return h+'</section>';
+ }
+
+ function creatorRankingView(){
+  const rows=(state.full&&state.full.byCreator)?state.full.byCreator.filter(b=>b.group!=='(unlinked)'):[];
+  if(!rows.length)return '';
+  const perCreator=new Map();
+  for(const b of rows){
+   if(!perCreator.has(b.group))perCreator.set(b.group,{label:b.group,total:0,currency:b.currency,count:0});
+   const g=perCreator.get(b.group);g.total+=Number(b.sum||0);g.count+=b.count;
+  }
+  const list=[...perCreator.values()].sort((a,b)=>b.total-a.total);
+  return '<h3>Creator performance ranking</h3><p class="muted">Click a creator to filter the summary tables below to that creator; click again to clear.</p><div class="rv-ranking">'+list.map((c,i)=>
+   '<button class="rv-rank-row'+(state.rankingCreator===c.label?' rv-rank-active':'')+'" data-rv-rank="'+esc(c.label)+'"><span class="rv-rank-pos">'+(i+1)+'</span><strong>'+esc(c.label.slice(0,8)===(state.creators||[]).find(x=>x.id===c.label)?'':'')+(esc(creatorName(c.label)))+'</strong><small>'+esc(Number(c.total).toFixed(2))+' '+esc(c.currency)+' · '+esc(String(c.count))+' transaction(s)</small></button>').join('')+'</div>';
+ }
+ function creatorName(id){const c=(state.creators||[]).find(x=>x.id===id);return c?c.display_name:id}
+ function summariesView(){
+  if(!state.full||!state.full.summaries)return '';
+  const s=state.full.summaries;
+  const filter=state.rankingCreator;
+  const txRows=state.full.accounts.flatMap(a=>a.rows.map(r=>({...r,creator_id:r.creator_id||a.creator_id})));
+  const s2=filter?summarize(txRows.filter(r=>r.creator_id===filter),String(state.settings&&state.settings.reporting_timezone||'UTC')):s;
+  const table=(title,rows)=>'<h3>'+esc(title)+(filter?' — '+esc(creatorName(filter)):'')+'</h3><div class="tablewrap"><table><thead><tr><th>Period</th><th>Currency</th><th>Transactions</th><th>Total</th></tr></thead><tbody>'+
+   (rows.length?rows.map(r=>'<tr><td>'+esc(r.period)+'</td><td>'+esc(r.currency)+'</td><td>'+esc(String(r.count))+'</td><td>'+money(r.sum,r.currency,r.missing)+'</td></tr>').join(''):'<tr><td colspan="4" class="muted">No data.</td></tr>')+'</tbody></table></div>';
+  return table('Daily summary (reporting timezone)',s2.daily)+table('Weekly summary',s2.weekly)+table('Monthly summary',s2.monthly);
+ }
+ function otherInvestigationView(){
+  if(!state.full||!state.full.rawOther||!state.full.rawOther.length)return '';
+  return '<div class="note"><strong>Transactions classified as “Other”.</strong><p>The provider types below do not match a standard category and keep their original labels — they are never silently renamed.</p><div class="tablewrap"><table><thead><tr><th>Original provider type</th><th>Count</th></tr></thead><tbody>'+state.full.rawOther.map(r=>'<tr><td>'+esc(r.raw_type)+'</td><td>'+esc(String(r.count))+'</td></tr>').join('')+'</tbody></table></div></div>';
+ }
+ function importPrepView(){
+  const accs=(state.accounts||[]).filter(a=>!a.archived_at);
+  let h='<section class="panel" style="margin-top:16px"><h2>Historical import preparation (disabled)</h2><p class="muted">Prepares — but never starts — a historical import. Windows are at most '+esc(String((state.settings&&state.settings.max_window_days)||31))+' completed days, back to the '+esc(String((state.settings&&state.settings.lookback_days)||365))+'-day lookback limit. Duplicates are prevented in the database by unique references; an interrupted import resumes from the last watermark; every action is audit-logged with actor and time.</p>';
+  h+='<div class="filters"><label>Account <select data-rv-prep-account><option value="">— Choose an account —'+accs.map(a=>'<option value="'+esc(a.id)+'" '+(state.prepAccount===a.id?'selected':'')+'>'+esc(a.source_name||a.source_username||a.id)+'</option>').join('')+'</select></label></div>';
+  if(state.prepState==='error'||state.prepState==='denied')h+='<div class="note warning"><strong>Import preparation could not be read.</strong><p>'+esc(state.prepError||'')+'</p></div>';
+  if(state.prepState==='ok'&&state.prepAccount){
+   const windows=importWindows();
+   const coverage=state.prep.filter(r=>r.kind==='coverage');
+   const wm=state.prep.find(r=>r.kind==='watermark');
+   h+='<h3>Proposed import windows ('+windows.length+')</h3><div class="tablewrap"><table><thead><tr><th>#</th><th>From</th><th>To</th><th>Days</th><th>Coverage</th></tr></thead><tbody>'+
+    windows.map((w,i)=>{
+     const covered=coverage.some(c=>c.window_start&&new Date(c.window_start).getTime()<=new Date(w.start+'T00:00:00Z').getTime()&&c.window_end&&new Date(c.window_end).getTime()>=new Date(w.end+'T23:59:59Z').getTime());
+     return '<tr><td>'+(i+1)+'</td><td>'+esc(w.start)+'</td><td>'+esc(w.end)+'</td><td>'+esc(String(Math.round((new Date(w.end)-new Date(w.start))/86400000)+1))+'</td><td>'+(covered?'<span class="badge green">Already covered</span>':'<span class="badge gray">Not imported</span>')+'</td></tr>';
+    }).join('')+'</tbody></table></div>';
+   h+='<p class="muted">'+(wm?'Last recorded progress point: '+esc(fmt(wm.window_end))+'. A future import resumes from there.':'No watermark yet — a future import would start from the newest completed day backwards.')+'</p>';
+  }
+  h+='<div class="inline" style="margin-top:12px"><button class="primary" disabled title="Import mode is not available in this build">Confirm import (disabled — imports not approved)</button>'+
+   '<span class="muted">No real import and no scheduled synchronisation will run before the preview is reconciled against Infloww and activation is separately approved.</span></div>';
+  return h+'</section>';
+ }
  function adminView(){
   const s=state.settings||{};
   let h='<div class="kpis">'+
@@ -143,20 +639,25 @@ export function createRevenueLive({render,toast:toastFn}){
   h+='<section class="panel"><h2>Read-only revenue preview</h2><p class="muted">Runs against the live Infloww API for one linked account and date range. Nothing is imported; totals are computed from the provider response with original currencies kept separate.</p>';
   if(state.statusState==='error'||state.statusState==='expired')h+='<div class="note warning"><strong>Revenue settings could not be read.</strong><p>'+esc(state.statusError||'')+'</p></div>';
   h+='<div class="filters">'+
-   '<label>Linked Infloww account <select data-rv-account>'+['<option value="">— Choose an account —',...(state.accounts||[]).map(a=>'<option value="'+esc(a.id)+'" '+(state.accountId===a.id?'selected':'')+'>'+esc(a.source_name||a.source_username||a.id)+' ('+esc(a.platform||'')+')')].join('')+'</select></label>'+
-   '<label>From <input type="date" data-rv-from value="'+esc(state.from)+'"></label>'+
-   '<label>To <input type="date" data-rv-to value="'+esc(state.to)+'"></label>'+
+   '<label>Linked Infloww account <select data-rv-account>'+['<option value="">— Choose an account —',...(state.accounts||[]).filter(a=>!a.archived_at).map(a=>'<option value="'+esc(a.id)+'" '+(state.accountId===a.id?'selected':'')+'>'+esc(a.source_name||a.source_username||a.id)+' ('+esc(a.account_type||a.platform||'')+')')].join('')+'</select></label>'+
+   '<label>From <input type="date" data-rv-from value="'+esc(state.from)+'" max="'+esc(daysAgoIso(1))+'"></label>'+
+   '<label>To <input type="date" data-rv-to value="'+esc(state.to)+'" max="'+esc(daysAgoIso(1))+'"></label>'+
    '<button class="primary" data-rv-preview '+(state.previewBusy?'disabled':'')+'>'+(state.previewBusy?'Running preview…':'Run preview')+'</button>'+
    '<button class="small" data-rv-reload>Reload settings</button>'+
   '</div>';
+  h+='<p class="muted">The single-page preview uses completed days only: today and future dates are refused here and again on the server.</p>';
   if(state.accountsError)h+='<div class="note warning"><strong>Linked accounts could not be read.</strong><p>'+esc(state.accountsError)+'</p></div>';
   if(state.previewState==='error'||state.previewState==='expired')h+='<div class="note warning"><strong>The preview could not be run.</strong><p>'+esc(state.previewError||'')+'</p></div>';
   if(state.previewState==='loading')h+='<p class="muted">Contacting Infloww for the selected window…</p>';
   h+=previewBucketsView();
   h+='<div class="inline" style="margin-top:12px"><button class="primary" disabled title="Import mode is not available in this build">Confirm import (disabled — imports not approved)</button>'+
    '<span class="muted">Real imports stay disabled until the preview is verified against Infloww and separately approved.</span></div>';
+  h+=adminFullControls();
+  h+=fullPreviewView();
+  h+=otherInvestigationView();
+  h+=creatorRankingView();
+  h+=summariesView();
   return h+'</section>';
-  return h;
  }
  function syncHistoryView(){
   let h='<section class="panel" style="margin-top:16px"><h2>Synchronisation history</h2>';
@@ -223,10 +724,6 @@ export function createRevenueLive({render,toast:toastFn}){
    rows.slice(0,100).map(r=>'<tr><td>'+esc(String(r.id||'—'))+'</td><td>'+esc(fmt(r.at))+'</td><td>'+esc(TYPE_LABEL[r.type]||r.type)+'</td><td>'+(r.status?esc(TX_STATUS_LABEL[r.status]||r.status):'—')+'</td><td>'+(r.amount===null||r.amount===undefined?'<span class="badge gray">Unavailable</span>':esc(Number(r.amount).toFixed(4))+' '+esc(r.currency||''))+'</td></tr>').join('')+
    '</tbody></table></div>'+(rows.length>100?'<p class="muted">Showing the first 100 of '+rows.length+'.</p>':'');
  }
- function badgeFor(status){
-  const cls=status==='completed'?'green':status==='failed'?'red':status==='running'?'amber':'gray';
-  return '<span class="badge '+cls+'">'+esc(status)+'</span>';
- }
  function creatorOptions(){
   const map=new Map();
   for(const r of state.transactions)if(r.creator_id)map.set(r.creator_id,r.creator_id);
@@ -240,10 +737,12 @@ export function createRevenueLive({render,toast:toastFn}){
   const role=t.currentRole();
   if(!['admin','management','ccm'].includes(role))return headless('Infloww Revenue','Access denied')+'<div class="panel"><div class="note warning"><strong>Access denied.</strong><p>Your staff role is not permitted to view revenue data.</p></div></div>';
   let h=headless('Infloww Revenue','Operational revenue reporting from the Infloww connection. FIN remains the company financial system — these figures are operational indicators, not accounting records.')+
-   '<div class="note"><strong>Preview stage.</strong><p class="muted">Real imports and scheduled synchronisation are disabled. Totals appear only after an approved import; the preview below reads the provider directly without writing anything.</p></div>';
+   '<div class="note"><strong>Preview stage.</strong><p class="muted">Real imports and scheduled synchronisation are disabled. Totals appear only after an approved import; the preview below reads the provider directly without writing anything. Only connection-health probes are recorded.</p></div>';
   if(role==='admin')h+=adminView();
+  if(canSeeSync())h+=healthView();
   if(canSeeSync())h+=syncHistoryView();
   h+=ledgerView();
+  if(role==='admin')h+=importPrepView();
   return h;
  }
  function headless(title,sub){return '<div class="header"><div><h1>'+esc(title)+'</h1><p>'+esc(sub)+'</p></div></div>'}
@@ -254,8 +753,11 @@ export function createRevenueLive({render,toast:toastFn}){
   if(state.loaded&&state.role===role)return;
   state.role=role;state.loaded=true;
   const jobs=[];
-  if(role==='admin'){jobs.push(loadStatus(),loadAccounts());state.from=daysAgoIso(7);state.to=daysAgoIso(0)}
-  if(role==='admin'||role==='management')jobs.push(loadRuns());
+  if(role==='admin'){
+   jobs.push(loadStatus(),loadAccounts(),loadCreators());
+   state.from=daysAgoIso(7);state.to=daysAgoIso(1);
+  }
+  if(role==='admin'||role==='management'){jobs.push(loadRuns(),loadHealth())}
   jobs.push(loadLedger());
   await Promise.all(jobs);
  }
@@ -263,11 +765,16 @@ export function createRevenueLive({render,toast:toastFn}){
  function getState(){return state}
 
  document.addEventListener('click',async e=>{
-  const el=e.target.closest('[data-rv-preview],[data-rv-reload],[data-rv-ledger-reload]');
+  const el=e.target.closest('[data-rv-preview],[data-rv-reload],[data-rv-ledger-reload],[data-rv-full],[data-rv-cancel],[data-rv-health],[data-rv-health-all],[data-rv-rank]');
   if(!el)return;
   if(el.dataset.rvPreview!==undefined){await runPreview();return}
   if(el.dataset.rvReload!==undefined){await loadStatus();return}
   if(el.dataset.rvLedgerReload!==undefined){await loadLedger();return}
+  if(el.dataset.rvFull!==undefined){await runFullPreview();return}
+  if(el.dataset.rvCancel!==undefined){cancelFullPreview();return}
+  if(el.dataset.rvHealthAll!==undefined){await healthCheckAll();return}
+  if(el.dataset.rvHealth!==undefined){await healthCheck(el.dataset.rvHealth);return}
+  if(el.dataset.rvRank!==undefined){state.rankingCreator=state.rankingCreator===el.dataset.rvRank?null:el.dataset.rvRank;R();return}
  });
  document.addEventListener('change',e=>{
   const d=e.target.dataset;
@@ -277,8 +784,19 @@ export function createRevenueLive({render,toast:toastFn}){
   if(d.rvLedgerCreator!==undefined){state.ledgerCreator=e.target.value;loadLedger();return}
   if(d.rvLedgerFrom!==undefined){state.ledgerFrom=e.target.value;return}
   if(d.rvLedgerTo!==undefined){state.ledgerTo=e.target.value;return}
+  if(d.rvScope!==undefined){state.scope=e.target.value;R();return}
+  if(d.rvMulti!==undefined){
+   const id=e.target.value;
+   if(e.target.checked){if(!state.multiIds.includes(id))state.multiIds=[...state.multiIds,id]}
+   else state.multiIds=state.multiIds.filter(x=>x!==id);
+   return;
+  }
+  if(d.rvCreatorScope!==undefined){state.creatorScope=e.target.value;return}
+  if(d.rvAllConfirm!==undefined){state.allConfirmed=e.target.checked;R();return}
+  if(d.rvPrepAccount!==undefined){state.prepAccount=e.target.value;loadPrep();return}
  });
 
- return {ensure,reset,getState,revenueView,runPreview,
-  __test:{aggregate,money,setAccounts:rows=>{state.accounts=rows},state:()=>state}};
+ return {ensure,reset,getState,revenueView,runPreview,runFullPreview,cancelFullPreview,
+  __test:{aggregate,money,scopeAccounts,reconcile,summarize,importWindows,cancelFullPreview,healthCheck,loadPrep,loadHealth,
+   setAccounts:rows=>{state.accounts=rows},state:()=>state}};
 }

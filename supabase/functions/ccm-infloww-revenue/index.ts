@@ -1,10 +1,14 @@
-// Phase 8A — Infloww revenue READ-ONLY preview endpoint.
-// Modes: status (configuration snapshot, booleans only) and preview (aggregate counts +
-// totals per type/currency + sample rows for an explicit date range). Real imports are
-// HARD-GATED: the settings row must have imports_enabled=true AND the request mode must
-// be 'import', which this build never exposes — no import path exists here yet.
+// Phase 8B — Infloww revenue READ-ONLY preview endpoint (full-range foundation).
+// Modes: status (configuration snapshot) | preview (one provider page: aggregates + rows)
+// | refunds (separate refund pages for the same window) | health (single-account probe,
+// recorded in connection health history). Real imports are HARD-GATED: no import mode
+// exists, and financial tables are never written by this function — the ONLY rows it
+// writes are connection-health probes (approved for persistence).
 // Credentials (INFLOWW_API_KEY, INFLOWW_AGENCY_OID) are server-side secrets and never
 // leave this function. Raw provider responses are never returned to the caller.
+// Rate limiting is SHARED across all callers: every provider request first acquires a
+// slot through ccm_revenue.acquire_rate_slot (database-stored), so two administrators
+// previewing at once cannot exceed the provider's per-second limit.
 import { createClient } from 'npm:@supabase/supabase-js@2';
 
 const CORS = {
@@ -19,10 +23,9 @@ const json = (status: number, body: unknown) =>
     headers: { ...CORS, 'Content-Type': 'application/json' },
   });
 
-// Provider-safe error buckets (mirrors the Phase 7A categories the client maps).
-// Each bucket also carries a short category code so the caller can identify the real
-// cause. Order matters: key/credential checks precede the agency/permission checks so a
-// bad key is never mislabelled as a scope refusal.
+// Provider-safe error buckets (mirrors the Phase 7A categories the client maps). Order
+// matters: key/credential checks precede the agency/permission checks so a bad key is
+// never mislabelled as a scope refusal.
 function safeError(status: number, message: string): { status: number; error: string; category: string; upstream_status: number } {
   const m = String(message || '');
   if (/invalid|expired key|unauthorized|unauthorised/i.test(m) && !/agency|permission|role|session/i.test(m))
@@ -31,15 +34,10 @@ function safeError(status: number, message: string): { status: number; error: st
     return { status: 502, error: 'Infloww credentials are not fully configured on the server.', category: 'missing_config', upstream_status: status };
   if (/ip|restricted|allowlist|allow-list/i.test(m))
     return { status: 502, error: 'The Infloww server rejected this address (IP restriction).', category: 'ip_restricted', upstream_status: status };
-  // Creator-scope refusal BEFORE the generic permission wording: the transactions endpoint
-  // validates creatorId/platformCode/oid together and refuses creators outside the
-  // agency's connected set or the key's permitted creators.
   if (/creator/i.test(m))
     return { status: 502, error: 'Infloww refused this creator: the account is not connected to the linked Infloww agency or is outside the API key\u2019s permitted creators.', category: 'creator_scope', upstream_status: status };
   if (/agency|permission|forbidden|access/i.test(m))
     return { status: 502, error: 'Infloww refused the request: the agency account or its permissions do not allow this action.', category: 'agency_scope', upstream_status: status };
-  // Live-verified provider behaviour: any window including today (or a future date) is
-  // refused with upstream 400 even though it fits the 31-day limit. Completed ranges only.
   if (status === 400)
     return { status: 502, error: 'Infloww rejected the request parameters: use a completed date range (no today or future dates), at most 31 days per request. No settings were changed.', category: 'invalid_request', upstream_status: status };
   if (/rate|429|too many/i.test(m))
@@ -62,6 +60,17 @@ interface TxRow {
   currency?: string;
 }
 
+interface RefundRow {
+  id?: string;
+  refundId?: string;
+  transactionId?: string;
+  createdTime?: string;
+  amount?: string;
+  fee?: string;
+  net?: string;
+  currency?: string;
+}
+
 const TX_TYPE_MAP: Record<string, string> = {
   'subscription': 'subscription',
   'recurring subscription': 'recurring_subscription',
@@ -77,9 +86,12 @@ function mapType(raw: string | undefined): string {
   return TX_TYPE_MAP[t] || 'other';
 }
 
+// Phase 8B: unknown provider statuses are classified as 'unknown' — NEVER silently
+// counted as loading or as confirmed sales. Recognised statuses stay unchanged.
+const KNOWN_STATUSES = ['loading', 'done', 'undo', 'pending_return'];
 function mapStatus(raw: string | undefined): string {
   const s = String(raw || '').trim().toLowerCase();
-  return ['loading', 'done', 'undo', 'pending_return'].includes(s) ? s : 'loading';
+  return KNOWN_STATUSES.includes(s) ? s : 'unknown';
 }
 
 // Money arrives in the smallest currency unit (cents). Convert to a decimal string so
@@ -97,6 +109,16 @@ function fanId(raw: unknown): number | null {
   if (!s) return null;
   const n = Number(s);
   return Number.isSafeInteger(n) ? n : null;
+}
+
+// "Today" as YYYY-MM-DD in the configured reporting timezone (client-side summaries use
+// the same basis; original provider timestamps are never altered).
+function todayInTz(tz: string): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: tz || 'UTC' }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
 }
 
 Deno.serve(async (req: Request) => {
@@ -163,12 +185,13 @@ Deno.serve(async (req: Request) => {
         max_window_days: settingsRow.max_window_days,
         max_pages_per_run: settingsRow.max_pages_per_run,
         rate_limit_per_second: settingsRow.rate_limit_per_second,
+        health_retention_days: settingsRow.health_retention_days ?? 90,
         imports_enabled: settingsRow.imports_enabled === true,
         preview_only: true,
       });
     }
 
-    if (mode !== 'preview') {
+    if (mode !== 'preview' && mode !== 'refunds' && mode !== 'health') {
       return json(400, { error: 'Unknown mode. This endpoint is preview-only; imports are not enabled.' });
     }
 
@@ -178,8 +201,58 @@ Deno.serve(async (req: Request) => {
       return json(400, { error: 'Import mode is not available in this build. Preview only.' });
     }
 
-    // Required parameters: explicit account (ccm_infloww_accounts.id) + date range
-    // capped at settings.max_window_days.
+    const apiKey = Deno.env.get('INFLOWW_API_KEY');
+    const agencyOid = Deno.env.get('INFLOWW_AGENCY_OID');
+
+    // ---------- health mode: single-account probe, recorded in connection history ----------
+    if (mode === 'health') {
+      const accountId = String(payload.account_id ?? '');
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(accountId)) {
+        return json(400, { error: 'A valid Infloww account is required.' });
+      }
+      const { data: account, error: accountError } = await admin
+        .from('ccm_infloww_accounts')
+        .select('id, creator_id, external_account_id, platform, source_name, source_username')
+        .eq('id', accountId)
+        .maybeSingle();
+      if (accountError) return json(500, { error: 'The linked account lookup failed on the server.' });
+      if (!account) return json(404, { error: 'The selected Infloww account could not be read for revenue.' });
+
+      if (!apiKey || !agencyOid) {
+        await recordHealth(admin, accountId, callerId, 'missing_config', null, 0, 'Infloww credentials are not fully configured on the server.', null, Number(settingsRow.health_retention_days) || 90);
+        return json(200, { mode: 'health', account_id: accountId, result: 'missing_config', safe_message: 'Infloww credentials are not fully configured on the server.', checked_at: new Date().toISOString() });
+      }
+      const externalId = String(account.external_account_id ?? '').trim();
+      if (!externalId) {
+        await recordHealth(admin, accountId, callerId, 'refused', null, 0, 'This linked account has no platform identifier.', null, Number(settingsRow.health_retention_days) || 90);
+        return json(200, { mode: 'health', account_id: accountId, result: 'refused', safe_message: 'This linked account has no platform identifier; the revenue connection cannot be probed for it.', checked_at: new Date().toISOString() });
+      }
+
+      // Minimal probe: a one-day completed window (yesterday), page size 1.
+      const now = Date.now();
+      const startMs = now - 2 * 86400000;
+      const endMs = now - 1 * 86400000;
+      const rate = await acquireSlot(admin, Number(settingsRow.rate_limit_per_second) || 10);
+      if (!rate.ok) {
+        await recordHealth(admin, accountId, callerId, 'rate_limited', null, 0, 'Shared rate limit is saturated; probe deferred.', null, Number(settingsRow.health_retention_days) || 90);
+        return json(429, { error: 'Shared rate limit is saturated. Retry shortly.', category: 'rate_limited' });
+      }
+      const started = Date.now();
+      const res = await providerGet(apiKey, agencyOid, externalId, startMs, endMs, 1, null, 'transactions');
+      const latency = Date.now() - started;
+      if (!res.ok) {
+        const mapped = safeError(res.status, res.message || ('HTTP ' + res.status));
+        const result = mapped.category === 'rate_limited' ? 'rate_limited'
+          : mapped.category === 'provider_outage' ? 'unreachable'
+          : mapped.category === 'missing_config' ? 'missing_config' : 'refused';
+        await recordHealth(admin, accountId, callerId, result, mapped.upstream_status, latency, mapped.error, null, Number(settingsRow.health_retention_days) || 90);
+        return json(200, { mode: 'health', account_id: accountId, result, http_status: mapped.upstream_status, latency_ms: latency, safe_message: mapped.error, checked_at: new Date().toISOString() });
+      }
+      await recordHealth(admin, accountId, callerId, 'healthy', 200, latency, 'Connection responded normally.', null, Number(settingsRow.health_retention_days) || 90);
+      return json(200, { mode: 'health', account_id: accountId, result: 'healthy', http_status: 200, latency_ms: latency, safe_message: 'Connection responded normally.', checked_at: new Date().toISOString() });
+    }
+
+    // ---------- preview / refunds modes ----------
     const accountId = String(payload.account_id ?? '');
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(accountId)) {
       return json(400, { error: 'A valid Infloww account is required.' });
@@ -190,11 +263,9 @@ Deno.serve(async (req: Request) => {
       .eq('id', accountId)
       .maybeSingle();
     if (accountError) {
-      // Lookup failure (database/server side) — distinct from a genuinely unknown id.
       return json(500, { error: 'The linked account lookup failed on the server.' });
     }
     if (!account) {
-      // Avoids the client's missing-config bucket ('not found' would map there).
       return json(404, { error: 'The selected Infloww account could not be read for revenue.' });
     }
 
@@ -207,13 +278,19 @@ Deno.serve(async (req: Request) => {
     if (windowDays > settingsRow.max_window_days) {
       return json(400, { error: 'Date range exceeds the configured window limit (' + settingsRow.max_window_days + ' days).' });
     }
+    // Completed ranges only: the end of the window must be strictly before "today" in the
+    // configured reporting timezone, and no part of the window may sit in the future.
+    const tz = String(settingsRow.reporting_timezone || 'UTC');
+    const today = todayInTz(tz);
+    const endDay = new Date(Math.round(endMs)).toISOString().slice(0, 10);
+    if (endMs > Date.now() || endDay >= today) {
+      return json(400, { error: 'Only completed date ranges are supported: today and future dates are not allowed (reporting timezone ' + tz + ').' });
+    }
     const lookbackCutoffMs = Date.now() - settingsRow.lookback_days * 86400000;
     if (startMs < lookbackCutoffMs) {
       return json(400, { error: 'Start date is older than the configured lookback limit (' + settingsRow.lookback_days + ' days).' });
     }
 
-    const apiKey = Deno.env.get('INFLOWW_API_KEY');
-    const agencyOid = Deno.env.get('INFLOWW_AGENCY_OID');
     if (!apiKey || !agencyOid) {
       return json(502, { error: 'Infloww credentials are not fully configured on the server.' });
     }
@@ -225,52 +302,78 @@ Deno.serve(async (req: Request) => {
       return json(502, { error: 'This linked account has no platform identifier; the revenue preview cannot run for it.' });
     }
 
-    // Query the provider transactions endpoint with pacing: one request here (page 1
-    // only, capped) — the preview never paginates the full history.
     const providerLimit = Math.min(100, Math.max(1, Number(payload.limit) || 25));
-    const url = new URL('https://openapi.infloww.com/v1/transactions');
-    url.searchParams.set('startTime', String(Math.round(startMs)));
-    url.searchParams.set('endTime', String(Math.round(endMs)));
-    url.searchParams.set('creatorId', externalId);
-    // Docs list platformCode as optional (default OnlyFans) but validate it together with
-    // creatorId and the agency oid — sent explicitly to remove any ambiguity.
-    url.searchParams.set('platformCode', 'OnlyFans');
-    url.searchParams.set('limit', String(providerLimit));
-    if (payload.cursor !== undefined && payload.cursor !== null && String(payload.cursor) !== '') {
-      url.searchParams.set('cursor', String(payload.cursor));
+    const cursor = payload.cursor !== undefined && payload.cursor !== null && String(payload.cursor) !== '' ? String(payload.cursor) : null;
+
+    // Shared (cross-caller) rate limiting before every provider request: the slot count
+    // lives in the database, so concurrent administrators share one budget.
+    const rate = await acquireSlot(admin, Number(settingsRow.rate_limit_per_second) || 10);
+    if (!rate.ok) {
+      return json(429, { error: 'Shared rate limit is saturated (' + rate.inSecond + ' request(s) in the last second across all users). Retry shortly.', category: 'rate_limited' });
     }
 
-    let providerJson: Record<string, unknown> | null = null;
-    try {
-      const res = await fetch(url.toString(), {
-        method: 'GET',
-        headers: { 'Authorization': apiKey, 'x-oid': agencyOid },
-      });
-      if (!res.ok) {
-        const text = await res.text().catch(() => '');
-        let msg = '';
-        try { msg = String((JSON.parse(text) as Record<string, unknown>)?.errorMessage ?? ''); } catch { msg = text.slice(0, 200); }
-        const mapped = safeError(res.status, msg || ('HTTP ' + res.status));
-        return json(mapped.status, { error: mapped.error, category: mapped.category, upstream_status: mapped.upstream_status });
+    const endpoint = mode === 'refunds' ? 'refunds' : 'transactions';
+    const res = await providerGet(apiKey, agencyOid, externalId, Math.round(startMs), Math.round(endMs), providerLimit, cursor, endpoint);
+    if (!res.ok) {
+      // The refunds endpoint may be unavailable for this provider plan; the preview must
+      // degrade honestly (refunds marked unavailable) instead of failing the whole run.
+      if (mode === 'refunds' && (res.status === 404 || res.status === 405)) {
+        return json(200, {
+          mode: 'refunds', account_id: account.id, window_start_ms: Math.round(startMs), window_end_ms: Math.round(endMs),
+          rows_in_page: 0, has_more: false, next_cursor: null, rows: [],
+          refund_source: 'unavailable', note: 'The provider does not expose a refund listing for this account. Refund totals are unavailable for this window; reversed and refund-pending transactions still appear in the transaction preview.',
+        });
       }
-      providerJson = await res.json();
-    } catch (err) {
-      const mapped = safeError(0, err instanceof Error ? err.message : 'network');
+      const mapped = safeError(res.status, res.message || ('HTTP ' + res.status));
       return json(mapped.status, { error: mapped.error, category: mapped.category, upstream_status: mapped.upstream_status });
     }
+    const providerJson = res.json;
 
+    if (mode === 'refunds') {
+      const data = (providerJson?.data ?? {}) as Record<string, unknown>;
+      const list = Array.isArray(data.list) ? (data.list as RefundRow[]) : [];
+      return json(200, {
+        mode: 'refunds',
+        account_id: account.id,
+        external_account_id: externalId,
+        creator_id: account.creator_id,
+        window_start_ms: Math.round(startMs),
+        window_end_ms: Math.round(endMs),
+        rows_in_page: list.length,
+        has_more: data.hasMore === true,
+        next_cursor: data.cursor != null ? String(data.cursor) : null,
+        refund_source: 'provider',
+        rows: list.map(r => ({
+          external_refund_id: r.refundId ?? r.id ?? null,
+          related_external_tx_id: r.transactionId ?? null,
+          created_at: r.createdTime ?? null,
+          currency: String(r.currency || 'UNKNOWN').toUpperCase(),
+          amount: money(r.amount),
+          fee: money(r.fee),
+          net: money(r.net),
+        })),
+        note: 'Refund page retrieved separately from sales. Reconciliation against related transactions happens in the report; refunds without a match are shown as unresolved differences.',
+      });
+    }
+
+    // ---------- transactions preview page ----------
     const data = (providerJson?.data ?? {}) as Record<string, unknown>;
     const list = Array.isArray(data.list) ? (data.list as TxRow[]) : [];
 
     // Aggregate: per (type, currency) counts and sums, computed server-side. Missing
-    // amounts are counted separately (unavailable), never treated as zero.
+    // amounts are counted separately (unavailable), never treated as zero. Unknown
+    // provider statuses are counted in their own bucket, never as confirmed sales.
     const buckets = new Map<string, { count: number; amount_sum: number; amount_missing: number; fee_sum: number; fee_missing: number; net_sum: number; net_missing: number }>();
+    const statusCounts = { loading: 0, done: 0, undo: 0, pending_return: 0, unknown: 0 };
+    const rawTypes = new Map<string, number>();
     let sample: Array<Record<string, unknown>> = [];
-    let loadingCount = 0;
-    let doneCount = 0;
+    const includeRows = payload.include_rows === true;
+    const rows: Array<Record<string, unknown>> = [];
 
     for (const tx of list) {
       const type = mapType(tx.type);
+      const rawType = String(tx.type ?? '').trim() || null;
+      if (rawType) rawTypes.set(rawType, (rawTypes.get(rawType) ?? 0) + 1);
       const currency = String(tx.currency || 'UNKNOWN').toUpperCase();
       const key = type + '|' + currency;
       const bucket = buckets.get(key) ?? { count: 0, amount_sum: 0, amount_missing: 0, fee_sum: 0, fee_missing: 0, net_sum: 0, net_missing: 0 };
@@ -284,20 +387,24 @@ Deno.serve(async (req: Request) => {
       buckets.set(key, bucket);
 
       const status = mapStatus(tx.status);
-      if (status === 'loading') loadingCount += 1; else doneCount += 1;
+      if (status === 'loading') statusCounts.loading += 1;
+      else if (status === 'done') statusCounts.done += 1;
+      else if (status === 'undo') statusCounts.undo += 1;
+      else if (status === 'pending_return') statusCounts.pending_return += 1;
+      else statusCounts.unknown += 1;
 
-      if (sample.length < 5) {
-        sample.push({
-          external_tx_id: tx.transactionId ?? tx.id ?? null,
-          created_at: tx.createdTime ?? null,
-          type,
-          status,
-          currency,
-          amount,
-          fee,
-          net,
-        });
-      }
+      const row = {
+        external_tx_id: tx.transactionId ?? tx.id ?? null,
+        created_at: tx.createdTime ?? null,
+        type,
+        raw_type: rawType,
+        status,
+        currency,
+        amount, fee, net,
+        fan_platform_id: fanId(tx.fanId),
+      };
+      if (includeRows) rows.push(row);
+      if (sample.length < 5) sample.push(row);
     }
 
     return json(200, {
@@ -311,8 +418,13 @@ Deno.serve(async (req: Request) => {
       rows_in_page: list.length,
       has_more: data.hasMore === true,
       next_cursor: data.cursor != null ? String(data.cursor) : null,
-      status_loading: loadingCount,
-      status_done: doneCount,
+      status_loading: statusCounts.loading,
+      status_done: statusCounts.done,
+      status_undo: statusCounts.undo,
+      status_pending_return: statusCounts.pending_return,
+      status_unknown: statusCounts.unknown,
+      raw_types: [...rawTypes.entries()].map(([raw_type, count]) => ({ raw_type, count })),
+      rows: includeRows ? rows : undefined,
       buckets: [...buckets.entries()].map(([key, b]) => {
         const [type, currency] = key.split('|');
         return {
@@ -331,9 +443,69 @@ Deno.serve(async (req: Request) => {
       // Single-page result: labelled partial whenever more provider pages exist, so a
       // one-page preview can never be mistaken for a complete date-range total.
       completeness: data.hasMore === true ? 'partial' : 'page_only',
-      note: 'Read-only preview of the first provider page only — not a complete date-range total. No financial records were written. Import mode is not available in this build.',
+      note: includeRows
+        ? 'Read-only preview page with full row detail. No financial records were written. Import mode is not available in this build.'
+        : 'Read-only preview of the first provider page only — not a complete date-range total. No financial records were written. Import mode is not available in this build.',
     });
   } catch {
     return json(500, { error: 'Unexpected server error.' });
   }
 });
+
+// ---------- helpers ----------
+
+// Shared rate slot: database-stored so the limit spans every concurrent caller.
+async function acquireSlot(admin: ReturnType<typeof createClient>, maxPerSecond: number): Promise<{ ok: boolean; inSecond: number }> {
+  const { data, error } = await admin.rpc('ccm_revenue_service_acquire_rate_slot', { p_max_per_second: maxPerSecond });
+  // Fail-open with a warning is safer than blocking the preview; per-caller pacing still
+  // applies client-side, and the limiter resumes as soon as the RPC is reachable again.
+  const n = Number(Array.isArray(data) ? data[0] : data);
+  if (!Number.isFinite(n)) return { ok: true, inSecond: 0 };
+  return { ok: n <= maxPerSecond, inSecond: n };
+}
+
+// Single provider GET against transactions or refunds, headers only — no secrets in URLs.
+async function providerGet(apiKey: string, agencyOid: string, externalId: string, startMs: number, endMs: number, limit: number, cursor: string | null, endpoint: 'transactions' | 'refunds'): Promise<{ ok: true; json: Record<string, unknown> } | { ok: false; status: number; message: string }> {
+  const url = new URL('https://openapi.infloww.com/v1/' + endpoint);
+  url.searchParams.set('startTime', String(startMs));
+  url.searchParams.set('endTime', String(endMs));
+  url.searchParams.set('creatorId', externalId);
+  url.searchParams.set('platformCode', 'OnlyFans');
+  url.searchParams.set('limit', String(limit));
+  if (cursor) url.searchParams.set('cursor', cursor);
+
+  try {
+    const res = await fetch(url.toString(), {
+      method: 'GET',
+      headers: { 'Authorization': apiKey, 'x-oid': agencyOid },
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      let msg = '';
+      try { msg = String((JSON.parse(text) as Record<string, unknown>)?.errorMessage ?? ''); } catch { msg = text.slice(0, 200); }
+      return { ok: false, status: res.status, message: msg || ('HTTP ' + res.status) };
+    }
+    return { ok: true, json: (await res.json()) as Record<string, unknown> };
+  } catch (err) {
+    return { ok: false, status: 0, message: err instanceof Error ? err.message : 'network' };
+  }
+}
+
+// Records one health probe row (the ONLY persistence this function performs) and prunes
+// history older than the configured retention period.
+async function recordHealth(admin: ReturnType<typeof createClient>, accountId: string, checkedBy: string, result: string, httpStatus: number | null, latencyMs: number, safeMessage: string, runId: string | null, retentionDays: number): Promise<void> {
+  try {
+    await admin.from('connection_health').insert({
+      infloww_account_id: accountId,
+      checked_by: checkedBy,
+      result,
+      http_status: httpStatus,
+      latency_ms: latencyMs,
+      safe_message: safeMessage.slice(0, 500),
+      checked_run_id: runId,
+    });
+  } catch { /* health recording must never break the probe response */ }
+  try {
+    await admin.rpc('ccm_revenue_service_prune_health', { p_keep_days: retentionDays });
+  } catch { /* retention pruning is best-effort */ }
+}

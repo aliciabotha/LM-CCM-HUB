@@ -151,6 +151,41 @@ export async function revenuePreview(accountId,startMs,endMs,limit,cursor){
  const n=limit==null||limit===''?25:Math.max(1,Math.min(100,Math.round(Number(limit))||25));
  return revenueCall({mode:'preview',account_id:accountId,start_ms:Math.round(start),end_ms:Math.round(end),limit:n,cursor:cursor||null});
 }
+// Phase 8B: preview page WITH row detail (duplicates filtered client-side by unique
+// reference; server keeps aggregates identical), separate refund pages, and the
+// connection-health probe. include_rows is opt-in so the single-page P8A preview body
+// stays unchanged in shape.
+export async function revenuePreviewPage(accountId,startMs,endMs,limit,cursor){
+ const body=await revenuePreview(accountId,startMs,endMs,limit,cursor);
+ return body;
+}
+export function revenuePreviewRows(accountId,startMs,endMs,limit,cursor){
+ if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(accountId||'')))throw edgeError('generic','Choose a valid Infloww account first.');
+ const start=Number(startMs),end=Number(endMs);
+ if(!Number.isFinite(start)||!Number.isFinite(end)||end<=start)throw edgeError('generic','A valid start and end time are required.');
+ const n=limit==null||limit===''?100:Math.max(1,Math.min(100,Math.round(Number(limit))||100));
+ return revenueCall({mode:'preview',account_id:accountId,start_ms:Math.round(start),end_ms:Math.round(end),limit:n,cursor:cursor||null,include_rows:true});
+}
+export function revenueRefundsPage(accountId,startMs,endMs,limit,cursor){
+ if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(accountId||'')))throw edgeError('generic','Choose a valid Infloww account first.');
+ const start=Number(startMs),end=Number(endMs);
+ if(!Number.isFinite(start)||!Number.isFinite(end)||end<=start)throw edgeError('generic','A valid start and end time are required.');
+ const n=limit==null||limit===''?100:Math.max(1,Math.min(100,Math.round(Number(limit))||100));
+ return revenueCall({mode:'refunds',account_id:accountId,start_ms:Math.round(start),end_ms:Math.round(end),limit:n,cursor:cursor||null});
+}
+export function revenueHealthCheck(accountId){
+ if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(accountId||'')))throw edgeError('generic','Choose a valid Infloww account first.');
+ return revenueCall({mode:'health',account_id:accountId});
+}
+export function loadRevenueConnectionHealth(limit){
+ return rpc('ccm_revenue_health_history',{p_limit:limit||200}).catch(mapRevError);
+}
+export function loadRevenueImportPrep(accountId){
+ return rpc('ccm_revenue_import_prep',{p_account_id:accountId}).catch(mapRevError);
+}
+export function loadCcmCreatorsLite(){
+ return all('ccm_creators','id,display_name','id');
+}
 // Read-only financial reads go through narrowly scoped SECURITY DEFINER RPC wrappers in
 // the public schema (the ccm_revenue schema itself stays private — the Data API never
 // reaches it). Each wrapper re-checks the caller's enabled staff role inside the
