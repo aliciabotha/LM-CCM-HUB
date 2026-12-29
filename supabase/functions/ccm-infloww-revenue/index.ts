@@ -125,16 +125,19 @@ Deno.serve(async (req: Request) => {
     }
 
     const mode = String(payload.mode ?? 'status');
-    const settingsId = 'global';
 
-    // Read settings through the raw table (service role bypasses RLS but not grants —
-    // service_role holds schema USAGE plus SELECT on this table since migration 007).
-    const { data: settingsRow, error: settingsError } = await admin
-      .schema('ccm_revenue')
-      .from('settings')
-      .select('reporting_timezone,sync_interval_minutes,lookback_days,max_window_days,max_pages_per_run,rate_limit_per_second,imports_enabled')
-      .eq('id', settingsId)
-      .maybeSingle();
+    // Settings are read exclusively through the public ccm_revenue_settings RPC wrapper,
+    // called with the VERIFIED CALLER'S OWN session (never the service role). The
+    // ccm_revenue schema stays private: it is not exposed through PostgREST, and the
+    // wrapper re-checks enabled-admin status inside the database on every call.
+    const caller = createClient(
+      Deno.env.get('SUPABASE_URL')!,
+      Deno.env.get('SUPABASE_ANON_KEY')!,
+      { global: { headers: { Authorization: 'Bearer ' + jwt } } },
+    );
+    const { data: settingsData, error: settingsError } = await caller
+      .rpc('ccm_revenue_settings', { p_updated_since: null });
+    const settingsRow = Array.isArray(settingsData) ? settingsData[0] : settingsData;
     if (settingsError || !settingsRow) {
       return json(500, { error: 'Revenue settings could not be read.' });
     }
@@ -174,7 +177,11 @@ Deno.serve(async (req: Request) => {
       .select('id, creator_id, external_account_id, platform, source_name, source_username')
       .eq('id', accountId)
       .maybeSingle();
-    if (accountError || !account) {
+    if (accountError) {
+      // Lookup failure (database/server side) — distinct from a genuinely unknown id.
+      return json(500, { error: 'The linked account lookup failed on the server.' });
+    }
+    if (!account) {
       // Avoids the client's missing-config bucket ('not found' would map there).
       return json(404, { error: 'The selected Infloww account could not be read for revenue.' });
     }
