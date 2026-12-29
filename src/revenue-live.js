@@ -137,17 +137,22 @@ export function createRevenueLive({render,toast:toastFn}){
  function paceMs(){const per=Number(state.settings&&state.settings.rate_limit_per_second)||10;return Math.max(150,Math.round(1000/Math.max(1,per)))}
 
  async function fetchAllPages(account,startMs,endMs,kind){
-  // Pages one provider endpoint until exhausted; dedupes by unique reference, detects
-  // non-advancing cursors, retries transient failures, honours cancellation.
+  // Pages one provider endpoint until exhausted or pagination becomes undeterminable.
+  // Transactions and refunds are tracked INDEPENDENTLY: each returns its own pages,
+  // unique rows, duplicates removed and pagination verdict. A page whose pagination
+  // state is 'indeterminate' (server could not verify the provider's more-flag or
+  // cursor) is ALWAYS partial with the server's reason — a full page is never silently
+  // declared complete, and no cursor is ever invented. Cursors stay opaque strings.
   const out=[];const seen=new Set();
-  let cursor=null,page=0,source=kind==='refunds'?'provider':null,note=null;
+  let cursor=null,page=0,source=kind==='refunds'?'provider':null,note=null,dupes=0,paginationState=null,moreField=null,cursorField=null;
   const maxPages=(state.settings&&state.settings.max_pages_per_run)||40;
+  const stop=res=>{res.dupes=dupes;res.paginationState=paginationState;res.moreField=moreField;res.cursorField=cursorField;return res};
   while(true){
-   if(state.full.cancelRequested)return {rows:out,complete:false,source,note:'Cancelled after '+page+' page(s).',pages:page};
-   if(page>=maxPages)return {rows:out,complete:false,source,note:'Page guard reached ('+maxPages+' pages).',pages:page};
+   if(state.full.cancelRequested)return stop({rows:out,complete:false,source,note:'Cancelled after '+page+' page(s).',pages:page});
+   if(page>=maxPages)return stop({rows:out,complete:false,source,note:'Page guard reached ('+maxPages+' pages).',pages:page});
    let body=null,attempts=0,lastErr=null;
    while(attempts<=2){
-    if(state.full.cancelRequested)return {rows:out,complete:false,source,note:'Cancelled after '+page+' page(s).',pages:page};
+    if(state.full.cancelRequested)return stop({rows:out,complete:false,source,note:'Cancelled after '+page+' page(s).',pages:page});
     try{
      await sleep(attempts===0?paceMs():1500*attempts);
      body=kind==='refunds'
@@ -164,20 +169,24 @@ export function createRevenueLive({render,toast:toastFn}){
    }
    if(lastErr)throw lastErr;
    if(!body||typeof body!=='object')throw new Error('The provider response could not be read.');
-   if(kind==='refunds'&&body.refund_source==='unavailable'){source='unavailable';note=body.note||'Refund listing is unavailable for this account.';return {rows:out,complete:true,source,note,pages:page}}
+   if(kind==='refunds'&&body.refund_source==='unavailable'){source='unavailable';note=body.note||'Refund listing is unavailable for this account.';return stop({rows:out,complete:true,source,note,pages:page})}
    const rows=Array.isArray(body.rows)?body.rows:[];
-   let fresh=0;
    for(const r of rows){
     const ref=String(kind==='refunds'?(r.external_refund_id||''):r.external_tx_id||'');
-    if(ref){if(seen.has(ref))continue;seen.add(ref)}
-    out.push(r);fresh++;
+    if(ref){if(seen.has(ref)){dupes++;continue}seen.add(ref)}
+    out.push(r);
    }
    page++;
+   paginationState=body.pagination_state==='indeterminate'?'indeterminate':'determined';
+   moreField=body.more_field||null;cursorField=body.cursor_field||null;
+   if(body.pagination_state==='indeterminate'){
+    return stop({rows:out,complete:false,source,note:body.pagination_reason||'Pagination could not be determined from the provider response. Rows up to this point are shown; the result is marked partial.',pages:page});
+   }
    const nextCursor=body.next_cursor||null;
    const stuck=body.has_more===true&&nextCursor!==null&&nextCursor===cursor;
-   if(stuck)return {rows:out,complete:false,source,note:'Pagination stopped advancing safely (repeated cursor). Rows up to this point are shown; the rest of the window is marked partial.',pages:page};
-   if(body.has_more===true&&!nextCursor)return {rows:out,complete:false,source,note:'The provider reported more pages without a cursor to continue. Rows up to this point are shown.',pages:page};
-   if(body.has_more!==true)return {rows:out,complete:true,source,note,pages:page};
+   if(stuck)return stop({rows:out,complete:false,source,note:'Pagination stopped advancing safely (repeated cursor). Rows up to this point are shown; the rest of the window is marked partial.',pages:page});
+   if(body.has_more===true&&!nextCursor)return stop({rows:out,complete:false,source,note:'The provider reported more pages without a cursor to continue. Rows up to this point are shown.',pages:page});
+   if(body.has_more!==true)return stop({rows:out,complete:true,source,note,pages:page});
    cursor=nextCursor;
   }
  }
@@ -189,7 +198,7 @@ export function createRevenueLive({render,toast:toastFn}){
   const perCur=new Map();
   const bucket=cur=>{
    const c=String(cur||'UNKNOWN').toUpperCase();
-   if(!perCur.has(c))perCur.set(c,{confirmed:{count:0,sum:0,missing:0},provisional:{count:0,sum:0,missing:0},reversed:{count:0,sum:0},pending_return:{count:0,sum:0},unknown:{count:0,sum:0},refunds:{count:0,sum:0,missing:0},refunds_matched_confirmed:0,refunds_matched_reversed:0,unresolved:{count:0,sum:0,missing:0}});
+   if(!perCur.has(c))perCur.set(c,{confirmed:{count:0,sum:0,missing:0},provisional:{count:0,sum:0,missing:0},reversed:{count:0,sum:0},pending_return:{count:0,sum:0},unknown:{count:0,sum:0},fees:{count:0,sum:0,missing:0},refunds:{count:0,sum:0,missing:0},refunds_matched_confirmed:0,refunds_matched_reversed:0,unresolved:{count:0,sum:0,missing:0}});
    return perCur.get(c);
   };
   const add=(b,k,amount)=>{b[k].count++;if(amount===null||amount===undefined)b[k].missing++;else b[k].sum+=Number(amount)};
@@ -201,6 +210,9 @@ export function createRevenueLive({render,toast:toastFn}){
    else if(r.status==='undo')add(b,'reversed',amt);
    else if(r.status==='pending_return')add(b,'pending_return',amt);
    else add(b,'unknown',amt);
+   // Platform fees are summed from FINALISED transactions only — loading amounts can
+   // still change and are never treated as settled fees.
+   if(r.status==='done'){const f=r.fee===undefined||r.fee===null?null:Number(r.fee);b.fees.count++;if(f===null)b.fees.missing++;else b.fees.sum+=f}
   }
   const unresolved=[];
   for(const r of refundRows){
@@ -217,7 +229,7 @@ export function createRevenueLive({render,toast:toastFn}){
   }
   const out=[...perCur.entries()].map(([currency,b])=>{
    const net=b.confirmed.sum-b.refunds.sum;
-   return {currency,confirmed:b.confirmed,provisional:b.provisional,reversed:b.reversed,pending_return:b.pending_return,unknown:b.unknown,refunds:b.refunds,refunds_matched_confirmed:b.refunds_matched_confirmed,refunds_matched_reversed:b.refunds_matched_reversed,unresolved:b.unresolved,net_after_refunds:b.refunds.missing>0?null:net};
+   return {currency,confirmed:b.confirmed,provisional:b.provisional,reversed:b.reversed,pending_return:b.pending_return,unknown:b.unknown,fees:b.fees,refunds:b.refunds,refunds_matched_confirmed:b.refunds_matched_confirmed,refunds_matched_reversed:b.refunds_matched_reversed,unresolved:b.unresolved,net_after_refunds:b.refunds.missing>0?null:net};
   }).sort((a,b)=>a.currency.localeCompare(b.currency));
   return {perCurrency:out,unresolved};
  }
@@ -262,7 +274,7 @@ export function createRevenueLive({render,toast:toastFn}){
   const maxDays=(state.settings&&state.settings.max_window_days)||31;
   if((endMs-startMs)/86400000>maxDays){toast('The date range exceeds the configured window limit ('+maxDays+' days).');return}
   state.fullBusy=true;
-  state.full={running:true,cancelRequested:false,accounts:accounts.map(a=>({id:a.id,label:a.source_name||a.source_username||a.id,accountType:a.account_type||'',creator_id:a.creator_id,status:'pending',pages:0,tx:0,refunds:0,error:null,rows:[],refundRows:[]})),startedAt:Date.now(),finishedAt:null};
+  state.full={running:true,cancelRequested:false,accounts:accounts.map(a=>({id:a.id,label:a.source_name||a.source_username||a.id,accountType:a.account_type||'',creator_id:a.creator_id,status:'pending',pages:0,dupes:0,refundPages:0,refundDupes:0,tx:0,refunds:0,error:null,rows:[],refundRows:[]})),startedAt:Date.now(),finishedAt:null};
   R();
   const tz=String(state.settings&&state.settings.reporting_timezone||'UTC');
   for(const acc of state.full.accounts){
@@ -270,7 +282,8 @@ export function createRevenueLive({render,toast:toastFn}){
    acc.status='running';R();
    try{
     const txRes=await fetchAllPages(acc,startMs,endMs,'transactions');
-    acc.rows=txRes.rows;acc.pages=txRes.pages;
+    acc.rows=txRes.rows;acc.pages=txRes.pages;acc.dupes=txRes.dupes||0;
+    acc.pagination={state:txRes.paginationState,moreField:txRes.moreField,cursorField:txRes.cursorField};
     if(state.full.cancelRequested&&!txRes.complete){acc.status='cancelled'}
     else if(!txRes.complete)acc.status='partial';
     else acc.status='tx_done';
@@ -279,6 +292,8 @@ export function createRevenueLive({render,toast:toastFn}){
     const rfRes=await fetchAllPages(acc,startMs,endMs,'refunds');
     acc.refundRows=rfRes.rows;
     acc.refundSource=rfRes.source;
+    acc.refundPages=rfRes.pages;acc.refundDupes=rfRes.dupes||0;
+    acc.refundPagination={state:rfRes.paginationState,moreField:rfRes.moreField,cursorField:rfRes.cursorField};
     if(!rfRes.complete&&acc.status!=='cancelled')acc.status='partial';
     if(rfRes.note)acc.refundNote=rfRes.note;
     acc.tx=acc.rows.length;acc.refunds=acc.refundRows.length;
@@ -391,6 +406,12 @@ export function createRevenueLive({render,toast:toastFn}){
   if(total===null)return missing>0?'<span class="badge amber">Unavailable — '+missing+' record(s) without amount</span>':'<span class="badge gray">No amount recorded</span>';
   return esc(Number(total).toLocaleString('en-US',{minimumFractionDigits:4}))+' '+esc(currency)+(missing?' <span class="badge amber">+'+missing+' missing</span>':'');
  }
+ // Pagination verdict badge per endpoint (transactions / refunds tracked separately).
+ function paginationBadge(p){
+  if(!p||!p.state)return '<span class="badge gray">—</span>';
+  if(p.state==='indeterminate')return '<span class="badge amber" title="Pagination could not be verified from the provider response — result marked partial">Partial — pagination unverified</span>';
+  return '<span class="badge green">Verified</span>'+(p.moreField?' <small class="muted">(' + esc(p.moreField)+(p.cursorField?'/'+esc(p.cursorField):'')+')</small>':'');
+ }
  function badgeFor(status){
   const cls=status==='completed'||status==='done'||status==='healthy'?'green':status==='failed'?'red':status==='running'||status==='partial'||status==='loading'?'amber':'gray';
   return '<span class="badge '+cls+'">'+esc(status)+'</span>';
@@ -471,11 +492,12 @@ export function createRevenueLive({render,toast:toastFn}){
   const prov=rec.perCurrency.reduce((s,c)=>s+c.provisional.sum,0);
   const refunds=rec.perCurrency.reduce((s,c)=>s+c.refunds.sum,0);
   const net=rec.perCurrency.reduce((s,c)=>s+(c.net_after_refunds===null?0:c.net_after_refunds),0);
-  const fees=rec.perCurrency.reduce((s,c)=>s+(c.confirmed.missing?0:0),0);
+  const fees=rec.perCurrency.reduce((s,c)=>s+c.fees.sum,0);
   const txCount=rec.perCurrency.reduce((s,c)=>s+c.confirmed.count+c.provisional.count,0);
   const mixed=rec.perCurrency.length>1?'<small>Currencies listed separately below — never summed.</small>':'';
   return '<div class="kpis">'+
    kpiCard('Confirmed revenue',esc(Number(gross).toFixed(2))+' '+esc(cur?cur.currency:''),'Finalised transactions only')+
+   kpiCard('Platform fees',esc(Number(fees).toFixed(2))+' '+esc(cur?cur.currency:''),'Fees on finalised transactions; missing fees counted separately')+
    kpiCard('Provisional revenue',esc(Number(prov).toFixed(2))+' '+esc(cur?cur.currency:''),'Still loading at the provider — can change','amber')+
    kpiCard('Refunds',esc(Number(refunds).toFixed(2))+' '+esc(cur?cur.currency:''),'Matched to confirmed transactions; reversed originals never deducted twice')+
    kpiCard('Net after refunds',esc(Number(net).toFixed(2))+' '+esc(cur?cur.currency:''),'Confirmed minus matched refunds')+
@@ -496,8 +518,13 @@ export function createRevenueLive({render,toast:toastFn}){
   h+='<div class="rv-cards">'+f.accounts.map(a=>{
    const cls=a.status==='done'?'green':a.status==='failed'||a.status==='expired'?'red':['running','partial','tx_done'].includes(a.status)?'amber':'gray';
    const statusLabel={pending:'Pending',running:'Running…',tx_done:'Transactions done',done:'Complete',partial:'Partial',cancelled:'Cancelled',failed:'Failed',skipped:'Skipped',expired:'Session expired'}[a.status]||a.status;
-   return '<details class="rv-acc-card'+(a.status==='failed'||a.status==='expired'?' rv-acc-fail':'')+'"><summary><span class="badge '+cls+'">'+esc(statusLabel)+'</span><strong>'+esc(a.label)+'</strong><small>'+esc(String(a.tx))+' transaction(s) · '+esc(String(a.refunds))+' refund(s) · '+esc(String(a.pages))+' page(s)</small></summary>'+
-    '<div>'+(a.refundNote?'<p class="muted">'+esc(a.refundNote)+'</p>':'')+
+   return '<details class="rv-acc-card'+(a.status==='failed'||a.status==='expired'?' rv-acc-fail':'')+'"><summary><span class="badge '+cls+'">'+esc(statusLabel)+'</span><strong>'+esc(a.label)+'</strong><small>'+esc(String(a.tx))+' transaction(s) · '+esc(String(a.refunds))+' refund(s) · '+esc(String(a.pages+ (a.refundPages||0)))+' page(s)</small></summary>'+
+    '<div>'+
+    '<div class="tablewrap"><table><thead><tr><th>Endpoint</th><th>Pages retrieved</th><th>Unique records</th><th>Duplicates removed</th><th>Pagination</th></tr></thead><tbody>'+
+     '<tr><td>Transactions</td><td>'+esc(String(a.pages))+'</td><td>'+esc(String(a.tx))+'</td><td>'+esc(String(a.dupes||0))+'</td><td>'+paginationBadge(a.pagination)+'</td></tr>'+
+     '<tr><td>Refunds</td><td>'+esc(String(a.refundPages||0))+'</td><td>'+esc(String(a.refunds))+'</td><td>'+esc(String(a.refundDupes||0))+'</td><td>'+paginationBadge(a.refundPagination)+'</td></tr>'+
+    '</tbody></table></div>'+
+    (a.refundNote?'<p class="muted">'+esc(a.refundNote)+'</p>':'')+
     (a.error?'<div class="note warning"><strong>Detail:</strong><p>'+esc(a.error)+'</p></div>':'')+
     (a.rows.length?'<div class="tablewrap"><table><thead><tr><th>Reference</th><th>Occurred</th><th>Type</th><th>Provider label</th><th>Status</th><th>Amount</th></tr></thead><tbody>'+
      a.rows.slice(0,50).map(r=>'<tr><td>'+esc(String(r.external_tx_id||'—'))+'</td><td>'+esc(fmt(r.created_at?Number(r.created_at)||r.created_at:null))+'</td><td>'+esc(TYPE_LABEL[r.type]||r.type)+'</td><td>'+esc(r.raw_type||'—')+'</td><td>'+esc(TX_STATUS_LABEL[r.status]||r.status)+'</td><td>'+(r.amount===null||r.amount===undefined?'<span class="badge gray">Unavailable</span>':esc(Number(r.amount).toFixed(4))+' '+esc(r.currency||''))+'</td></tr>').join('')+
@@ -510,8 +537,8 @@ export function createRevenueLive({render,toast:toastFn}){
    const rec=f.reconciliation;
    if(f.cancelled)h+='<div class="note warning"><strong>Preview cancelled — results are partial.</strong><p class="muted">Everything retrieved before cancellation is shown and labelled partial. Nothing was written.</p></div>';
    h+=fullPreviewKpis(rec);
-   h+='<h3>Reconciliation by currency</h3><div class="tablewrap"><table><thead><tr><th>Currency</th><th>Confirmed</th><th>Provisional</th><th>Reversed</th><th>Refund pending</th><th>Unknown</th><th>Refunds</th><th>Net after refunds</th><th>Unresolved</th></tr></thead><tbody>'+
-    rec.perCurrency.map(c=>'<tr><td>'+esc(c.currency)+'</td><td>'+money(c.confirmed.sum,c.currency,c.confirmed.missing)+' ('+c.confirmed.count+')</td><td>'+money(c.provisional.sum,c.currency,c.provisional.missing)+' ('+c.provisional.count+')</td><td>'+esc(String(c.reversed.count))+' reversal(s)</td><td>'+esc(String(c.pending_return.count))+' pending</td><td>'+esc(String(c.unknown.count))+'</td><td>'+money(c.refunds.sum,c.currency,c.refunds.missing)+' ('+c.refunds.count+')</td><td>'+money(c.net_after_refunds,c.currency,0)+'</td><td>'+(c.unresolved.count?'<span class="badge amber">'+c.unresolved.count+' difference(s): '+esc(Number(c.unresolved.sum).toFixed(4))+'</span>':'<span class="badge green">None</span>')+'</td></tr>').join('')+
+   h+='<h3>Reconciliation by currency</h3><div class="tablewrap"><table><thead><tr><th>Currency</th><th>Confirmed</th><th>Fees</th><th>Provisional</th><th>Reversed</th><th>Refund pending</th><th>Unknown</th><th>Refunds</th><th>Net after refunds</th><th>Unresolved</th></tr></thead><tbody>'+
+    rec.perCurrency.map(c=>'<tr><td>'+esc(c.currency)+'</td><td>'+money(c.confirmed.sum,c.currency,c.confirmed.missing)+' ('+c.confirmed.count+')</td><td>'+money(c.fees.sum,c.currency,c.fees.missing)+'</td><td>'+money(c.provisional.sum,c.currency,c.provisional.missing)+' ('+c.provisional.count+')</td><td>'+esc(String(c.reversed.count))+' reversal(s)</td><td>'+esc(String(c.pending_return.count))+' pending</td><td>'+esc(String(c.unknown.count))+'</td><td>'+money(c.refunds.sum,c.currency,c.refunds.missing)+' ('+c.refunds.count+')</td><td>'+money(c.net_after_refunds,c.currency,0)+'</td><td>'+(c.unresolved.count?'<span class="badge amber">'+c.unresolved.count+' difference(s): '+esc(Number(c.unresolved.sum).toFixed(4))+'</span>':'<span class="badge green">None</span>')+'</td></tr>').join('')+
     '</tbody></table></div>'+
     '<p class="muted">Refunds matched to a reversed transaction are never subtracted again. Reversed and refund-pending transactions are excluded from sales before any refund is applied. Differences that cannot be matched are shown separately, never absorbed.</p>';
    const topCurrency=rec.perCurrency[0]?rec.perCurrency[0].currency:'USD';
@@ -746,8 +773,8 @@ export function createRevenueLive({render,toast:toastFn}){
   const complete=statuses.length&&statuses.every(s=>s==='done');
   const anyBad=statuses.some(s=>['partial','cancelled','failed','expired'].includes(s));
   const coverage=complete?'<span class="badge green">Complete</span>':anyBad?'<span class="badge amber">Partial</span>':'<span class="badge amber">Provisional</span>';
-  return '<h3>Currency totals</h3><div class="tablewrap"><table><thead><tr><th>Currency</th><th>Confirmed</th><th>Provisional</th><th>Refunds</th><th>Net after refunds</th><th>Unresolved</th><th>Coverage</th></tr></thead><tbody>'+
-   rec.perCurrency.map(c=>'<tr><td>'+esc(c.currency)+'</td><td>'+money(c.confirmed.sum,c.currency,c.confirmed.missing)+'</td><td>'+money(c.provisional.sum,c.currency,c.provisional.missing)+'</td><td>'+money(c.refunds.sum,c.currency,c.refunds.missing)+'</td><td>'+money(c.net_after_refunds,c.currency,0)+'</td><td>'+(c.unresolved.count?'<span class="badge amber">'+c.unresolved.count+' difference(s)</span>':'<span class="badge green">None</span>')+'</td><td>'+coverage+'</td></tr>').join('')+
+  return '<h3>Currency totals</h3><div class="tablewrap"><table><thead><tr><th>Currency</th><th>Confirmed</th><th>Fees</th><th>Provisional</th><th>Refunds</th><th>Net after refunds</th><th>Unresolved</th><th>Coverage</th></tr></thead><tbody>'+
+   rec.perCurrency.map(c=>'<tr><td>'+esc(c.currency)+'</td><td>'+money(c.confirmed.sum,c.currency,c.confirmed.missing)+'</td><td>'+money(c.fees.sum,c.currency,c.fees.missing)+'</td><td>'+money(c.provisional.sum,c.currency,c.provisional.missing)+'</td><td>'+money(c.refunds.sum,c.currency,c.refunds.missing)+'</td><td>'+money(c.net_after_refunds,c.currency,0)+'</td><td>'+(c.unresolved.count?'<span class="badge amber">'+c.unresolved.count+' difference(s)</span>':'<span class="badge green">None</span>')+'</td><td>'+coverage+'</td></tr>').join('')+
    '</tbody></table></div>';
  }
  function syncHistoryView(){

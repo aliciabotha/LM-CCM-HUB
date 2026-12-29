@@ -10,6 +10,7 @@
 // slot through ccm_revenue.acquire_rate_slot (database-stored), so two administrators
 // previewing at once cannot exceed the provider's per-second limit.
 import { createClient } from 'npm:@supabase/supabase-js@2';
+import { extractList, parsePagination, describeStructure } from './pagination.js';
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -60,15 +61,11 @@ interface TxRow {
   currency?: string;
 }
 
-interface RefundRow {
-  id?: string;
-  refundId?: string;
-  transactionId?: string;
-  createdTime?: string;
-  amount?: string;
-  fee?: string;
-  net?: string;
-  currency?: string;
+// Reads the first defined value among candidate field names — used to accept the
+// provider's ACTUAL refund field names (verified via diag) with tolerant fallbacks.
+function val(rec: Record<string, unknown>, fields: string[]): unknown {
+  for (const f of fields) if (rec && Object.prototype.hasOwnProperty.call(rec, f) && rec[f] !== undefined && rec[f] !== null) return rec[f];
+  return undefined;
 }
 
 const TX_TYPE_MAP: Record<string, string> = {
@@ -191,6 +188,46 @@ Deno.serve(async (req: Request) => {
       });
     }
 
+    const apiKey = Deno.env.get('INFLOWW_API_KEY');
+    const agencyOid = Deno.env.get('INFLOWW_AGENCY_OID');
+
+    // diag: reports the OBSERVED provider response structure (field NAMES only, no
+    // values, no payloads) so pagination handling is based on facts, never assumptions.
+    if (mode === 'diag') {
+      const diagAccount = String(payload.account_id ?? '');
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(diagAccount)) {
+        return json(400, { error: 'A valid Infloww account is required.' });
+      }
+      const diagEndpoint = payload.endpoint === 'refunds' ? 'refunds' : 'transactions';
+      if (!apiKey || !agencyOid) {
+        return json(502, { error: 'Infloww credentials are not fully configured on the server.' });
+      }
+      const { data: diagAccountRow, error: diagAccountError } = await admin
+        .from('ccm_infloww_accounts')
+        .select('id, external_account_id')
+        .eq('id', diagAccount)
+        .maybeSingle();
+      if (diagAccountError) return json(500, { error: 'The linked account lookup failed on the server.' });
+      if (!diagAccountRow) return json(404, { error: 'The selected Infloww account could not be read for revenue.' });
+      const diagExternal = String(diagAccountRow.external_account_id ?? '').trim();
+      if (!diagExternal) return json(502, { error: 'This linked account has no platform identifier.' });
+      const diagEnd = Date.now() - 86400000;
+      const diagStart = diagEnd - 7 * 86400000;
+      const diagRate = await acquireSlot(admin, Number(settingsRow.rate_limit_per_second) || 10);
+      if (!diagRate.ok) return json(429, { error: 'Shared rate limit is saturated. Retry shortly.', category: 'rate_limited' });
+      const diagRes = await providerGet(apiKey, agencyOid, diagExternal, diagStart, diagEnd, 1, null, diagEndpoint);
+      if (!diagRes.ok) {
+        const mapped = safeError(diagRes.status, diagRes.message || ('HTTP ' + diagRes.status));
+        return json(mapped.status, { error: mapped.error, category: mapped.category, upstream_status: mapped.upstream_status });
+      }
+      return json(200, {
+        mode: 'diag',
+        endpoint: diagEndpoint,
+        structure: describeStructure(diagRes.json),
+        note: 'Field names only, observed from one live provider request (limit 1). No provider values or payloads are included. Use these names to verify pagination handling.',
+      });
+    }
+
     if (mode !== 'preview' && mode !== 'refunds' && mode !== 'health') {
       return json(400, { error: 'Unknown mode. This endpoint is preview-only; imports are not enabled.' });
     }
@@ -200,9 +237,6 @@ Deno.serve(async (req: Request) => {
       // honoured by a FUTURE release; this function never writes financial rows.
       return json(400, { error: 'Import mode is not available in this build. Preview only.' });
     }
-
-    const apiKey = Deno.env.get('INFLOWW_API_KEY');
-    const agencyOid = Deno.env.get('INFLOWW_AGENCY_OID');
 
     // ---------- health mode: single-account probe, recorded in connection history ----------
     if (mode === 'health') {
@@ -329,9 +363,27 @@ Deno.serve(async (req: Request) => {
     }
     const providerJson = res.json;
 
+    // OBSERVED pagination (never assumed): when the provider's more-flag or cursor
+    // cannot be determined the page is reported partial with a reason — a full page is
+    // never silently declared complete. Cursors pass through as opaque strings.
+    const page = parsePagination(providerJson);
+    const { list: rawList } = extractList(providerJson);
+    const list = rawList as TxRow[];
+    const pagination = {
+      has_more: page.hasMore === true,
+      next_cursor: page.nextCursor,
+      // 'determined' | 'indeterminate': indeterminate forces partial client-side.
+      pagination_state: page.indeterminate ? 'indeterminate' : 'determined',
+      pagination_reason: page.indeterminate
+        ? (page.indeterminate === 'more_flag'
+          ? 'The provider response did not contain a recognisable more-pages flag, so it cannot be confirmed that all records were retrieved.'
+          : 'The provider reported more pages but provided no continuation cursor, so the remaining pages cannot be retrieved.')
+        : null,
+      more_field: page.moreField,
+      cursor_field: page.cursorField,
+    };
+
     if (mode === 'refunds') {
-      const data = (providerJson?.data ?? {}) as Record<string, unknown>;
-      const list = Array.isArray(data.list) ? (data.list as RefundRow[]) : [];
       return json(200, {
         mode: 'refunds',
         account_id: account.id,
@@ -340,25 +392,29 @@ Deno.serve(async (req: Request) => {
         window_start_ms: Math.round(startMs),
         window_end_ms: Math.round(endMs),
         rows_in_page: list.length,
-        has_more: data.hasMore === true,
-        next_cursor: data.cursor != null ? String(data.cursor) : null,
+        ...pagination,
         refund_source: 'provider',
-        rows: list.map(r => ({
-          external_refund_id: r.refundId ?? r.id ?? null,
-          related_external_tx_id: r.transactionId ?? null,
-          created_at: r.createdTime ?? null,
-          currency: String(r.currency || 'UNKNOWN').toUpperCase(),
-          amount: money(r.amount),
-          fee: money(r.fee),
-          net: money(r.net),
-        })),
+        rows: (rawList as unknown[]).map(r => {
+          const rec = r as Record<string, unknown>;
+          const amt = val(rec, ['amount', 'refundAmount', 'refund_amount', 'total', 'gross']);
+          const rel = val(rec, ['transactionId', 'transaction_id', 'relatedTransactionId', 'related_transaction_id', 'sourceTransactionId', 'originalTransactionId', 'txId']);
+          const cur = val(rec, ['currency', 'currencyCode', 'currency_code']);
+          return {
+            external_refund_id: val(rec, ['refundId', 'refund_id', 'id']) ?? null,
+            related_external_tx_id: rel != null ? String(rel) : null,
+            created_at: val(rec, ['createdTime', 'created_at', 'createdAt', 'created']) ?? null,
+            currency: String(cur || 'UNKNOWN').toUpperCase(),
+            amount: money(amt as string | number | undefined),
+            fee: money(val(rec, ['fee', 'feeAmount', 'fee_amount']) as string | number | undefined),
+            net: money(val(rec, ['net', 'netAmount', 'net_amount']) as string | number | undefined),
+          };
+        }),
         note: 'Refund page retrieved separately from sales. Reconciliation against related transactions happens in the report; refunds without a match are shown as unresolved differences.',
       });
     }
 
     // ---------- transactions preview page ----------
-    const data = (providerJson?.data ?? {}) as Record<string, unknown>;
-    const list = Array.isArray(data.list) ? (data.list as TxRow[]) : [];
+    // list and pagination were extracted above via extractList/parsePagination.
 
     // Aggregate: per (type, currency) counts and sums, computed server-side. Missing
     // amounts are counted separately (unavailable), never treated as zero. Unknown
@@ -416,8 +472,7 @@ Deno.serve(async (req: Request) => {
       window_start_ms: Math.round(startMs),
       window_end_ms: Math.round(endMs),
       rows_in_page: list.length,
-      has_more: data.hasMore === true,
-      next_cursor: data.cursor != null ? String(data.cursor) : null,
+      ...pagination,
       status_loading: statusCounts.loading,
       status_done: statusCounts.done,
       status_undo: statusCounts.undo,
@@ -440,9 +495,10 @@ Deno.serve(async (req: Request) => {
         };
       }),
       sample,
-      // Single-page result: labelled partial whenever more provider pages exist, so a
-      // one-page preview can never be mistaken for a complete date-range total.
-      completeness: data.hasMore === true ? 'partial' : 'page_only',
+      // Single-page result: labelled partial whenever more provider pages exist OR
+      // pagination could not be determined — a one-page preview can never pass as a
+      // complete date-range total.
+      completeness: page.hasMore === true || page.indeterminate ? 'partial' : 'page_only',
       note: includeRows
         ? 'Read-only preview page with full row detail. No financial records were written. Import mode is not available in this build.'
         : 'Read-only preview of the first provider page only — not a complete date-range total. No financial records were written. Import mode is not available in this build.',

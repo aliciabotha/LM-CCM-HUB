@@ -357,6 +357,101 @@ test('P8B-T14 rendered-page regression: ccm and management never see admin previ
  assert.ok(html().includes('Revenue Overview'),'tab bar renders with Revenue Overview');
 });
 
+test('P8B-T15 pagination variant tolerance: legacy, snake_case and envelope shapes all page fully',async()=>{
+ await loginAs('admin');
+ await mod.ensure();
+ S().scope='single';S().accountId=ACC;S().from='2026-12-01';S().to='2026-12-07';
+ // The three provider shapes the parser must accept, driving the RAW provider payloads
+ // through the shared parser the edge function uses (imported from pagination.js).
+ const {parsePagination,extractList}=await import(pathToFileURL(path.resolve(root,'supabase','functions','ccm-infloww-revenue','pagination.js')).href);
+ const shapes=[
+  {data:{list:[{transactionId:'t1'}],hasMore:true,cursor:'abc'}},
+  {data:{list:[{transactionId:'t1'}],has_more:true,next_cursor:'abc'}},
+  {data:{result:[{transactionId:'t1'}],pagination:{more:true,next:'abc'}}}
+ ];
+ for(const shape of shapes){
+  const page=parsePagination(shape);
+  assert.equal(page.hasMore,true,'more flag found in '+JSON.stringify(Object.keys(shape.data)));
+  assert.equal(page.nextCursor,'abc','cursor passes through as opaque string');
+  const {list}=extractList(shape);
+  assert.equal(list.length,1);
+ }
+ // Missing more-flag entirely: indeterminate, never silently complete.
+ const ind=parsePagination({data:{list:[{transactionId:'t1'}]}});
+ assert.equal(ind.hasMore,null);
+ assert.equal(ind.indeterminate,'more_flag');
+ // More flag true without cursor: indeterminate cursor, never invented.
+ const noCur=parsePagination({data:{list:[],hasMore:true}});
+ assert.equal(noCur.indeterminate,'cursor');
+ assert.equal(noCur.nextCursor,null);
+ // Explicit false with no cursor: complete.
+ const fin=parsePagination({data:{list:[],hasMore:false}});
+ assert.equal(fin.hasMore,false);
+ assert.equal(fin.nextCursor,null);
+});
+
+test('P8B-T16 indeterminate pagination marks the account partial with the server reason',async()=>{
+ await loginAs('admin');
+ await mod.ensure();
+ S().scope='single';S().accountId=ACC;S().from='2026-12-01';S().to='2026-12-07';
+ previewPages=[
+  // Full page (would previously be mistaken for complete) with NO recognisable
+  // more-flag/cursor — must come back partial, never "done".
+  {mode:'preview',rows_in_page:2,pagination_state:'indeterminate',pagination_reason:'The provider response did not contain a recognisable more-pages flag.',rows:[tx('t1','done','25.00'),tx('t2','done','10.00')]},
+ ];
+ refundPages=[{mode:'refunds',rows_in_page:0,has_more:false,next_cursor:null,refund_source:'provider',rows:[]}];
+ await mod.runFullPreview();
+ const a=S().full.accounts[0];
+ assert.equal(a.status,'partial','full page with unverifiable pagination is PARTIAL');
+ assert.ok(/more-pages flag/.test(a.error||''),'server reason surfaced');
+ assert.equal(a.tx,2,'rows are still shown');
+ assert.equal(a.dupes,0);
+ const h=html();
+ assert.ok(h.includes('Partial — pagination unverified'),'pagination verdict badge rendered');
+});
+
+test('P8B-T17 transaction and refund pagination are tracked independently',async()=>{
+ await loginAs('admin');
+ await mod.ensure();
+ S().scope='single';S().accountId=ACC;S().from='2026-12-01';S().to='2026-12-07';
+ previewPages=[
+  {mode:'preview',rows_in_page:2,has_more:true,next_cursor:'p2',rows:[tx('t1','done','25.00'),tx('t2','done','10.00')]},
+  {mode:'preview',rows_in_page:1,has_more:false,next_cursor:null,rows:[tx('t3','done','7.00')]}
+ ];
+ refundPages=[
+  {mode:'refunds',rows_in_page:2,has_more:true,next_cursor:'r2',refund_source:'provider',rows:[{external_refund_id:'r1',related_external_tx_id:'t1',amount:'5.00',currency:'USD'},{external_refund_id:'r1',related_external_tx_id:'t1',amount:'5.00',currency:'USD'}]},
+  {mode:'refunds',rows_in_page:1,has_more:false,next_cursor:null,refund_source:'provider',rows:[{external_refund_id:'r3',related_external_tx_id:'zz',amount:'2.00',currency:'USD'}]}
+ ];
+ await mod.runFullPreview();
+ const a=S().full.accounts[0];
+ assert.equal(a.status,'done');
+ assert.equal(a.pages,2,'transaction pages counted independently');
+ assert.equal(a.refundPages,2,'refund pages counted independently');
+ assert.equal(a.tx,3);
+ assert.equal(a.refunds,2,'duplicate refund r1 removed, r3 kept');
+ assert.equal(a.dupes,0,'no duplicate transactions');
+ assert.equal(a.refundDupes,1,'one duplicate refund removed');
+ const rec=S().full.reconciliation;
+ const usd=rec.perCurrency[0];
+ assert.equal(usd.refunds.sum,7,'5 matched + 2 unresolved, never double-deducted');
+ assert.equal(usd.unresolved.count,1);
+ const h=html();
+ assert.ok(h.includes('Duplicates removed'),'per-endpoint duplicate counts rendered');
+ assert.ok(h.includes('Pages retrieved'),'per-endpoint page counts rendered');
+});
+
+test('P8B-T18 fees reconciliation: platform fees summed from finalised transactions per currency',()=>{
+ const rec=mod.__test.reconcile(
+  [tx('t1','done','25.00'),tx('t2','done','30.00'),tx('t3','loading','10.00')],
+  []
+ );
+ // tx() fixture leaves fee null — fees count rises with missing amounts, never guessed.
+ const usd=rec.perCurrency[0];
+ assert.equal(usd.fees.count,2,'fees counted for finalised transactions only');
+ assert.equal(usd.fees.missing,2,'missing fee values stay missing, never zero');
+ assert.equal(usd.fees.sum,0,'no fee value is invented');
+});
+
 let pass=0,fail=0;
 for(const r of results){
  try{await r.run();pass++;console.log('PASS '+r.name)}
