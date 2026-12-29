@@ -132,6 +132,61 @@ export function inflowwReviewGroup(p_batch,p_action,p_creator,p_name,p_reason,p_
 export function inflowwAccountCommand(p_account,p_expected_version,p_expected_creator,p_action,p){
  return rpc('ccm_infloww_account_command',{p_account,p_expected_version,p_expected_creator,p_action,p:p||{}}).then(r=>typeof r==='string'?Number(r):r);
 }
+// --- Phase 8A: Infloww revenue — read-only preview endpoint + RLS-scoped ccm_revenue reads.
+// Same server-side secret handling and error categories as the Phase 7A Infloww function.
+// Body shapes: {mode:'status'} | {mode:'preview',account_id,start_ms,end_ms,limit,cursor}.
+function revenueCall(payload){
+ if(!token)throw edgeError('auth','Sign in first. Your session may have expired.');
+ return fetch(config.url+'/functions/v1/ccm-infloww-revenue',{method:'POST',headers:headers({'Content-Type':'application/json'}),body:JSON.stringify(payload)})
+  .then(async r=>{const text=await r.text();let parsed=null;try{parsed=text?JSON.parse(text):null}catch{}
+   if(!r.ok)throw inflowwError(r.status,parsed);return parsed;});
+}
+export function revenueStatus(){return revenueCall({mode:'status'})}
+export async function revenuePreview(accountId,startMs,endMs,limit,cursor){
+ if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(accountId||'')))throw edgeError('generic','Choose a valid Infloww account first.');
+ const start=Number(startMs),end=Number(endMs);
+ if(!Number.isFinite(start)||!Number.isFinite(end)||end<=start)throw edgeError('generic','A valid start and end time are required.');
+ const n=limit==null||limit===''?25:Math.max(1,Math.min(100,Math.round(Number(limit))||25));
+ return revenueCall({mode:'preview',account_id:accountId,start_ms:Math.round(start),end_ms:Math.round(end),limit:n,cursor:cursor||null});
+}
+// Reads through the ccm_revenue schema (RLS decides rows: admin/management full, assigned
+// CCM portfolio-scoped). Read-only surface only — no write helper exists on purpose.
+async function revAll(table,columns,order,filters){
+ if(!token)throw Error('Sign in to the staging database first.');
+ const result=[];
+ for(let offset=0;;offset+=1000){
+  const qs=new URLSearchParams({select:columns,order,offset:String(offset),limit:'1000'});
+  for(const [k,v] of Object.entries(filters||{}))qs.set(k,v);
+  const r=await fetch(config.url+'/rest/v1/'+table+'?'+qs,{headers:{apikey:config.key,Authorization:'Bearer '+token,'Accept-Profile':'ccm_revenue'}});
+  if(!r.ok)throw Error('Revenue read denied or unavailable; your role may not allow these records.');const rows=await r.json();
+  result.push(...rows);if(rows.length<1000)break;
+ }
+ return result;
+}
+export function loadRevenueSettings(){
+ return revAll('settings','reporting_timezone,sync_interval_minutes,lookback_days,max_window_days,max_pages_per_run,rate_limit_per_second,imports_enabled,updated_by,updated_at','id');
+}
+export function loadRevenueSyncRuns(){
+ return revAll('sync_runs','id,started_by,started_at,finished_at,mode,status,window_start,window_end,accounts_requested,rows_inserted,rows_updated,rows_skipped,rows_failed,safe_error','started_at.desc');
+}
+export function loadRevenueSyncErrors(runId){
+ return revAll('sync_run_errors','id,run_id,occurred_at,scope,safe_message','occurred_at.desc',{run_id:'eq.'+runId});
+}
+export function loadRevenueTransactions(filters){
+ return revAll('transactions','id,infloww_account_id,creator_id,external_tx_id,provider_created_at,tx_type,tx_status,currency,amount,fee,net,captured_at,run_id','provider_created_at.desc',filters);
+}
+export function loadRevenueRefunds(filters){
+ return revAll('refunds','id,infloww_account_id,creator_id,external_refund_id,related_external_tx_id,provider_created_at,currency,amount,fee,net,captured_at,run_id','provider_created_at.desc',filters);
+}
+export function loadRevenueWatermarks(){
+ return revAll('import_watermarks','infloww_account_id,last_window_end,updated_at,updated_run_id','infloww_account_id');
+}
+export function loadRevenueCoverage(filters){
+ return revAll('coverage_ranges','id,infloww_account_id,window_start,window_end,status,run_id,created_at','window_start.desc',filters);
+}
+export function loadRevenueAttribution(filters){
+ return revAll('creator_attribution','id,infloww_account_id,from_creator,to_creator,performed_by,performed_at,reason','performed_at.desc',filters);
+}
 export async function logout(){
  if(token)try{await fetch(config.url+'/auth/v1/logout',{method:'POST',headers:{apikey:config.key,Authorization:'Bearer '+token}})}catch{}
  token=null;uid=null;role=null;staffName=null;staffEmail=null;

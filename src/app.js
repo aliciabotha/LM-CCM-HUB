@@ -10,6 +10,7 @@ import {createLinkHealthLive} from './link-health-live.js';
 import {createCollectionLive} from './collection-live.js';
 import {createInflowwLive} from './infloww-live.js';
 import {createSocialLive} from './social-live.js';
+import {createRevenueLive} from './revenue-live.js';
 let db=migrateOperations(repository.load()), page=localStorage.getItem("ccm-page")||"overview", actor=localStorage.getItem("ccm-actor")||"Sarah Morgan", role=localStorage.getItem("ccm-role")||"CCM",theme=localStorage.getItem("ccm-theme")||"light", filters={},sort={key:"due",asc:true}, marketingView="Creator",marketStart="2026-12-01",marketEnd="2026-12-31",expanded=new Set(),detailId=null,creatorId=null,detailTab="Overview",bootPage=true;
 const app=document.querySelector("#app"),modal=document.querySelector("#modal"),esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])),cname=id=>db.creators.find(c=>c.id==id)?.name||"Unknown",persist=()=>{try{repository.save(db)}catch{toast("Storage limit reached. Export your data before refreshing.")}},openTickets=()=>db.tickets.filter(t=>t.status!=="Completed"),actorOptions=()=>[...ccms,...Object.values(owners),"Management","Administrator","Creator portal"],safeURL=s=>/^https?:\/\//i.test(s)?esc(s):"#";
 const icons={Overview:"M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",Tickets:"M4 5h16v14H4z M8 9h8 M8 13h8",Creators:"M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z M4 21v-2a8 8 0 0 1 16 0v2",Departments:"M4 21V5h16v16 M8 9h2 M14 9h2 M8 13h2 M14 13h2 M10 21v-4h4v4",Marketing:"M4 11h5l10-5v12l-10-5H4z M8 14l2 7","Link Health":"M10 13a4 4 0 0 0 6 0l3-3a4 4 0 0 0-6-6l-2 2 M14 11a4 4 0 0 0-6 0l-3 3a4 4 0 0 0 6 6l2-2",Content:"M4 4h16v16H4z M4 15l5-5 4 4 3-3 4 4",Approvals:"M5 12l4 4L19 6 M4 4h16v16H4z",Handovers:"M3 8h17l-4-4 M21 16H4l4 4",Reports:"M4 20V4 M4 20h16 M8 16v-5 M13 16V7 M18 16V3",Settings:"M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z M12 2v3 M12 19v3 M2 12h3 M19 12h3 M5 5l2 2 M17 17l2 2 M5 19l2-2 M17 7l2-2"};
@@ -70,10 +71,11 @@ const ROUTES={
  "integration-centre":{label:"Integration Centre",render:"integrationCentre",roles:["admin","management"]},
  "collection-targets":{label:"Collection Targets",render:"collectionTargets",roles:["admin","management","ccm"]},
  "infloww-preview":{label:"Infloww Creator Import",render:"inflowwPreview",roles:["admin"]},
+ "infloww-revenue":{label:"Infloww Revenue",render:"inflowwRevenue",roles:["admin","management","ccm"]},
  "not-found":{label:"Page not found",render:"notFound",roles:["*"]}
 };
 // Display-name identifiers from modules and older links map onto stable ids.
-const LEGACY_IDS={"Overview":"overview","My Day":"my-day","My Tickets":"my-tickets","All Tickets":"all-tickets","Calendar":"calendar","Creators":"creators","Departments":"departments","Approvals":"approvals","Handovers":"handovers","Marketing":"marketing","Social Intelligence":"social-intelligence","Historical Data":"historical-data","Content Requests":"content-requests","CCM Scoring":"ccm-scoring","Quotas":"quotas","Tracking Links":"tracking-links","Link Health":"link-health","Link Dashboard":"link-dashboard","Needs Attention":"needs-attention","Link Import":"link-import","Link History":"link-history","Link Metrics":"link-metrics","Trial Reels":"trial-reels","Live Tickets":"live-tickets","Ticket detail":"live-tickets-detail","Reports":"reports","Recurring Requests":"recurring-requests","Notifications":"notifications","SLA Settings":"sla-settings","Department Setup":"department-setup","Global Search":"global-search","Settings":"settings","Integrations":"integrations","Integration Centre":"integration-centre","Collection Targets":"collection-targets","Infloww Import Preview":"infloww-preview","Infloww Creator Import":"infloww-preview"};
+const LEGACY_IDS={"Overview":"overview","My Day":"my-day","My Tickets":"my-tickets","All Tickets":"all-tickets","Calendar":"calendar","Creators":"creators","Departments":"departments","Approvals":"approvals","Handovers":"handovers","Marketing":"marketing","Social Intelligence":"social-intelligence","Historical Data":"historical-data","Content Requests":"content-requests","CCM Scoring":"ccm-scoring","Quotas":"quotas","Tracking Links":"tracking-links","Link Health":"link-health","Link Dashboard":"link-dashboard","Needs Attention":"needs-attention","Link Import":"link-import","Link History":"link-history","Link Metrics":"link-metrics","Trial Reels":"trial-reels","Live Tickets":"live-tickets","Ticket detail":"live-tickets-detail","Reports":"reports","Recurring Requests":"recurring-requests","Notifications":"notifications","SLA Settings":"sla-settings","Department Setup":"department-setup","Global Search":"global-search","Settings":"settings","Integrations":"integrations","Integration Centre":"integration-centre","Collection Targets":"collection-targets","Infloww Import Preview":"infloww-preview","Infloww Creator Import":"infloww-preview","Infloww Revenue":"infloww-revenue"};
 function routeAllowed(id){
  const r=ROUTES[id];
  if(!r||r.roles.includes("*"))return true;
@@ -96,6 +98,7 @@ function navGroups(){
  }
  if(routeAllowed("collection-targets"))out.push(["Collection",[["collection-targets",ROUTES["collection-targets"].label]]]);
  if(routeAllowed("infloww-preview"))out.push(["Creator Management",[["infloww-preview",ROUTES["infloww-preview"].label]]]);
+ if(routeAllowed("infloww-revenue"))out.push(["Creator Management",[["infloww-revenue",ROUTES["infloww-revenue"].label]]]);
  return out;
 }
 const LIVE_PAGES=["live-tickets","sla-settings","department-setup","global-search","live-tickets-detail","integration-centre","collection-targets"];
@@ -111,6 +114,7 @@ function go(p){
  if(signedIn()&&["link-health","tracking-links","needs-attention","link-dashboard","link-import"].includes(id))linkHealthLive.run();
  if(signedIn()&&["integration-centre","collection-targets"].includes(id))collectionLive.run();
  if(signedIn()&&(id==="integration-centre"||id==="infloww-preview"))inflowwLive.ensure(id);
+ if(signedIn()&&id==="infloww-revenue")revenueLive.ensure().then(()=>{if(page===id)render()});
  if(signedIn()&&id==="social-intelligence")socialLive.run();
  if(LIVE_PAGES.includes(id))liveTicketing.ensure().then(()=>{if(page===id)render()});
  if(signedIn())liveTicketing.refreshNotifications().then(ch=>{if(ch&&page===id)render()});
@@ -210,6 +214,7 @@ const DISPATCH={
  integrationCentre:()=>signedIn()?collectionLive.centreView():integrations(),
  collectionTargets:()=>signedIn()?collectionLive.targetsView():integrations(),
  inflowwPreview:()=>inflowwLive.previewView(),
+ inflowwRevenue:()=>revenueLive.revenueView(),
  globalSearch:()=>liveTicketing.globalSearch(),
  notFound:()=>notFound()
 };
@@ -247,7 +252,7 @@ switch(d.ops){case"search":globalSearch();break;case"cal-prev":calendarMonth=new
 document.addEventListener("change",e=>{let d=e.target.dataset;if(d.notifyPref){db.ops.prefs[d.notifyPref]=e.target.checked;persist();toast("Notification preference saved")}if(d.subtaskToggle!==undefined){let t=db.tickets.find(t=>t.id===detailId),s=t?.subtasks[+d.subtaskToggle];if(s){s.done=e.target.checked;audit(t,(s.done?"Completed":"Reopened")+" subtask: "+s.title);if(t.status==="Ready for Review"&&!s.done)update(t,{status:"In Progress",creatorApproved:false},"Checklist reopened");persist();showTicket(t.id)}}});
 
 const historical=createHistorical({render,head,button:btn,kpi,table,getPage:()=>page,getActor:()=>actor,toast});
-document.addEventListener("ccm-signedout",()=>{historical.setSignedOut();liveTicketing.attachments().cleanup();liveTicketing.reset();linkHealthLive.reset();collectionLive.reset();inflowwLive.reset();socialLive.reset();if(LIVE_PAGES.includes(page)||["my-tickets","all-tickets","approvals","notifications","link-health","link-dashboard","needs-attention","link-import","link-history","link-metrics","collection-targets","infloww-preview"].includes(page))page="overview";render()});const creatorMaster=createCreatorMaster({render,head,button:btn,kpi,table,toast,showModal,label,input,area,select,btn,modal});
+document.addEventListener("ccm-signedout",()=>{historical.setSignedOut();liveTicketing.attachments().cleanup();liveTicketing.reset();linkHealthLive.reset();collectionLive.reset();inflowwLive.reset();socialLive.reset();revenueLive.reset();if(LIVE_PAGES.includes(page)||["my-tickets","all-tickets","approvals","notifications","link-health","link-dashboard","needs-attention","link-import","link-history","link-metrics","collection-targets","infloww-preview","infloww-revenue"].includes(page))page="overview";render()});const creatorMaster=createCreatorMaster({render,head,button:btn,kpi,table,toast,showModal,label,input,area,select,btn,modal});
 const socialIntelligence=createSocialIntelligence({getDb:()=>db,getActor:()=>actor,getPage:()=>page,persist,render,head,btn,kpi,table,select,label,input,area,showModal,toast,modal,download,newForm,notify,ccms,owners});
 const linkHealth=createLinkHealth({getDb:()=>db,getActor:()=>actor,getPage:()=>page,persist,render,head,btn,kpi,table,select,label,input,area,showModal,toast,modal,download,newForm,actorOptions,ccms});
 document.addEventListener("click",e=>{let x=e.target.closest("[data-si-creator]");if(x){socialIntelligence.showCreator(x.dataset.siCreator);go("Social Intelligence")}});
@@ -255,6 +260,7 @@ const linkHealthLive=createLinkHealthLive({render,toast,navigate:go});
 const collectionLive=createCollectionLive({render,toast,navigate:go,modal,download});
 const inflowwLive=createInflowwLive({render,toast});
 const socialLive=createSocialLive({render,toast,download});
+const revenueLive=createRevenueLive({render,toast});
 const LH_PAGES={accounts:"link-health",links:"tracking-links",dashboard:"link-dashboard",needs:"needs-attention",import:"link-import"};
 document.addEventListener("click",e=>{
  let el=e.target.closest("[data-lh-page],[data-lh-drill],[data-lh-clear],[data-lh-selall],[data-lh-export],[data-lh-bulkarchive],[data-lh-retry],[data-lh-history],[data-lh-actions],[data-lh-act],[data-lh-check],[data-lh-checkopen],[data-lh-ticket],[data-lh-ticketsave],[data-lh-addlink],[data-lh-addsave],[data-lh-metrics],[data-lh-tab],[data-lh-backhistory],[data-lh-needsscope],[data-lh-review],[data-lh-reviewsave],[data-lh-stage]");

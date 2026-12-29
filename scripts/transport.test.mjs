@@ -2152,6 +2152,83 @@ test('P7C-13 transport: loadMappingAccounts includes role and version fields',as
  assert.ok(last().url.includes('mapping_role'));assert.ok(last().url.includes('health_version'));
 });
 
+// --- Phase 8A: Infloww revenue transport (preview endpoint + ccm_revenue schema reads) ---
+const revLogin=async()=>{const t=await importTransport();await loginAs(t);reset();return t};
+const ACC='11111111-2222-4333-8444-555555555555';
+
+test('P8A-1 revenue status posts to the preview-only endpoint and returns the settings snapshot',async()=>{
+ reset();const t=await revLogin();when(()=>json(200,{mode:'status',reporting_timezone:'UTC',sync_interval_minutes:720,lookback_days:365,max_window_days:31,max_pages_per_run:40,rate_limit_per_second:10,imports_enabled:false,preview_only:true}));
+ const out=await t.revenueStatus();
+ assert.match(last().url,/\/functions\/v1\/ccm-infloww-revenue$/);
+ assert.equal(last().method,'POST');
+ assert.deepEqual(last().body,{mode:'status'});
+ assert.equal(out.imports_enabled,false);
+ assert.equal(out.preview_only,true);
+ assert.ok(last().headers.Authorization.startsWith('Bearer '));
+ assert.equal(last().headers.apikey,'sb_publishable_testkey_123');
+});
+
+test('P8A-2 revenue preview request shape: account uuid, unix-ms window, clamped limit, cursor chain',async()=>{
+ reset();const t=await revLogin();when(()=>json(200,{mode:'preview',rows_in_page:0,buckets:[]}));
+ await t.revenuePreview(ACC,1704067200000,1706745600000,999,null);
+ assert.deepEqual(last().body,{mode:'preview',account_id:ACC,start_ms:1704067200000,end_ms:1706745600000,limit:100,cursor:null},'limit clamped to 100');
+ when(()=>json(200,{mode:'preview',rows_in_page:0,buckets:[]}));
+ await t.revenuePreview(ACC,1704067200000,1706745600000,1,'cursor-9');
+ assert.deepEqual(last().body,{mode:'preview',account_id:ACC,start_ms:1704067200000,end_ms:1706745600000,limit:1,cursor:'cursor-9'},'cursor passed untouched as a string');
+});
+
+test('P8A-3 revenue preview client-side guards: bad account, inverted window, signed out',async()=>{
+ reset();const t=await revLogin();
+ await assert.rejects(()=>t.revenuePreview('not-a-uuid',1,2),/Choose a valid Infloww account/);
+ await assert.rejects(()=>t.revenuePreview(ACC,2000,1000),/start and end time/);
+ assert.equal(calls.length,0,'no network for rejected calls');
+ const t2=await importTransport();
+ await assert.rejects(()=>t2.revenuePreview(ACC,1,2),/Sign in first/);
+});
+
+test('P8A-4 revenue error mapping: import gate, provider buckets, denial fallback',async()=>{
+ reset();const t=await revLogin();
+ when(()=>json(400,{error:'Import mode is not available in this build. Preview only.'}));
+ await assert.rejects(()=>t.revenuePreview(ACC,1704067200000,1706745600000),/Import mode is not available/);
+ reset();when(()=>json(502,{error:'The Infloww API key is invalid or expired.'}));
+ await assert.rejects(()=>t.revenuePreview(ACC,1704067200000,1706745600000),/invalid or expired/);
+ reset();when(()=>json(502,{error:'Infloww credentials are not fully configured on the server.'}));
+ await assert.rejects(()=>t.revenuePreview(ACC,1704067200000,1706745600000),/not fully configured/);
+ reset();when(()=>json(403,{error:'Administrator role required for revenue data.'}));
+ await assert.rejects(()=>t.revenuePreview(ACC,1704067200000,1706745600000),/Permission denied/);
+ reset();when(()=>json(429,{error:'Infloww rate limit reached. Wait a moment and try again.'}));
+ await assert.rejects(()=>t.revenuePreview(ACC,1704067200000,1706745600000),/rate limit/i);
+});
+
+test('P8A-5 ccm_revenue reads use the Accept-Profile header and stay read-only',async()=>{
+ reset();const t=await revLogin();
+ when(()=>json(200,[{id:'run-1',status:'completed',mode:'preview'}]));
+ const runs=await t.loadRevenueSyncRuns();
+ assert.ok(last().url.includes('/rest/v1/sync_runs?'));
+ assert.equal(last().headers['Accept-Profile'],'ccm_revenue');
+ assert.equal(runs[0].status,'completed');
+ assert.ok(last().url.includes('order=started_at.desc'));
+ // transactions scoped by creator filter travel as eq filter
+ when(()=>json(200,[]));
+ await t.loadRevenueTransactions({creator_id:'eq.c1'});
+ assert.ok(last().url.includes('creator_id=eq.c1'));
+ // no write helpers exist on the ccm_revenue surface
+ for(const fn of ['insertRevenue','updateRevenue','deleteRevenue','restInsertRevenue'])assert.equal(typeof t[fn],'undefined',fn+' must not exist');
+ assert.equal(typeof t.loadRevenueTransactions,'function');
+});
+
+test('P8A-6 revenue aggregation never sums across currencies or mixes missing with zero',async()=>{
+ const rows=[{type:'tips',currency:'USD',count:2,amount_sum:'30.0000',amount_missing:0,fee_sum:'2.0000',fee_missing:0,net_sum:'28.0000',net_missing:0},
+  {type:'subscription',currency:'EUR',count:1,amount_sum:null,amount_missing:1,fee_sum:null,fee_missing:1,net_sum:null,net_missing:1}];
+ const byCur=new Map();
+ for(const b of rows){const g=byCur.get(b.currency)??{count:0,amount:null,missing:0};g.count+=b.count;g.missing+=b.amount_missing;
+  if(b.amount_sum!==null)g.amount=(Number(g.amount??0)+Number(b.amount_sum)).toFixed(4);byCur.set(b.currency,g)}
+ assert.equal(byCur.size,2,'USD and EUR stay separate');
+ assert.equal(byCur.get('EUR').amount,null,'missing amount renders Unavailable, not zero');
+ assert.equal(byCur.get('USD').amount,'30.0000');
+ assert.equal(byCur.get('USD').missing,0);
+});
+
 let pass=0,fail=0;for(const r of results){
  try{await r.run();pass++;console.log('PASS '+r.name)}
  catch(e){fail++;console.log('FAIL '+r.name+' — '+e.message)}

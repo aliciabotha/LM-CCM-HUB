@@ -2,3 +2,6 @@ project_id = "dftxdcbjdbapxehgemlj"
 
 [functions.staff-invite]
 verify_jwt = true
+
+[functions.ccm-infloww-revenue]
+verify_jwt = true
