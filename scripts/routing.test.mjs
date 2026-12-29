@@ -183,6 +183,49 @@ test('T-R12 Infloww Creator Import stays admin-only, renames in the sidebar and 
  assert.ok(!html().includes('Review staged accounts'),'signed-out users never see staged data');
 });
 
+test('T-R13 Infloww Revenue renders under Creator Operations for admin, management and ccm',async()=>{
+ // admin: nav item inside the Creator operations group, full workspace with preview
+ staffRows=[{user_id:'uid-1',role:'admin',enabled:true,display_name:'Alex Rivera'}];
+ await transport.login('a@b.c','pw');await flush();
+ clickNav('overview');
+ const nav=html();
+ assert.ok(nav.includes('data-page="infloww-revenue"'),'sidebar item present');
+ const histPos=nav.indexOf('data-page="historical-data"'),revPos=nav.indexOf('data-page="infloww-revenue"'),trialPos=nav.indexOf('data-page="trial-reels"');
+ assert.ok(histPos>-1&&revPos>histPos&&revPos<trialPos,'item sits inside Creator operations (after Historical Data, before Trial Reels)');
+ assert.ok(nav.indexOf('data-page="infloww-revenue"')<nav.indexOf('data-page="live-tickets"'),'revenue nav item appears before Administration group');
+ clickNav('infloww-revenue');await flush(400);
+ let h=html();
+ assert.ok(h.includes('<strong>Infloww Revenue</strong>'),'topbar heading matches');
+ assert.ok(h.includes('data-rv-account'),'account selector present');
+ assert.ok(h.includes('data-rv-from')&&h.includes('data-rv-to'),'date-range picker present');
+ assert.ok(h.includes('Run preview'),'preview button present');
+ assert.ok(h.includes('Synchronisation history'),'sync history panel present');
+ assert.ok(h.includes('disabled'),'import confirmation disabled');
+ // management: sync history yes, admin preview no
+ await transport.logout();await flush();
+ staffRows=[{user_id:'uid-1',role:'management',enabled:true,display_name:'Morgan Reed'}];
+ await transport.login('a@b.c','pw');await flush();
+ clickNav('infloww-revenue');await flush(300);
+ h=html();
+ assert.ok(h.includes('data-page="infloww-revenue"'),'management sees the nav item');
+ assert.ok(h.includes('Synchronisation history'),'management sees sync history');
+ assert.ok(!h.includes('Run preview'),'management cannot run previews');
+ // ccm: portfolio aggregates only
+ await transport.logout();await flush();
+ staffRows=[{user_id:'uid-1',role:'ccm',enabled:true,display_name:'Casey Lin'}];
+ await transport.login('a@b.c','pw');await flush();
+ clickNav('infloww-revenue');await flush(300);
+ h=html();
+ assert.ok(h.includes('data-page="infloww-revenue"'),'ccm sees the nav item');
+ assert.ok(h.includes('My portfolio revenue'),'ccm portfolio view renders');
+ assert.ok(!h.includes('Run preview'),'ccm cannot run previews');
+ assert.ok(!h.includes('Synchronisation history'),'ccm never sees sync history');
+ // signed-out: item and page disappear entirely
+ await transport.logout();await flush();
+ clickNav('infloww-revenue');
+ assert.ok(!html().includes('data-page="infloww-revenue"'),'signed-out users never see the item');
+});
+
 let pass=0,fail=0;
 for(const r of results){
  try{await r.run();pass++;console.log('PASS '+r.name)}

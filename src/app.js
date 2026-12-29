@@ -30,7 +30,7 @@ function notify(text,kind){kind??=/SLA|Escalated/.test(text)?"sla":/assigned|Ass
 function audit(t,text){t.audit.unshift({at:iso(),by:actor,text});}
 function update(t,changes,reason){for(let [k,v] of Object.entries(changes)){if(JSON.stringify(t[k])!==JSON.stringify(v)){audit(t,k+": "+(auditValue(k,t[k]))+" → "+(auditValue(k,v)));t[k]=v}}if(reason)audit(t,reason);persist();if(changes.status||changes.owner)notify(t.id+" · "+(changes.status||"Assigned to "+changes.owner));}
 function scan(){processRecurring();followupReminders();for(let t of openTickets()){let breached=sla(t,db.settings).find(x=>!x.met&&!x.done);let overdue=isOverdue(t);let level=overdue||breached?1:0;if(level){let elapsed=hours(t.due,iso());if(overdue&&elapsed>=24)level=3;else if(overdue&&elapsed>=4)level=2;if(level>t.escalation){t.escalation=level;audit(t,"SLA escalation "+["","Owner / CCM","Department HOD","Senior management"][level]);notify(t.id+" · "+["","SLA breach — owner & CCM","Escalated to HOD","Escalated to management"][level])}}}persist()}
-const groups=[["Workspace",["Overview","My Day","My Tickets","All Tickets","Calendar","Creators","Departments","Approvals","Handovers"]],["Creator operations",["Marketing","Social Intelligence","Historical Data","Content Requests","CCM Scoring","Quotas","Tracking Links","Link Health","Link Dashboard","Needs Attention","Link Import","Trial Reels"]],["Administration",["Live Tickets","Reports","Recurring Requests","Notifications","SLA Settings","Department Setup","Global Search","Settings","Integrations"]]];
+const groups=[["Workspace",["Overview","My Day","My Tickets","All Tickets","Calendar","Creators","Departments","Approvals","Handovers"]],["Creator operations",["Marketing","Social Intelligence","Historical Data","Infloww Revenue","Content Requests","CCM Scoring","Quotas","Tracking Links","Link Health","Link Dashboard","Needs Attention","Link Import","Trial Reels"]],["Administration",["Live Tickets","Reports","Recurring Requests","Notifications","SLA Settings","Department Setup","Global Search","Settings","Integrations"]]];
 // Central route registry: id = stable internal identifier (never renamed), label = sidebar
 // text, render = view name, roles = live-mode access ("*" = any signed-in staff). The
 // signed-out demo app reuses the same registry with role checks bypassed.
@@ -98,7 +98,6 @@ function navGroups(){
  }
  if(routeAllowed("collection-targets"))out.push(["Collection",[["collection-targets",ROUTES["collection-targets"].label]]]);
  if(routeAllowed("infloww-preview"))out.push(["Creator Management",[["infloww-preview",ROUTES["infloww-preview"].label]]]);
- if(routeAllowed("infloww-revenue"))out.push(["Creator Management",[["infloww-revenue",ROUTES["infloww-revenue"].label]]]);
  return out;
 }
 const LIVE_PAGES=["live-tickets","sla-settings","department-setup","global-search","live-tickets-detail","integration-centre","collection-targets"];
