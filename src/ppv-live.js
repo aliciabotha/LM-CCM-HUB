@@ -373,6 +373,7 @@ export function createPpvLive({render,toast}){
  function errPanel(msg,retryAttr){
   return '<div class="note warning"><strong>Could not load live data.</strong><p>'+esc(msg)+'</p>'+btn('Retry','data-ppv-run="'+retryAttr+'"','small')+'</div>';
  }
+ function btn(txt,attr,cls=''){return '<button class="'+cls+'" '+attr+'>'+txt+'</button>'}
  function bars(items,fmt){
   const max=Math.max(1,...items.map(x=>x.value));
   if(!items.length)return '<p class="muted">No data yet.</p>';
