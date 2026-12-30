@@ -218,6 +218,24 @@ Deno.serve(async (req: Request) => {
 
     const mode = String(payload.mode ?? 'status');
 
+    if (mode === 'directory') {
+      const [accountsResult, creatorsResult] = await Promise.all([
+        admin.from('ccm_infloww_accounts')
+          .select('id,creator_id,external_account_id,platform,source_name,source_nickname,source_username,account_type,archived_at,version,linked_by,linked_at,updated_by,updated_at,last_verified_at')
+          .order('id'),
+        admin.from('ccm_creators')
+          .select('id,display_name')
+          .order('id'),
+      ]);
+      if (accountsResult.error || creatorsResult.error) return json(500, { error: 'The PPV creator directory could not be read.' });
+      return json(200, {
+        mode,
+        accounts: accountsResult.data || [],
+        creators: creatorsResult.data || [],
+        fetched_at: new Date().toISOString(),
+      });
+    }
+
     if (mode === 'status') {
       return json(200, {
         mode: 'status',

@@ -92,7 +92,7 @@ export function createPpvLive({render,toast}){
   if(!t.signedIn())return;
   let need=false;
   if(state.statusState!=='ok'){need=true;loadStatus()}
-  if(state.accounts===null&&!state.accountsError){need=true;loadAccounts()}
+  if(state.accounts===null){need=true;loadAccounts()}
   if(state.employees===null&&!state.employeesError){need=true;loadEmployees()}
   if(need){R();await Promise.allSettled([statusP,accountsP,employeesP]);if(state.tab==='overview'&&state.chat.state==='idle')loadChat();R()}
   else if(state.chat.state==='idle')loadChat();
@@ -104,10 +104,14 @@ export function createPpvLive({render,toast}){
  }
  function loadAccounts(){
   state.accountsError=null;
-  accountsP=Promise.all([
-   t.loadInflowwAccounts().catch(err=>{state.accountsError=err.message||'Linked accounts could not be read.';return []}),
-   t.loadCcmCreatorsLite().catch(()=>[]),
-  ]).then(([accs,crs])=>{state.accounts=accs||[];state.creators=crs||[];if(!state.creatorIds.length)state.creatorIds=linkedPids().slice(0,10)});
+  accountsP=t.ppvDirectory().then(body=>{
+   if(!body||!Array.isArray(body.accounts)||!Array.isArray(body.creators))throw new Error('The PPV creator directory returned an invalid response.');
+   state.accounts=body.accounts;state.creators=body.creators;
+   if(!state.creatorIds.length)state.creatorIds=linkedPids().slice(0,10);
+  }).catch(err=>{
+   state.accountsError=err.message||'Linked accounts could not be read.';
+   state.accounts=[];state.creators=[];state.creatorIds=[];
+  });
  }
  function loadEmployees(){
   state.employeesError=null;
@@ -382,8 +386,10 @@ export function createPpvLive({render,toast}){
 
  // ---------- filter bar ----------
  function creatorPicker(){
+  if(state.accountsError)return '<div class="note warning"><strong>Creator accounts could not be loaded.</strong><p>'+esc(state.accountsError)+'</p>'+btn('Retry','data-ppv-accounts-retry','small')+'</div>';
+  if(state.accounts===null)return '<p class="muted">Loading linked Infloww accounts…</p>';
   const pids=linkedPids();
-  if(!pids.length)return '<p class="muted">No linked Infloww accounts yet. Link creator accounts in the Infloww Creator Import page first.</p>';
+  if(!pids.length)return '<p class="muted">No linked Infloww accounts are available for this staff session.</p>';
   return '<details class="ppv-picker"><summary>Creators ('+state.creatorIds.length+'/'+pids.length+' selected — max 10 per request)</summary><div class="ppv-picker-body">'
    +'<div class="inline">'+btn('All','data-ppv-allc','small')+btn('None','data-ppv-nonec','small')+'</div>'
    +pids.slice(0,60).map(pid=>'<label class="check ppv-choice"><input type="checkbox" data-ppv-cid="'+esc(pid)+'" '+(state.creatorIds.includes(pid)?'checked':'')+'> <span>'+esc(creatorName(pid))+'</span></label>').join('')
@@ -587,11 +593,12 @@ export function createPpvLive({render,toast}){
 
  // ---------- events ----------
  document.addEventListener('click',e=>{
-  const el=e.target.closest('[data-ppv-tab],[data-ppv-run],[data-ppv-cid],[data-ppv-eid],[data-ppv-allc],[data-ppv-nonec],[data-ppv-alle],[data-ppv-nonee],[data-ppv-export],[data-ppv-preset-save],[data-ppv-preset-load],[data-ppv-preset-del],[data-ppv-status-retry],[data-ppv-refresh]');
+  const el=e.target.closest('[data-ppv-tab],[data-ppv-run],[data-ppv-cid],[data-ppv-eid],[data-ppv-allc],[data-ppv-nonec],[data-ppv-alle],[data-ppv-nonee],[data-ppv-export],[data-ppv-preset-save],[data-ppv-preset-load],[data-ppv-preset-del],[data-ppv-status-retry],[data-ppv-accounts-retry],[data-ppv-refresh]');
   if(!el)return;
   const d=el.dataset;
   if(d.ppvTab!==undefined){state.tab=d.ppvTab;R();if(state.tab==='overview'&&state.chat.state==='idle')loadChat();return}
   if(d.ppvStatusRetry!==undefined){loadStatus();R();return}
+  if(d.ppvAccountsRetry!==undefined){state.accounts=null;state.creators=null;loadAccounts();R();return}
   if(d.ppvAllc!==undefined){state.creatorIds=linkedPids().slice(0,10);R();return}
   if(d.ppvNonec!==undefined){state.creatorIds=[];R();return}
   if(d.ppvAlle!==undefined){state.employeeIds=(state.employees||[]).slice(0,10).map(e=>String(e.employeeId));R();return}

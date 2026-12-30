@@ -121,6 +121,7 @@ function ppvCall(payload){
    if(!r.ok)throw inflowwError(r.status,parsed);return parsed;});
 }
 export function ppvStatus(){return ppvCall({mode:'status'})}
+export function ppvDirectory(){return ppvCall({mode:'directory'})}
 export function ppvEmployees(limit,cursor){return ppvCall({mode:'employees',limit:limit||100,cursor:cursor||null})}
 export function ppvChatSummary(creatorIds,startTime,endTime,timeZone){
  return ppvCall({mode:'chat_summary',creator_ids:creatorIds,start_time:startTime,end_time:endTime,time_zone:timeZone||'UTC'});
