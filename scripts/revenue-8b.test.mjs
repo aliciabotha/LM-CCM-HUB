@@ -481,6 +481,36 @@ test('8B epoch-millisecond string is included in timezone summaries',()=>{
  const rows=[tx('epoch','done','25','USD','1764631800000')];const s=mod.__test.summarize(rows,'UTC');
  assert.equal(s.daily.length,1);assert.equal(s.daily[0].sum,25);assert.equal(s.weekly.length,1);assert.equal(s.monthly.length,1);
 });
+// Phase 8C sandbox-only historical sync rehearsal.
+const H=()=>mod.__test;
+function historicalConfig(overrides={}){return {...H().hdConfig(),from:'2026-10-26',to:'2026-12-29',injectFailure:false,...overrides}}
+test('8C dates split into contiguous nonoverlapping windows of at most 31 days',()=>{
+ const r=H().hdCreate(historicalConfig(),'2026-12-30');assert.deepEqual(r.windows,[{from:'2026-10-26',to:'2026-11-25'},{from:'2026-11-26',to:'2026-12-26'},{from:'2026-12-27',to:'2026-12-29'}]);assert.equal(r.tasks.length,6);assert.equal(r.tasks[0].endpoint,'transactions');assert.equal(r.tasks[1].endpoint,'refunds');
+});
+test('8C rejects invalid dates, future dates and out-of-retention windows',()=>{
+ for(const bad of [{from:'2026-02-30'},{to:'2026-12-30'},{from:'2025-12-29'},{from:'2026-12-29',to:'2026-12-28'}])assert.throws(()=>H().hdCreate(historicalConfig(bad),'2026-12-30'));
+});
+test('8C supports explicit demo scopes and never accepts live account IDs',()=>{
+ assert.equal(H().hdScope(historicalConfig({scope:'creator',creator:'Avery'})).length,2);assert.equal(H().hdScope(historicalConfig({scope:'multi',selected:['demo-a-main','demo-b-main']})).length,2);assert.throws(()=>H().hdCreate(historicalConfig({scope:'all',allConfirmed:false}),'2026-12-30'));assert.equal(H().hdCreate(historicalConfig({scope:'all',allConfirmed:true}),'2026-12-30').tasks.length,18);assert.throws(()=>H().hdCreate(historicalConfig({selected:[ACC]}),'2026-12-30'));
+});
+test('8C interruption preserves committed page and opaque cursor; resumes with no duplicates',()=>{
+ const r=H().hdCreate(historicalConfig({injectFailure:true}),'2026-12-30');H().hdStep(r);const cursor=r.cursor;const checkpoint=JSON.stringify(r.rows);assert.throws(()=>H().hdStep(r),/interruption/);assert.equal(r.cursor,cursor);assert.equal(r.pages,1);assert.equal(JSON.stringify(r.rows),checkpoint);while(r.index<r.tasks.length)H().hdStep(r);assert.equal(r.status,'Complete');assert.equal(r.pages,12);assert.equal(Object.keys(r.rows).length,18);assert.equal(r.duplicates,6);
+});
+test('8C replay is idempotent and retains fictional records; independent endpoint keys',()=>{
+ const r=H().hdCreate(historicalConfig(),'2026-12-30');while(r.index<r.tasks.length)H().hdStep(r);const before=JSON.stringify(r.rows);H().hdReplay(r);while(r.index<r.tasks.length)H().hdStep(r);assert.equal(JSON.stringify(r.rows),before);assert.equal(r.duplicates,24);assert.equal(r.status,'Complete');
+});
+test('8C invalid page and cursor never commit or advance',()=>{
+ const r=H().hdCreate(historicalConfig(),'2026-12-30');const initial=JSON.stringify(r);assert.throws(()=>H().hdStep(r,()=>({has_more:false,rows:[]})));assert.equal(JSON.stringify(r),initial);H().hdStep(r);const after=JSON.stringify(r);assert.throws(()=>H().hdStep(r,()=>({pagination_state:'determined',has_more:true,next_cursor:r.cursor,rows:[]})));assert.equal(JSON.stringify(r),after);assert.throws(()=>H().hdStep(r,()=>({pagination_state:'determined',has_more:false,next_cursor:null,rows:[{id:''}]})));assert.equal(JSON.stringify(r),after);
+});
+test('8C conflicting record stops atomically before checkpoint changes',()=>{
+ const r=H().hdCreate(historicalConfig(),'2026-12-30');H().hdStep(r);const before=JSON.stringify(r);const row=H().hdMockPage(r.tasks[0],null).rows[0];assert.throws(()=>H().hdStep(r,()=>({pagination_state:'determined',has_more:false,next_cursor:null,rows:[{...row,amount:9999}]})),/Conflicting duplicate/);assert.equal(JSON.stringify(r),before);
+});
+test('8C all scopes keep identical references separated by account and no network calls',()=>{
+ reset();const r=H().hdCreate(historicalConfig({scope:'all',allConfirmed:true}),'2026-12-30');while(r.index<r.tasks.length)H().hdStep(r);assert.equal(Object.keys(r.rows).length,54);assert.equal(r.pages,36);assert.equal(calls.length,0);assert.equal(Object.values(r.rows).filter(s=>JSON.parse(s).amount===null).length,27);
+});
+test('8C rehearsal controls only appear on administrator import centre',async()=>{
+ await loginAs('admin');await mod.ensure();mod.__test.setTab('imports');assert.match(mod.revenueView(),/Phase 8C — Historical sync rehearsal/);assert.match(mod.revenueView(),/DEMO — fictional data only/);await loginAs('management');await mod.ensure();mod.__test.setTab('imports');assert.doesNotMatch(mod.revenueView(),/Prepare demo sync/);
+});
 let pass=0,fail=0;
 for(const r of results){
  try{await r.run();pass++;console.log('PASS '+r.name)}
