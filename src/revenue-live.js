@@ -37,7 +37,7 @@ function freshState(){
   ledgerFrom:'',ledgerTo:'',ledgerCreator:'',
   // Phase 8B full preview
   scope:'single',multiIds:[],creatorScope:'',allConfirmed:false,
-  full:null,fullBusy:false,diag:null,diagBusy:false,
+  full:null,fullBusy:false,
   healthState:null,healthError:null,health:[],healthBusyId:'',
   healthQuery:'',healthStatus:'all',healthType:'all',healthCreator:'all',healthSort:'account',healthDir:1,
   tab:'overview',
@@ -118,14 +118,6 @@ export function createRevenueLive({render,toast:toastFn}){
    state.previewError=err.message||'The revenue preview could not be loaded.';
   }
   state.previewBusy=false;R();
- }
-
- async function runDiagnostic(){
-  if(!isAdmin()||!state.accountId||state.diagBusy||state.fullBusy)return;
-  const account=state.accountId;state.diagBusy=true;state.diag=null;R();
-  try{const results={};for(const endpoint of ['transactions','refunds']){const res=await t.revenueDiagnostic(account,endpoint);results[endpoint]=res.structure;await sleep(paceMs())}state.diag={account,results}}
-  catch(err){state.diag={account,error:err.message||'Diagnostic unavailable'}}
-  state.diagBusy=false;R();
  }
 
  // ===================== Phase 8B: full-range preview runner =====================
@@ -594,9 +586,7 @@ export function createRevenueLive({render,toast:toastFn}){
   const ready=state.scope==='single'?state.accountId:state.scope==='multi'?state.multiIds.length>0:state.scope==='creator'?state.creatorScope:state.allConfirmed;
   h+='<button class="primary" data-rv-full '+(state.fullBusy||!ready?'disabled':'')+'>'+(state.fullBusy?'Running full preview…':'Preview full date range')+'</button>'+
    '<button class="small" data-rv-reload>Reload settings</button>';
-  if(state.scope==='single'&&isAdmin())h+='<button class="small" data-rv-diag '+(!state.accountId||state.diagBusy||state.fullBusy?'disabled':'')+'>'+(state.diagBusy?'Checking provider fields…':'Inspect provider field names')+'</button>';
   h+='</div>';
-  if(state.diag&&state.diag.account===state.accountId&&state.scope==='single')h+='<pre style="white-space:pre-wrap">'+esc(state.diag.error||JSON.stringify(state.diag.results,null,2))+'</pre>';
   return h;
  }
 
@@ -944,7 +934,7 @@ export function createRevenueLive({render,toast:toastFn}){
  function getState(){return state}
 
  document.addEventListener('click',async e=>{
-  const el=e.target.closest('[data-rv-diag],[data-rv-preview],[data-rv-reload],[data-rv-ledger-reload],[data-rv-full],[data-rv-cancel],[data-rv-health],[data-rv-health-all],[data-rv-rank],[data-rv-tab],[data-rv-hsort]');
+  const el=e.target.closest('[data-rv-preview],[data-rv-reload],[data-rv-ledger-reload],[data-rv-full],[data-rv-cancel],[data-rv-health],[data-rv-health-all],[data-rv-rank],[data-rv-tab],[data-rv-hsort]');
   if(!el)return;
   if(el.dataset.rvTab!==undefined){state.tab=el.dataset.rvTab;R();return}
   if(el.dataset.rvHsort!==undefined){
@@ -952,7 +942,6 @@ export function createRevenueLive({render,toast:toastFn}){
    if(state.healthSort===key)state.healthDir=-state.healthDir;else{state.healthSort=key;state.healthDir=1}
    R();return;
   }
-  if(el.dataset.rvDiag!==undefined){await runDiagnostic();return}
   if(el.dataset.rvPreview!==undefined){await runPreview();return}
   if(el.dataset.rvReload!==undefined){await loadStatus();return}
   if(el.dataset.rvLedgerReload!==undefined){await loadLedger();return}
