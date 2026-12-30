@@ -25,7 +25,7 @@ const area=(n,v="",attrs="")=>'<textarea name="'+n+'" '+attrs+'>'+esc(v)+'</text
 const head=(title,sub,actions="")=>'<div class="header"><div><h1>'+esc(title)+'</h1><p>'+esc(sub)+'</p></div><div class="actions">'+actions+'</div></div>';
 const btn=(txt,action,cls="")=>'<button class="'+cls+'" '+action+'>'+txt+'</button>';
 const kpi=(label,value,sub,i="")=>'<div class="kpi"><div class="cap">'+label+'<span>'+i+'</span></div><div class="value">'+value+'</div><small>'+sub+'</small></div>';
-const table=(headers,rows)=>'<div class="tablewrap"><table><thead><tr>'+headers.map(x=>'<th>'+x+'</th>').join("")+'</tr></thead><tbody>'+rows.join("")+'</tbody></table>'+(!rows.length?'<div class="empty">No matching records.</div>':"")+'</div>';
+const table=(headers,rows=[])=>'<div class="tablewrap"><table><thead><tr>'+headers.map(x=>'<th>'+x+'</th>').join("")+'</tr></thead><tbody>'+rows.join("")+'</tbody></table>'+(!rows.length?'<div class="empty">No matching records.</div>':"")+'</div>';
 const toast=msg=>{let t=document.querySelector("#toast");t.textContent=msg;t.style.display="block";clearTimeout(window.toastTimer);window.toastTimer=setTimeout(()=>t.style.display="none",3500)};
 function notify(text,kind){kind??=/SLA|Escalated/.test(text)?"sla":/assigned|Assigned/.test(text)?"assignment":"status";if(db.ops.prefs[kind]===false)return;db.notifications.unshift({text,kind,at:iso(),read:false});persist()}
 function audit(t,text){t.audit.unshift({at:iso(),by:actor,text});}
