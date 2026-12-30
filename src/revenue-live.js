@@ -245,10 +245,12 @@ export function createRevenueLive({render,toast:toastFn}){
   const daily=new Map(),weekly=new Map(),monthly=new Map();
   for(const r of rows){
    if(r.status!=='done'&&r.status!=='loading')continue;
-   const ts=Date.parse(r.created_at);
+   const rawTime=r.created_at;
+   // Infloww sends millisecond epoch values as digit strings; do not parse these as date text.
+   const ts=(typeof rawTime==='number'||(typeof rawTime==='string'&&/^\d{13}$/.test(rawTime)))&&Number(rawTime)>=1e12&&Number(rawTime)<1e13?Number(rawTime):Date.parse(rawTime);
    if(!Number.isFinite(ts))continue;
    const day=tzDay(ts,tz);
-   const d=new Date(ts);
+   const d=new Date(day+'T00:00:00Z');
    const jan=new Date(Date.UTC(d.getUTCFullYear(),0,1));
    const week='W'+String(Math.ceil((((d-jan)/86400000)+jan.getUTCDay()+1)/7)).padStart(2,'0')+' '+d.getUTCFullYear();
    const month=day.slice(0,7);
@@ -324,6 +326,7 @@ export function createRevenueLive({render,toast:toastFn}){
  function aggregateBy(rows,key,keyOf){
   const m=new Map();
   for(const r of rows){
+   if(r.status!=='done'&&r.status!=='loading')continue;
    const k=String(keyOf(r));
    const cur=String(r.currency||'UNKNOWN').toUpperCase();
    const kk=k+'|'+cur;
@@ -536,8 +539,8 @@ export function createRevenueLive({render,toast:toastFn}){
    const rec=f.reconciliation;
    if(f.cancelled)h+='<div class="note warning"><strong>Preview cancelled — results are partial.</strong><p class="muted">Everything retrieved before cancellation is shown and labelled partial. Nothing was written.</p></div>';
    h+=fullPreviewKpis(rec);
-   h+='<h3>Reconciliation by currency</h3><div class="tablewrap"><table><thead><tr><th>Currency</th><th>Confirmed</th><th>Fees</th><th>Provisional</th><th>Reversed</th><th>Refund pending</th><th>Unknown</th><th>Refunds</th><th>Net after refunds</th><th>Unresolved</th></tr></thead><tbody>'+
-    rec.perCurrency.map(c=>'<tr><td>'+esc(c.currency)+'</td><td>'+money(c.confirmed.sum,c.currency,c.confirmed.missing)+' ('+c.confirmed.count+')</td><td>'+money(c.fees.sum,c.currency,c.fees.missing)+'</td><td>'+money(c.provisional.sum,c.currency,c.provisional.missing)+' ('+c.provisional.count+')</td><td>'+esc(String(c.reversed.count))+' reversal(s)</td><td>'+esc(String(c.pending_return.count))+' pending</td><td>'+esc(String(c.unknown.count))+'</td><td>'+money(c.refunds.sum,c.currency,c.refunds.missing)+' ('+c.refunds.count+')</td><td>'+money(c.net_after_refunds,c.currency,0)+'</td><td>'+(c.unresolved.count?'<span class="badge amber">'+c.unresolved.count+' difference(s): '+esc(Number(c.unresolved.sum).toFixed(4))+'</span>':'<span class="badge green">None</span>')+'</td></tr>').join('')+
+   h+='<h3>Reconciliation by currency</h3><div class="tablewrap"><table><thead><tr><th>Currency</th><th>Confirmed</th><th>Fees</th><th>Provisional</th><th>Reversed</th><th>Refund pending</th><th>Unknown</th><th>Matched refunds</th><th>Gross after refunds (before fees)</th><th>Unresolved</th></tr></thead><tbody>'+
+    rec.perCurrency.map(c=>'<tr><td>'+esc(c.currency)+'</td><td>'+money(c.confirmed.sum,c.currency,c.confirmed.missing)+' ('+c.confirmed.count+')</td><td>'+money(c.fees.sum,c.currency,c.fees.missing)+'</td><td>'+money(c.provisional.sum,c.currency,c.provisional.missing)+' ('+c.provisional.count+')</td><td>'+esc(String(c.reversed.count))+' reversal(s)</td><td>'+esc(String(c.pending_return.count))+' pending</td><td>'+esc(String(c.unknown.count))+'</td><td>'+money(c.refunds.sum,c.currency,c.refunds.missing)+' ('+c.refunds.count+')</td><td>'+money(c.net_after_refunds,c.currency,0)+'</td><td>'+(c.unresolved.count?'<span class="badge amber">'+c.unresolved.count+' difference(s): '+(c.unresolved.missing?'amount unavailable ('+c.unresolved.missing+' missing)':esc(Number(c.unresolved.sum).toFixed(4)))+'</span>':'<span class="badge green">None</span>')+'</td></tr>').join('')+
     '</tbody></table></div>'+
     '<p class="muted">Refunds matched to a reversed transaction are never subtracted again. Reversed and refund-pending transactions are excluded from sales before any refund is applied. Differences that cannot be matched are shown separately, never absorbed.</p>';
    const topCurrency=rec.perCurrency[0]?rec.perCurrency[0].currency:'USD';
@@ -773,7 +776,7 @@ export function createRevenueLive({render,toast:toastFn}){
   const anyBad=statuses.some(s=>['partial','cancelled','failed','expired'].includes(s));
   const reconciled=rec.perCurrency.every(c=>c.unresolved.count===0&&c.refunds.missing===0&&c.confirmed.missing===0);
   const coverage=complete&&reconciled?'<span class="badge green">Pages complete</span>':complete?'<span class="badge amber">Pages complete — reconciliation unresolved</span>':anyBad?'<span class="badge amber">Partial</span>':'<span class="badge amber">Provisional</span>';
-  return '<h3>Currency totals</h3><div class="tablewrap"><table><thead><tr><th>Currency</th><th>Confirmed</th><th>Fees</th><th>Provisional</th><th>Refunds</th><th>Net after refunds</th><th>Unresolved</th><th>Coverage</th></tr></thead><tbody>'+
+  return '<h3>Currency totals</h3><div class="tablewrap"><table><thead><tr><th>Currency</th><th>Confirmed</th><th>Fees</th><th>Provisional</th><th>Matched refunds</th><th>Gross after refunds (before fees)</th><th>Unresolved</th><th>Coverage</th></tr></thead><tbody>'+
    rec.perCurrency.map(c=>'<tr><td>'+esc(c.currency)+'</td><td>'+money(c.confirmed.sum,c.currency,c.confirmed.missing)+'</td><td>'+money(c.fees.sum,c.currency,c.fees.missing)+'</td><td>'+money(c.provisional.sum,c.currency,c.provisional.missing)+'</td><td>'+money(c.refunds.sum,c.currency,c.refunds.missing)+'</td><td>'+money(c.net_after_refunds,c.currency,0)+'</td><td>'+(c.unresolved.count?'<span class="badge amber">'+c.unresolved.count+' difference(s)</span>':'<span class="badge green">None</span>')+'</td><td>'+coverage+'</td></tr>').join('')+
    '</tbody></table></div>';
  }
@@ -894,7 +897,7 @@ export function createRevenueLive({render,toast:toastFn}){
   if(f&&f.reconciliation){
    const rec=f.reconciliation;
    h+='<h3>Reconciliation by currency</h3><div class="tablewrap"><table><thead><tr><th>Currency</th><th>Refunds</th><th>Matched to confirmed</th><th>Matched to reversed (never re-deducted)</th><th>Unresolved differences</th></tr></thead><tbody>'+
-    rec.perCurrency.map(c=>'<tr><td>'+esc(c.currency)+'</td><td>'+money(c.refunds.sum,c.currency,c.refunds.missing)+' ('+c.refunds.count+')</td><td>'+esc(String(c.refunds_matched_confirmed))+'</td><td>'+esc(String(c.refunds_matched_reversed))+'</td><td>'+(c.unresolved.count?'<span class="badge amber">'+c.unresolved.count+' difference(s): '+esc(Number(c.unresolved.sum).toFixed(4))+'</span>':'<span class="badge green">None</span>')+'</td></tr>').join('')+
+    rec.perCurrency.map(c=>'<tr><td>'+esc(c.currency)+'</td><td>'+money(c.refunds.sum,c.currency,c.refunds.missing)+' ('+c.refunds.count+')</td><td>'+esc(String(c.refunds_matched_confirmed))+'</td><td>'+esc(String(c.refunds_matched_reversed))+'</td><td>'+(c.unresolved.count?'<span class="badge amber">'+c.unresolved.count+' difference(s): '+(c.unresolved.missing?'amount unavailable ('+c.unresolved.missing+' missing)':esc(Number(c.unresolved.sum).toFixed(4)))+'</span>':'<span class="badge green">None</span>')+'</td></tr>').join('')+
     '</tbody></table></div>';
   }else h+='<p class="muted">Run the full date-range preview to reconcile refunds here.</p>';
   h+=ledgerView();
