@@ -1,6 +1,10 @@
 {
   "projectId": "73893373",
   "functions": {
+    "ccm-calendar-sync": {
+      "hasChanged": false,
+      "hash": "8fc56003be9c25ac2ca5279ccc1c446508adf8d560e833ad454ff0cf91991c12"
+    },
     "ccm-infloww-revenue": {
       "hasChanged": false,
       "hash": "649eaa82e0d74a08a5ec1527bd0796ce3e1550770de7193e527a46c8b8e0f6f9"
@@ -8,10 +12,6 @@
     "staff-invite": {
       "hasChanged": false,
       "hash": "c2516babd2d5a9e68aa4e4b81a48c65ebe8c16a0c16c9add3fb2c0255d628414"
-    },
-    "ccm-calendar-sync": {
-      "hasChanged": false,
-      "hash": "332f7934a1e3094e485bd15235eb8e650bf10d83f5f79a16c689035d3f37f574"
     }
   }
 }

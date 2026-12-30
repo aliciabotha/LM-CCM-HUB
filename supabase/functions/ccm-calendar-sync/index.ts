@@ -166,7 +166,7 @@ Deno.serve(async (req: Request) => {
     }
 
     // ---------- feed key + fetch ----------
-    const apiKey = Deno.env.get('HUB_CALENDAR_FEED_KEY');
+    const apiKey = Deno.env.get('HUB_CALENDAR_FEED_KEY')?.trim();
     if (!apiKey) {
       return fail(admin, mode, started, 'The V2 calendar feed key is not configured on the server.');
     }
