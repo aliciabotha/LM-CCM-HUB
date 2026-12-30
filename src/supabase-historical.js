@@ -220,6 +220,24 @@ export function loadRevenueRefunds(filters){
 export function loadCcmRevenueAggregate(fromIso,toIso){
  return rpc('ccm_revenue_ccm_aggregate',{p_from:fromIso||null,p_to:toIso||null}).catch(mapRevError);
 }
+// --- Model Calendar: read-only mirror of the V2 model event calendar. Reads go to
+// RLS-scoped ccm_model_calendar_* tables; refresh goes through ccm-calendar-sync
+// (staff-authenticated). The browser never calls V2 and never sees the feed key.
+export function mcAll(table,columns,order,filters){
+ return all(table,columns,order,filters);
+}
+export function modelCalendarSync(payload){
+ if(!token)throw edgeError('auth','Sign in first. Your session may have expired.');
+ return fetch(config.url+'/functions/v1/ccm-calendar-sync',{method:'POST',headers:headers({'Content-Type':'application/json'}),body:JSON.stringify(payload)})
+  .then(async r=>{const text=await r.text();let parsed=null;try{parsed=text?JSON.parse(text):null}catch{}
+   if(!r.ok){
+    const msg=parsed&&parsed.error?String(parsed.error):'';
+    if(r.status===401)throw edgeError('auth','Sign in first. Your session may have expired.');
+    if(r.status===403)throw edgeError('denied','Enabled staff account required to refresh the calendar.');
+    throw edgeError('generic',msg?msg.slice(0,200):('Calendar refresh failed ('+r.status+').'));
+   }
+   return parsed;});
+}
 export async function logout(){
  if(token)try{await fetch(config.url+'/auth/v1/logout',{method:'POST',headers:{apikey:config.key,Authorization:'Bearer '+token}})}catch{}
  token=null;uid=null;role=null;staffName=null;staffEmail=null;

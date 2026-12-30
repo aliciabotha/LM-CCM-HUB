@@ -5,3 +5,6 @@ verify_jwt = true
 
 [functions.ccm-infloww-revenue]
 verify_jwt = true
+
+[functions.ccm-calendar-sync]
+verify_jwt = false

@@ -317,7 +317,9 @@ test('P8B-T12 health view renders cards, history and admin/management visibility
 
 test('P8B-T13 import prep view shows windows, coverage and watermark, with import disabled',async()=>{
  await loginAs('admin');
- prepRows=[{kind:'coverage',window_start:'2026-11-01T00:00:00Z',window_end:'2026-12-29T00:00:00Z',status:'complete',updated_at:'2026-12-20T00:00:00Z'},{kind:'watermark',window_start:'2026-12-20T00:00:00Z',window_end:'2026-12-20T00:00:00Z',status:'complete',updated_at:'2026-12-20T00:00:00Z'}];
+ // Coverage end sits beyond the newest proposed window (which ends yesterday) so the
+ // fixture stays date-robust; a midnight end on the same day never covers that day.
+ prepRows=[{kind:'coverage',window_start:'2026-11-01T00:00:00Z',window_end:'2027-12-31T23:59:59Z',status:'complete',updated_at:'2026-12-20T00:00:00Z'},{kind:'watermark',window_start:'2026-12-20T00:00:00Z',window_end:'2026-12-20T00:00:00Z',status:'complete',updated_at:'2026-12-20T00:00:00Z'}];
  S().prepAccount=ACC;
  await mod.__test.loadPrep();
  mod.__test.setTab('imports');
