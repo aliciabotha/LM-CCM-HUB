@@ -50,7 +50,7 @@ export function accountSignals(account,accounts,creators){
  const s=[];
  if(!account)return s;
  const h=norm(account.handle);
- const dup=(accounts||[]).filter(a=>a.id!==account.id&&a.platform===account.platform&&norm(a.handle)===h);
+ const dup=(accounts||[]).filter(a=>!a.archived_at&&a.id!==account.id&&a.platform===account.platform&&norm(a.handle)===h);
  if(dup.length){
   const others=dup.filter(a=>a.creator_id&&a.creator_id!==account.creator_id);
   if(others.length)s.push({kind:"conflict",detail:"Handle conflict: the same handle is assigned to "+[...new Set(others.map(o=>creatorName(creators,o.creator_id)))].join(", ")+"."});
@@ -72,7 +72,7 @@ export function buildQueues(accounts,creators,rejections){
  const openByAccount=new Map();
  for(const r of open)if(!openByAccount.has(r.account_id))openByAccount.set(r.account_id,r);
  const q={suggested:[],ambiguous:[],unmatched:[],pending:[],conflicting:[],verified:[],rejected:[]};
- for(const a of accounts||[]){
+ for(const a of (accounts||[]).filter(a=>!a.archived_at)){
   const signals=accountSignals(a,accounts,creators);
   const rejection=openByAccount.get(a.id);
   if(rejection){q.rejected.push({account:a,signals,rejection});continue}

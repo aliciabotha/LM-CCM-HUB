@@ -9,6 +9,9 @@ const safe=v=>{try{let u=new URL(v);return /^https?:$/.test(u.protocol)&&!u.user
 const creatorStatuses=["active","inactive","departed"];
 const accountStatuses=["unverified","active","restricted","not_working","deleted"];
 const accountStatusLabels={unverified:"Unverified",active:"Active",restricted:"Restricted",not_working:"Not working",deleted:"Deleted"};
+const mappingKey=v=>String(v||"").toLowerCase().replace(/@/g," ").replace(/[^a-z0-9]+/g," ").trim();
+const mappingActionValue=(...parts)=>parts.map(v=>encodeURIComponent(String(v??""))).join("|");
+const parseMappingAction=value=>value.split("|").map(v=>decodeURIComponent(v));
 export function createCreatorMaster({render,head,button,kpi,table,toast,showModal,modal,label,input,area,select,btn}){
  let booted=false,mode=null,staff=[],creators=[],memberships=[],accounts=[],audit=[],directoryError="",loading=false;
  let iwAccounts=[],iwAccountsError="";
@@ -29,7 +32,8 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
  const accountsFor=id=>accounts.filter(a=>a.creator_id===id);
  const iwFor=id=>iwAccounts.filter(a=>a.creator_id===id);
  const IW_TYPES=[['main','Main'],['free','Free'],['oftv','OFTV'],['vip','VIP'],['other','Other'],['unclassified','Unclassified']];
- const unmapped=()=>accounts.filter(a=>!a.creator_id);
+ const unmapped=()=>accounts.filter(a=>!a.archived_at&&!a.creator_id);
+ const duplicateAccountsFor=a=>accounts.filter(x=>!x.archived_at&&x.id!==a.id&&x.platform===a.platform&&mappingKey(x.handle)===mappingKey(a.handle));
  const staffName=uid=>staff.find(s=>s.user_id===uid)?.display_name||"Staff member";
  function filterCreators(){
   const q=creatorFilter.q.toLowerCase();
@@ -73,7 +77,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   const rows=filterCreators();
   let h='<div class="pane"><div class="filters"><label>Find<input data-cm-cfilter="q" value="'+esc(creatorFilter.q)+'" placeholder="Name or ID"></label><label>Status<select data-cm-cfilter="status">'+["","active","inactive","departed"].map(s=>'<option value="'+esc(s)+'" '+(creatorFilter.status===s?"selected":"")+'>'+esc(s||"All statuses")+'</option>').join("")+'</select></label><label>Archived<select data-cm-cfilter="archive"><option value="active" '+(creatorFilter.archive==="active"?"selected":"")+'>Not archived</option><option value="archived" '+(creatorFilter.archive==="archived"?"selected":"")+'>Archived only</option><option value="all" '+(creatorFilter.archive==="all"?"selected":"")+'>All</option></select></label>'+(isAdmin()?button("＋ New creator",'data-cm-action="newcreator"',"primary"):"")+'</div></div>';
   if(isAdmin()&&unmapped().length)h+='<div class="pane"><div class="actions"><strong>'+unmapped().length+' source accounts still need a creator</strong>'+button("Review account mapping",'data-cm-tab="Account mapping"',"primary")+'</div><p class="muted">Open the mapping review to approve safe name-based suggestions. Accounts without a reliable match stay unmapped for manual review.</p></div>';
-  h+='<div class="kpis">'+kpi("Creators shown",rows.length,creators.length+" total in live database")+kpi("Mapped accounts",accounts.filter(a=>a.creator_id).length,"of "+accounts.length+" source accounts")+kpi("Unmapped",unmapped().length,"Awaiting review")+'</div>';
+  h+='<div class="kpis">'+kpi("Creators shown",rows.length,creators.length+" total in live database")+kpi("Mapped accounts",accounts.filter(a=>!a.archived_at&&a.creator_id).length,"of "+accounts.filter(a=>!a.archived_at).length+" active source accounts")+kpi("Unmapped",unmapped().length,"Awaiting review")+'</div>';
   if(!rows.length)return h+'<div class="pane">No creators match. '+(creators.length?"Adjust the filters.":"Create the first creator record.")+'</div>';
   return h+table(["Creator","Status","FIN ID","Infloww ID","Infloww accounts","Social accounts","CCMs",""],rows.map(c=>{
    const ms=activeMembershipsFor(c.id);
@@ -134,7 +138,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   const tabBtns=Object.keys(QUEUE_LABELS).map(k=>button(QUEUE_LABELS[k]+" ("+queues[k].length+')','data-cm-queue="'+k+'"',queue===k?"active":"")).join("");
   let h='<div class="tabs queue-tabs">'+tabBtns+'</div>';
   h+='<div class="pane"><div class="filters"><label>Find<input data-cm-mfilter="q" value="'+esc(mappingFilter.q)+'" placeholder="Handle, ID or creator"></label><label>Platform<select data-cm-mfilter="platform">'+['',...platforms].map(p=>'<option value="'+esc(p)+'" '+(mappingFilter.platform===p?"selected":"")+'>'+esc(p||"All platforms")+'</option>').join("")+'</select></label><label>Status<select data-cm-mfilter="status">'+['',...accountStatuses].map(s=>'<option value="'+esc(s)+'" '+(mappingFilter.status===s?"selected":"")+'>'+esc(s?accountStatusLabels[s]:"All statuses")+'</option>').join("")+'</select></label></div></div>';
-  if(queue==="suggested"&&isAdmin())h+='<div class="pane"><div class="actions"><span>'+selected.size+' selected · '+qFiltered.length+' in queue · page '+(mappingPage+1)+' of '+totalPages+'</span>'+button("‹ Prev",'data-cm-action="prevpage" '+(mappingPage===0?"disabled":""),"small")+button("Next ›",'data-cm-action="nextpage" '+(mappingPage>=totalPages-1?"disabled":""),"small")+button("Select page",'data-cm-action="selectpage"',"small")+button("Clear selection",'data-cm-action="clearsel"',"small")+button("Approve selected suggestions",'data-cm-action="approve-suggestions"',"primary")+'</div><p class="muted">Suggestions use the imported account name and handle. Each approved account is assigned to its own suggested creator; ambiguous and unmatched accounts remain for review.</p></div>';
+  if(queue==="suggested"&&isAdmin())h+='<div class="pane"><div class="actions"><span>'+selected.size+' selected · '+qFiltered.length+' in queue · page '+(mappingPage+1)+' of '+totalPages+'</span>'+button("‹ Prev",'data-cm-action="prevpage" '+(mappingPage===0?"disabled":""),"small")+button("Next ›",'data-cm-action="nextpage" '+(mappingPage>=totalPages-1?"disabled":""),"small")+button("Select all suggested",'data-cm-action="selectall"',"small")+button("Select page",'data-cm-action="selectpage"',"small")+button("Clear selection",'data-cm-action="clearsel"',"small")+button("Approve selected suggestions",'data-cm-action="approve-suggestions"',"primary")+'</div><p class="muted">Suggestions use the imported account name and handle. Each approved account is assigned to its own suggested creator; ambiguous and unmatched accounts remain for review.</p></div>';
   else h+='<div class="pane"><div class="actions"><span>'+qFiltered.length+' in queue · page '+(mappingPage+1)+' of '+totalPages+'</span>'+button("‹ Prev",'data-cm-action="prevpage" '+(mappingPage===0?"disabled":""),"small")+button("Next ›",'data-cm-action="nextpage" '+(mappingPage>=totalPages-1?"disabled":""),"small")+'</div></div>';
   if(!qFiltered.length)return h+'<div class="pane">The '+esc(QUEUE_LABELS[queue])+' queue is empty.</div>';
   const [headers,rows]=queueRows(queue,pageRows);
@@ -158,10 +162,11 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
  }
  function mappingActions(queue,e){
   const a=e.account,v=a.health_version;
-  if(queue==="suggested")return button("Assign",'data-cm-mapact="assign|'+a.id+"|"+v+"|"+e.suggestion.creator+'"',"small")+button("Reject",'data-cm-mapact="reject|'+a.id+"|"+v+"|"+e.suggestion.creator+'"',"small");
-  if(queue==="ambiguous")return button("Review",'data-cm-mapact="manual|'+a.id+"|"+v+'"',"small")+button("Reject",'data-cm-mapact="reject|'+a.id+"|"+v+"|"+(e.suggestion?e.suggestion.creator:"")+'"',"small");
-  if(queue==="rejected"||queue==="conflicting"||queue==="pending"||queue==="verified")return button("Review",'data-cm-mapact="manual|'+a.id+"|"+v+'"',"small");
-  return button("Review",'data-cm-mapact="manual|'+a.id+"|"+v+'"',"small");
+  if(queue==="suggested")return button("Assign",'data-cm-mapact="'+mappingActionValue("assign",a.id,v,e.suggestion.creator)+'"',"small")+button("Reject",'data-cm-mapact="'+mappingActionValue("reject",a.id,v,e.suggestion.creator)+'"',"small");
+  if(queue==="ambiguous")return button("Review",'data-cm-mapact="'+mappingActionValue("manual",a.id,v,e.suggestion?e.suggestion.creator:"")+'"',"small")+button("Reject",'data-cm-mapact="'+mappingActionValue("reject",a.id,v,e.suggestion?e.suggestion.creator:"")+'"',"small");
+  if(queue==="conflicting")return button("Review",'data-cm-mapact="'+mappingActionValue("manual",a.id,v,e.suggestion?e.suggestion.creator:"")+'"',"small")+(a.creator_id?"":button("Archive duplicate",'data-cm-mapact="'+mappingActionValue("archive",a.id,v)+'"',"small"));
+  if(queue==="rejected"||queue==="pending"||queue==="verified")return button("Review",'data-cm-mapact="'+mappingActionValue("manual",a.id,v)+'"',"small");
+  return button("Review",'data-cm-mapact="'+mappingActionValue("manual",a.id,v)+'"',"small");
  }
  function portfolioView(){
   const mine=memberships.filter(m=>!m.ended_at&&(m.role==='ccm'||m.role==='covering')&&(m.role!=='covering'||(m.coverage_start&&m.coverage_until&&new Date(m.coverage_start)<=new Date()&&new Date(m.coverage_until)>new Date()))).map(m=>m.creator_id).filter((v,i,arr)=>arr.indexOf(v)===i);
@@ -434,13 +439,26 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   if(/inactive or archived/i.test(msg))return "That creator is inactive or archived. Choose an active creator.";
   return msg.slice(0,160);
  }
+ function archiveDuplicateForm(a,expectedVersion){
+  const siblings=duplicateAccountsFor(a);
+  if(a.creator_id)return toast("This account is already mapped. Review the unmapped duplicate instead.");
+  if(!siblings.length)return toast("No active duplicate remains for this account. Refresh and retry.");
+  const body='<div class="note warning">This archives only the duplicate source row. Historical posts, observations and audit records are kept. The other active rows with the same normalized handle remain available for review.</div>'+table(["Platform","Handle","Imported name","Assigned creator"],siblings.map(x=>'<tr><td>'+esc(x.platform)+'</td><td><code>'+esc(x.handle)+'</code></td><td>'+esc(x.source_profile_name||"—")+'</td><td>'+esc(x.creator_id?cname(x.creator_id):"Unmapped")+'</td></tr>'))+label("Reason for archiving this duplicate *",area("reason","","required maxlength=4000"),"full")+label("Confirm",'<input type="checkbox" name="confirm_archive" required> I confirm this is a duplicate source account and should be archived.',"full");
+  openForm("Archive duplicate · "+a.handle,body,async d=>{
+   if(!d.reason.trim())return toast("A reason is required.");
+   if(!d.confirm_archive)return toast("Explicit confirmation is required.");
+   try{await socialMappingCommand(a.id,expectedVersion,"archive_duplicate",null,true,d.reason.trim());await refreshData();toast("Duplicate archived. Historical records were kept.")}
+   catch(e){toast(friendlyError(e))}
+  });
+ }
  function mappingActionForm(action,accountId,expectedVersion,proposedCreator){
   const a=accounts.find(x=>x.id===accountId);
   if(!a)return toast("This account could not be found. Refresh the page.");
   if(action==="reject")return rejectForm(a,proposedCreator);
+  if(action==="archive")return archiveDuplicateForm(a,expectedVersion);
   const activeCreators=creators.filter(c=>!c.archived_at&&c.status==="active");
   const proposed=proposedCreator&&creator(proposedCreator)?creator(proposedCreator):null;
-  const needsCreator=["assign","reassign"].includes(action);
+  const needsCreator=["assign","reassign","manual"].includes(action);
   const body=
    '<div class="note">Account <strong>'+esc(a.handle)+'</strong> on '+esc(a.platform)+'.'+(proposed?' Suggested for <strong>'+esc(proposed.display_name)+'</strong>.':"")+'</div>'+
    (needsCreator?label((action==="assign"?"Assign to":"Reassign to")+" *",'<select name="creator_id" required>'+activeCreators.map(c=>'<option value="'+c.id+'" '+(proposedCreator===c.id?"selected":"")+'>'+esc(c.display_name)+'</option>').join("")+'</select>'):"")+
@@ -451,7 +469,8 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
    if(!d.reason.trim())return toast("A reason is required for every mapping decision.");
    if(!d.confirm_mapping)return toast("Explicit confirmation is required for every mapping decision.");
    try{
-    await socialMappingCommand(a.id,expectedVersion,action,d.creator_id||proposedCreator||null,true,d.reason.trim());
+    const commandAction=action==="manual"?(a.creator_id?"reassign":"assign"):action;
+    await socialMappingCommand(a.id,expectedVersion,commandAction,d.creator_id||proposedCreator||null,true,d.reason.trim());
     await refreshData();toast("Mapping decision saved.");
    }catch(e){toast(friendlyError(e))}
   });
@@ -499,7 +518,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   if(!el)return;
   const d=el.dataset;
   if(d.cmQueue){mappingFilter.queue=d.cmQueue;mappingPage=0;selected.clear();render();return}
-  if(d.cmMapact){const [action,id,ver,proposed]=d.cmMapact.split("|");mappingActionForm(action,id,Number(ver),proposed||null);return}
+  if(d.cmMapact){const [action,id,ver,proposed]=parseMappingAction(d.cmMapact);mappingActionForm(action,id,Number(ver),proposed||null);return}
   if(d.cmRestore){const [rejectionId]=d.cmRestore.split("|");restoreForm(rejectionId);return}
   if(d.cmHist){const h=histPanel(d.cmHist);document.querySelector(".content").innerHTML=creatorProfile(expandedCreator)+h;return}
   if(d.cmTab){tab=d.cmTab;expandedCreator=null;render();return}
