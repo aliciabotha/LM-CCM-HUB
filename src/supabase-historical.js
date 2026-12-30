@@ -108,6 +108,38 @@ export async function inflowwCall(mode,opts={}){
 export function inflowwStatus(){return inflowwCall('status')}
 export function inflowwTest(){return inflowwCall('test')}
 export function inflowwPreview(limit,cursor){return inflowwCall('preview',{limit,cursor})}
+// --- PPV analytics: read-only live Infloww data through ccm-ppv-analytics. Open to all
+// enabled staff (server-checked). Body shapes:
+// {mode:'status'} | {mode:'employees',limit,cursor} |
+// {mode:'chat_summary',creator_ids,start_time,end_time,time_zone} |
+// {mode:'employee_chat',employee_ids,start_time,end_time,time_zone} |
+// {mode:'transactions'|'automated'|'priority_mass'|'sales_attribution',creator_id,start_ms,end_ms,limit,cursor,employee_ids?}.
+function ppvCall(payload){
+ if(!token)throw edgeError('auth','Sign in first. Your session may have expired.');
+ return fetch(config.url+'/functions/v1/ccm-ppv-analytics',{method:'POST',headers:headers({'Content-Type':'application/json'}),body:JSON.stringify(payload)})
+  .then(async r=>{const text=await r.text();let parsed=null;try{parsed=text?JSON.parse(text):null}catch{}
+   if(!r.ok)throw inflowwError(r.status,parsed);return parsed;});
+}
+export function ppvStatus(){return ppvCall({mode:'status'})}
+export function ppvEmployees(limit,cursor){return ppvCall({mode:'employees',limit:limit||100,cursor:cursor||null})}
+export function ppvChatSummary(creatorIds,startTime,endTime,timeZone){
+ return ppvCall({mode:'chat_summary',creator_ids:creatorIds,start_time:startTime,end_time:endTime,time_zone:timeZone||'UTC'});
+}
+export function ppvEmployeeChat(employeeIds,startTime,endTime,timeZone){
+ return ppvCall({mode:'employee_chat',employee_ids:employeeIds,start_time:startTime,end_time:endTime,time_zone:timeZone||'UTC'});
+}
+function ppvCreatorPage(mode,creatorId,startMs,endMs,limit,cursor,employeeIds){
+ if(!/^\d{1,20}$/.test(String(creatorId||'').trim()))throw edgeError('generic','A valid creator id is required.');
+ const start=Number(startMs),end=Number(endMs);
+ if(!Number.isFinite(start)||!Number.isFinite(end)||end<=start)throw edgeError('generic','A valid start and end time are required.');
+ return ppvCall({mode,creator_id:String(creatorId).trim(),start_ms:Math.round(start),end_ms:Math.round(end),
+  limit:limit==null||limit===''?100:Math.max(1,Math.min(100,Math.round(Number(limit))||100)),
+  cursor:cursor||null,employee_ids:employeeIds&&employeeIds.length?employeeIds:null});
+}
+export function ppvTransactions(creatorId,startMs,endMs,limit,cursor){return ppvCreatorPage('transactions',creatorId,startMs,endMs,limit,cursor)}
+export function ppvTriggered(creatorId,startMs,endMs,limit,cursor,employeeIds){return ppvCreatorPage('automated',creatorId,startMs,endMs,limit,cursor,employeeIds)}
+export function ppvPriorityMass(creatorId,startMs,endMs,limit,cursor,employeeIds){return ppvCreatorPage('priority_mass',creatorId,startMs,endMs,limit,cursor,employeeIds)}
+export function ppvSalesAttribution(creatorId,startMs,endMs,limit,cursor){return ppvCreatorPage('sales_attribution',creatorId,startMs,endMs,limit,cursor)}
 // Phase 7B: reviewed creator import staging. The caller always supplies a fresh batch UUID
 // (including for page 1); only page/cursor/limit travel — never creator records.
 export async function inflowwStage(batch_id,page,cursor,limit){
