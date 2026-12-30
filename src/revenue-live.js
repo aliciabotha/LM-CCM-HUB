@@ -25,6 +25,58 @@ const HEALTH_LABEL={healthy:'Healthy',refused:'Refused',rate_limited:'Rate limit
 
 const ACCENT_COLORS=['#2e7d6b','#3d8fbf','#b8863d','#7a6bd6','#bf5d5d','#5d8f4a','#a2607e','#607d8b'];
 
+
+// Phase 8C sandbox rehearsal: deliberately isolated from Supabase and Infloww.
+// Only fictional accounts and deterministic mock pages are accepted. No network or storage.
+const HISTORY_DEMO_ACCOUNTS=[{id:'demo-a-main',creator:'Avery',label:'Avery — Main'},{id:'demo-a-free',creator:'Avery',label:'Avery — Free'},{id:'demo-b-main',creator:'Jordan',label:'Jordan — Main'}];
+const HDAY=86400000;
+const hdIso=ms=>new Date(ms).toISOString().slice(0,10);
+function hdDate(s){if(typeof s!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(s))throw Error('Enter valid calendar dates.');const n=Date.parse(s+'T00:00:00Z');if(!Number.isFinite(n)||hdIso(n)!==s)throw Error('Enter valid calendar dates.');return n}
+function hdConfig(){const today=Date.now();return {scope:'single',selected:['demo-a-main'],creator:'Avery',allConfirmed:false,from:hdIso(today-65*HDAY),to:hdIso(today-HDAY),injectFailure:true,error:null,run:null,busy:false,pause:false}}
+function hdScope(c){if(c.scope==='single')return HISTORY_DEMO_ACCOUNTS.filter(a=>a.id===c.selected[0]);if(c.scope==='multi')return HISTORY_DEMO_ACCOUNTS.filter(a=>c.selected.includes(a.id));if(c.scope==='creator')return HISTORY_DEMO_ACCOUNTS.filter(a=>a.creator===c.creator);if(c.scope==='all')return c.allConfirmed?HISTORY_DEMO_ACCOUNTS.slice():[];return []}
+function hdAudit(run,event,detail){run.audit.push({time:new Date().toISOString(),event,detail})}
+function hdCreate(c,today=hdIso(Date.now())){
+ const from=hdDate(c.from),to=hdDate(c.to),now=hdDate(today),accounts=hdScope(c);
+ if(!accounts.length)throw Error('Choose at least one fictional account. All accounts require confirmation.');
+ if(from>to||to>=now||from<now-365*HDAY)throw Error('Choose completed UTC days within the last 365 days, with From before or equal to To.');
+ const windows=[];for(let start=from;start<=to;start+=31*HDAY)windows.push({from:hdIso(start),to:hdIso(Math.min(to,start+30*HDAY))});
+ const tasks=accounts.flatMap(a=>windows.flatMap(w=>['transactions','refunds'].map(endpoint=>({account:a.id,label:a.label,from:w.from,to:w.to,endpoint,status:'Queued',pages:0}))));
+ const run={accounts:accounts.map(a=>a.label),windows,tasks,index:0,cursor:null,seenCursors:[],rows:{},pages:0,duplicates:0,status:'Ready',error:null,audit:[],injectFailure:!!c.injectFailure,failedOnce:false};
+ hdAudit(run,'Plan created',accounts.length+' fictional account(s), '+windows.length+' date window(s); '+tasks.length+' independent endpoint tasks');return run;
+}
+// Simulates the same cursor envelope as the approved API preview. A cursor is passed
+// through unchanged; the adapter never guesses or advances based on page length.
+function hdMockPage(task,cursor){
+ const base=task.from+'-'+task.endpoint;const token='opaque-demo/'+task.account+'/'+task.from+'/'+task.endpoint+'?continuation=2';
+ const row=n=>({id:base+'-'+n,currency:'USD',status:task.endpoint==='transactions'?(n===3?'loading':'done'):'unresolved',amount:task.endpoint==='transactions'?n*100:null});
+ if(cursor===null)return {pagination_state:'determined',has_more:true,next_cursor:token,rows:[row(1),row(2)]};
+ if(cursor===token)return {pagination_state:'determined',has_more:false,next_cursor:null,rows:[row(2),row(3)]};
+ throw Error('Unknown continuation cursor.');
+}
+// One atomic in-memory page commit. A malformed page never changes the checkpoint.
+function hdStep(run,adapter=hdMockPage){
+ if(run.index>=run.tasks.length)return;
+ const task=run.tasks[run.index];
+ if(run.injectFailure&&!run.failedOnce&&run.pages===1){run.failedOnce=true;throw Error('Simulated provider interruption before page commit. Retry resumes from the saved cursor.');}
+ const body=adapter(task,run.cursor);
+ if(!body||body.pagination_state!=='determined'||typeof body.has_more!=='boolean'||!Array.isArray(body.rows))throw Error('Pagination or row list could not be verified.');
+ const next=body.next_cursor;
+ if(body.has_more&&(typeof next!=='string'||!next.trim()||run.seenCursors.includes(next)||next===run.cursor))throw Error('Missing or repeated continuation cursor.');
+ if(!body.has_more&&next!=null)throw Error('Contradictory end of pagination.');
+ const staged={...run.rows};let dupes=0;
+ for(const row of body.rows){
+  if(!row||typeof row.id!=='string'||!row.id.trim())throw Error('Missing provider record reference.');
+  const key=JSON.stringify([task.account,task.endpoint,row.id]);
+  const normalized=JSON.stringify({id:row.id,currency:row.currency,status:row.status,amount:row.amount});
+  if(Object.hasOwn(staged,key)){if(staged[key]!==normalized)throw Error('Conflicting duplicate record; review required.');dupes++;}else staged[key]=normalized;
+ }
+ run.rows=staged;run.duplicates+=dupes;run.pages++;task.pages++;
+ hdAudit(run,'Page committed (demo)',task.label+' · '+task.endpoint+' · '+task.from+' → '+task.to+' · page '+task.pages+' · '+dupes+' duplicate(s) skipped');
+ if(body.has_more){run.cursor=next;run.seenCursors.push(next);task.status='In progress'}else{task.status='Complete';run.index++;run.cursor=null;run.seenCursors=[]}
+ if(run.index===run.tasks.length){run.status='Complete';hdAudit(run,'Rehearsal complete','All endpoint tasks completed; no live records written.');}
+}
+function hdReplay(run){if(run.status!=='Complete')throw Error('Complete the rehearsal before replay.');run.tasks=run.tasks.map(t=>({...t,pages:0,status:'Queued'}));run.index=0;run.cursor=null;run.seenCursors=[];run.pages=0;run.duplicates=0;run.status='Ready';run.error=null;run.injectFailure=false;hdAudit(run,'Replay prepared','Existing fictional records retained for duplicate protection.');}
+
 let state=freshState();
 function freshState(){
  return {
@@ -41,7 +93,7 @@ function freshState(){
   healthState:null,healthError:null,health:[],healthBusyId:'',
   healthQuery:'',healthStatus:'all',healthType:'all',healthCreator:'all',healthSort:'account',healthDir:1,
   tab:'overview',
-  prepAccount:'',prepState:null,prepError:null,prep:null
+  prepAccount:'',prepState:null,prepError:null,prep:null,historyDemo:hdConfig()
  };
 }
 export function createRevenueLive({render,toast:toastFn}){
@@ -718,6 +770,42 @@ export function createRevenueLive({render,toast:toastFn}){
   if(!state.full||!state.full.rawOther||!state.full.rawOther.length)return '';
   return '<div class="note"><strong>Transactions classified as “Other”.</strong><p>The provider types below do not match a standard category and keep their original labels — they are never silently renamed.</p><div class="tablewrap"><table><thead><tr><th>Original provider type</th><th>Count</th></tr></thead><tbody>'+state.full.rawOther.map(r=>'<tr><td>'+esc(r.raw_type)+'</td><td>'+esc(String(r.count))+'</td></tr>').join('')+'</tbody></table></div></div>';
  }
+
+ function historicalDemoView(){
+  const c=state.historyDemo,run=c.run,locked=!!run;
+  const option=(value,label,selected)=>'<option value="'+esc(value)+'" '+(selected?'selected':'')+'>'+esc(label)+'</option>';
+  const disabled=locked?'disabled':'';
+  let h='<section class="panel" style="margin-top:16px"><h2>Phase 8C — Historical sync rehearsal</h2><div class="note"><strong>DEMO — fictional data only</strong><p>This rehearsal uses a mock API, never reads or writes live revenue, and is reset when the page is reloaded or signed out. Live import and scheduling remain disabled.</p></div>';
+  h+='<div class="filters"><label>Scope <select data-hd-scope '+disabled+'>'+[['single','One account'],['multi','Selected accounts'],['creator','All accounts of one creator'],['all','All demo accounts']].map(([v,l])=>option(v,l,c.scope===v)).join('')+'</select></label>';
+  if(c.scope==='single')h+='<label>Demo account <select data-hd-account '+disabled+'>'+HISTORY_DEMO_ACCOUNTS.map(a=>option(a.id,a.label,c.selected[0]===a.id)).join('')+'</select></label>';
+  if(c.scope==='multi')h+='<fieldset><legend>Demo accounts</legend>'+HISTORY_DEMO_ACCOUNTS.map(a=>'<label class="rv-check"><input type="checkbox" data-hd-multi value="'+esc(a.id)+'" '+(c.selected.includes(a.id)?'checked ':'')+disabled+'> '+esc(a.label)+'</label>').join('')+'</fieldset>';
+  if(c.scope==='creator')h+='<label>Demo creator <select data-hd-creator '+disabled+'>'+['Avery','Jordan'].map(v=>option(v,v,c.creator===v)).join('')+'</select></label>';
+  if(c.scope==='all')h+='<label class="rv-check"><input type="checkbox" data-hd-all '+(c.allConfirmed?'checked ':'')+disabled+'> Confirm all three fictional accounts</label>';
+  h+='<label>History from (UTC) <input type="date" data-hd-from value="'+esc(c.from)+'" '+disabled+'></label><label>History to (UTC) <input type="date" data-hd-to value="'+esc(c.to)+'" '+disabled+'></label></div>';
+  h+='<div class="filters"><label class="rv-check"><input type="checkbox" data-hd-fail '+(c.injectFailure?'checked ':'')+disabled+'> Simulate one provider interruption</label>';
+  if(!run)h+='<button class="primary" data-hd-plan>Prepare demo sync</button>';
+  if(run&&!c.busy&&run.status!=='Complete')h+='<button class="primary" data-hd-run>'+(run.status==='Ready'?'Run demo sync':'Resume demo sync')+'</button>';
+  if(c.busy)h+='<button class="small" data-hd-pause>Pause after current page</button>';
+  if(run&&run.status==='Complete')h+='<button class="small" data-hd-replay>Replay same plan (duplicate check)</button>';
+  if(run&&!c.busy)h+='<button class="small" data-hd-reset>Start new demo plan</button>';
+  h+='</div>';
+  if(c.error||run&&run.error)h+='<div class="note warning" role="status"><strong>'+esc(c.error||run.error)+'</strong></div>';
+  if(run){
+   h+='<div class="kpis">'+kpi('Demo status',esc(run.status),'Session-only checkpoint')+kpi('Endpoint tasks',run.index+' / '+run.tasks.length,'Transactions and refunds tracked separately')+kpi('Pages processed',String(run.pages),'Only successful page commits')+kpi('Unique demo records',String(Object.keys(run.rows).length),run.duplicates+' duplicate records skipped')+'</div>';
+   const active=run.tasks[run.index];h+='<p role="status">'+(active?'Checkpoint: '+esc(active.label)+' · '+esc(active.endpoint)+' · '+esc(active.from)+' to '+esc(active.to)+' · '+(run.cursor?'continuation saved':'first page pending'):'All planned endpoint tasks reviewed in the mock API.')+'</p>';
+   h+='<h3>Sync plan and coverage</h3><div class="tablewrap"><table><thead><tr><th>Account</th><th>From (UTC)</th><th>To (UTC)</th><th>Endpoint</th><th>Pages</th><th>Status</th></tr></thead><tbody>'+run.tasks.map(t=>'<tr><td>'+esc(t.label)+'</td><td>'+esc(t.from)+'</td><td>'+esc(t.to)+'</td><td>'+esc(t.endpoint)+'</td><td>'+t.pages+'</td><td>'+esc(t.status)+'</td></tr>').join('')+'</tbody></table></div>';
+   h+='<h3>Demo audit trail</h3><div class="tablewrap"><table><thead><tr><th>UTC timestamp</th><th>Event</th><th>Detail</th></tr></thead><tbody>'+run.audit.slice().reverse().map(a=>'<tr><td>'+esc(a.time)+'</td><td>'+esc(a.event)+'</td><td>'+esc(a.detail)+'</td></tr>').join('')+'</tbody></table></div>';
+  }
+  return h+'</section>';
+ }
+ async function historicalDemoRun(){
+  const c=state.historyDemo,run=c.run;if(!isAdmin()||!run||c.busy||run.status==='Complete')return;
+  c.busy=true;c.pause=false;run.error=null;const action=run.status==='Ready'?'Rehearsal started':'Rehearsal resumed';run.status='Running';hdAudit(run,action,'Explicit administrator demo action');R();
+  try{while(run.index<run.tasks.length){await sleep(80);if(state.historyDemo!==c||!isAdmin())return;if(c.pause){run.status='Paused';hdAudit(run,'Paused','Checkpoint retained; no partial page committed.');break}hdStep(run);R();}}
+  catch(err){run.status='Interrupted';run.error=err.message;hdAudit(run,'Interrupted',err.message);}
+  finally{c.busy=false;if(state.historyDemo===c)R();}
+ }
+
  function importPrepView(){
   const accs=(state.accounts||[]).filter(a=>!a.archived_at);
   let h='<section class="panel" style="margin-top:16px"><h2>Historical import preparation (disabled)</h2><p class="muted">Prepares — but never starts — a historical import. Windows are at most '+esc(String((state.settings&&state.settings.max_window_days)||31))+' completed days, back to the '+esc(String((state.settings&&state.settings.lookback_days)||365))+'-day lookback limit. Duplicates are prevented in the database by unique references; an interrupted import resumes from the last watermark; every action is audit-logged with actor and time.</p>';
@@ -875,7 +963,7 @@ export function createRevenueLive({render,toast:toastFn}){
   else if(state.tab==='transactions'&&!isCcm())h+=transactionsTabView();
   else if(state.tab==='refunds'&&!isCcm())h+=refundsTabView();
   else if(state.tab==='health'&&canSeeSync())h+=healthView();
-  else if(state.tab==='imports'&&!isCcm())h+=importPrepView()+otherInvestigationView();
+  else if(state.tab==='imports'&&!isCcm())h+=(isAdmin()?historicalDemoView():'')+importPrepView()+otherInvestigationView();
   else if(state.tab==='history'&&canSeeSync())h+=syncHistoryView();
   else h='<p class="muted">Choose a tab.</p>';
   return h;
@@ -934,8 +1022,16 @@ export function createRevenueLive({render,toast:toastFn}){
  function getState(){return state}
 
  document.addEventListener('click',async e=>{
-  const el=e.target.closest('[data-rv-preview],[data-rv-reload],[data-rv-ledger-reload],[data-rv-full],[data-rv-cancel],[data-rv-health],[data-rv-health-all],[data-rv-rank],[data-rv-tab],[data-rv-hsort]');
+  const el=e.target.closest('[data-hd-plan],[data-hd-run],[data-hd-pause],[data-hd-reset],[data-hd-replay],[data-rv-preview],[data-rv-reload],[data-rv-ledger-reload],[data-rv-full],[data-rv-cancel],[data-rv-health],[data-rv-health-all],[data-rv-rank],[data-rv-tab],[data-rv-hsort]');
   if(!el)return;
+  if(isAdmin()){
+   const c=state.historyDemo,d=el.dataset;
+   if(d.hdPlan!==undefined){if(!c.run){try{c.run=hdCreate(c);c.error=null}catch(err){c.error=err.message}R()}return}
+   if(d.hdRun!==undefined){await historicalDemoRun();return}
+   if(d.hdPause!==undefined){if(c.busy)c.pause=true;return}
+   if(d.hdReset!==undefined){if(!c.busy){state.historyDemo=hdConfig();R()}return}
+   if(d.hdReplay!==undefined){if(!c.busy&&c.run&&c.run.status==='Complete'){hdReplay(c.run);R()}return}
+  }
   if(el.dataset.rvTab!==undefined){state.tab=el.dataset.rvTab;R();return}
   if(el.dataset.rvHsort!==undefined){
    const key=el.dataset.rvHsort;
@@ -953,6 +1049,18 @@ export function createRevenueLive({render,toast:toastFn}){
  });
  document.addEventListener('change',e=>{
   const d=e.target.dataset;
+  if(isAdmin()&&!state.historyDemo.run){const c=state.historyDemo;let changed=true;
+   if(d.hdScope!==undefined){c.scope=e.target.value;c.allConfirmed=false;if(!c.selected.length)c.selected=['demo-a-main'];}
+   else if(d.hdAccount!==undefined)c.selected=[e.target.value];
+   else if(d.hdMulti!==undefined)c.selected=e.target.checked?[...new Set([...c.selected,e.target.value])]:c.selected.filter(x=>x!==e.target.value);
+   else if(d.hdCreator!==undefined)c.creator=e.target.value;
+   else if(d.hdAll!==undefined)c.allConfirmed=e.target.checked;
+   else if(d.hdFrom!==undefined)c.from=e.target.value;
+   else if(d.hdTo!==undefined)c.to=e.target.value;
+   else if(d.hdFail!==undefined)c.injectFailure=e.target.checked;
+   else changed=false;
+   if(changed){c.error=null;R();return}
+  }
   if(d.rvAccount!==undefined){state.accountId=e.target.value;R();return}
   if(d.rvFrom!==undefined){state.from=e.target.value;return}
   if(d.rvTo!==undefined){state.to=e.target.value;return}
@@ -976,6 +1084,6 @@ export function createRevenueLive({render,toast:toastFn}){
  });
 
  return {ensure,reset,getState,revenueView,runPreview,runFullPreview,cancelFullPreview,
-  __test:{aggregate,money,scopeAccounts,reconcile,summarize,importWindows,cancelFullPreview,healthCheck,loadPrep,loadHealth,setTab:id=>{state.tab=id},
+  __test:{hdConfig,hdScope,hdCreate,hdMockPage,hdStep,hdReplay,aggregate,money,scopeAccounts,reconcile,summarize,importWindows,cancelFullPreview,healthCheck,loadPrep,loadHealth,setTab:id=>{state.tab=id},
    setAccounts:rows=>{state.accounts=rows},state:()=>state}};
 }
