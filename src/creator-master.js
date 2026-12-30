@@ -72,6 +72,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
  function creatorsView(){
   const rows=filterCreators();
   let h='<div class="pane"><div class="filters"><label>Find<input data-cm-cfilter="q" value="'+esc(creatorFilter.q)+'" placeholder="Name or ID"></label><label>Status<select data-cm-cfilter="status">'+["","active","inactive","departed"].map(s=>'<option value="'+esc(s)+'" '+(creatorFilter.status===s?"selected":"")+'>'+esc(s||"All statuses")+'</option>').join("")+'</select></label><label>Archived<select data-cm-cfilter="archive"><option value="active" '+(creatorFilter.archive==="active"?"selected":"")+'>Not archived</option><option value="archived" '+(creatorFilter.archive==="archived"?"selected":"")+'>Archived only</option><option value="all" '+(creatorFilter.archive==="all"?"selected":"")+'>All</option></select></label>'+(isAdmin()?button("＋ New creator",'data-cm-action="newcreator"',"primary"):"")+'</div></div>';
+  if(isAdmin()&&unmapped().length)h+='<div class="pane"><div class="actions"><strong>'+unmapped().length+' source accounts still need a creator</strong>'+button("Review account mapping",'data-cm-tab="Account mapping"',"primary")+'</div><p class="muted">Open the mapping review to approve safe name-based suggestions. Accounts without a reliable match stay unmapped for manual review.</p></div>';
   h+='<div class="kpis">'+kpi("Creators shown",rows.length,creators.length+" total in live database")+kpi("Mapped accounts",accounts.filter(a=>a.creator_id).length,"of "+accounts.length+" source accounts")+kpi("Unmapped",unmapped().length,"Awaiting review")+'</div>';
   if(!rows.length)return h+'<div class="pane">No creators match. '+(creators.length?"Adjust the filters.":"Create the first creator record.")+'</div>';
   return h+table(["Creator","Status","FIN ID","Infloww ID","Infloww accounts","Social accounts","CCMs",""],rows.map(c=>{
@@ -133,10 +134,11 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   const tabBtns=Object.keys(QUEUE_LABELS).map(k=>button(QUEUE_LABELS[k]+" ("+queues[k].length+')','data-cm-queue="'+k+'"',queue===k?"active":"")).join("");
   let h='<div class="tabs queue-tabs">'+tabBtns+'</div>';
   h+='<div class="pane"><div class="filters"><label>Find<input data-cm-mfilter="q" value="'+esc(mappingFilter.q)+'" placeholder="Handle, ID or creator"></label><label>Platform<select data-cm-mfilter="platform">'+['',...platforms].map(p=>'<option value="'+esc(p)+'" '+(mappingFilter.platform===p?"selected":"")+'>'+esc(p||"All platforms")+'</option>').join("")+'</select></label><label>Status<select data-cm-mfilter="status">'+['',...accountStatuses].map(s=>'<option value="'+esc(s)+'" '+(mappingFilter.status===s?"selected":"")+'>'+esc(s?accountStatusLabels[s]:"All statuses")+'</option>').join("")+'</select></label></div></div>';
-  if(queue==="suggested"&&isAdmin())h+='<div class="pane"><div class="actions"><span>'+selected.size+' selected · '+qFiltered.length+' in queue · page '+(mappingPage+1)+' of '+totalPages+'</span>'+button("‹ Prev",'data-cm-action="prevpage" '+(mappingPage===0?"disabled":""),"small")+button("Next ›",'data-cm-action="nextpage" '+(mappingPage>=totalPages-1?"disabled":""),"small")+button("Select page",'data-cm-action="selectpage"',"small")+button("Clear selection",'data-cm-action="clearsel"',"small")+button("Assign to creator",'data-cm-action="bulkassign"',"primary")+'</div><p class="muted">Suggestions come from name and handle similarity only. High and medium confidence can be bulk-assigned after your explicit confirmation; ambiguous matches must be reviewed one by one.</p></div>';
+  if(queue==="suggested"&&isAdmin())h+='<div class="pane"><div class="actions"><span>'+selected.size+' selected · '+qFiltered.length+' in queue · page '+(mappingPage+1)+' of '+totalPages+'</span>'+button("‹ Prev",'data-cm-action="prevpage" '+(mappingPage===0?"disabled":""),"small")+button("Next ›",'data-cm-action="nextpage" '+(mappingPage>=totalPages-1?"disabled":""),"small")+button("Select page",'data-cm-action="selectpage"',"small")+button("Clear selection",'data-cm-action="clearsel"',"small")+button("Approve selected suggestions",'data-cm-action="approve-suggestions"',"primary")+'</div><p class="muted">Suggestions use the imported account name and handle. Each approved account is assigned to its own suggested creator; ambiguous and unmatched accounts remain for review.</p></div>';
   else h+='<div class="pane"><div class="actions"><span>'+qFiltered.length+' in queue · page '+(mappingPage+1)+' of '+totalPages+'</span>'+button("‹ Prev",'data-cm-action="prevpage" '+(mappingPage===0?"disabled":""),"small")+button("Next ›",'data-cm-action="nextpage" '+(mappingPage>=totalPages-1?"disabled":""),"small")+'</div></div>';
   if(!qFiltered.length)return h+'<div class="pane">The '+esc(QUEUE_LABELS[queue])+' queue is empty.</div>';
-  return h+table(queueRows(queue,pageRows));
+  const [headers,rows]=queueRows(queue,pageRows);
+  return h+table(headers,rows);
  }
  function queueRows(queue,pageRows){
   if(queue==="rejected"){
@@ -393,45 +395,36 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   const page=Math.min(mappingPage,totalPages-1);
   return entries.slice(page*MAPPING_PAGE_SIZE,(page+1)*MAPPING_PAGE_SIZE).map(e=>e.account.id);
  }
- function bulkAssign(){
+ function approveSuggestions(){
   if(!selected.size)return toast("Select at least one account first.");
   const ids=[...selected].map(id=>accounts.find(a=>a.id===id)).filter(Boolean);
-  const mapped=ids.filter(a=>a.creator_id);
-  if(mapped.length)return toast("Only unmapped accounts from the Suggested queue can be bulk-assigned. Review mapped accounts individually.");
-  const blocked=ids.filter(a=>{const s=suggestForAccount(a,creators,rejections);return !s||s.confidence==="low"});
-  if(blocked.length===ids.length)return toast("None of the selected accounts has a high or medium confidence suggestion. Review ambiguous matches individually.");
-  confirmState={ids,target:null};
-  renderConfirm(ids);
+  const eligible=ids.filter(a=>{const s=suggestForAccount(a,creators,rejections);return !a.creator_id&&s&&s.confidence!=="low"});
+  if(!eligible.length)return toast("None of the selected accounts has a high or medium confidence suggestion. Review ambiguous matches individually.");
+  confirmState={ids:eligible.map(a=>a.id)};
+  const body='<p><strong>'+eligible.length+'</strong> account(s) will be assigned to the creator suggested for that individual account.</p>'+
+   '<label class="check full"><input type="checkbox" name="confirm_assign" required> I confirm these suggested creator mappings.</label>'+
+   '<label class="full">Reason for these mapping decisions *<textarea name="reason" required maxlength="4000" placeholder="Recorded with the audit trail"></textarea></label>'+
+   '<div class="bulk-review"><table><thead><tr><th>Account</th><th>Platform</th><th>Suggested creator</th><th>Match</th></tr></thead><tbody>'+eligible.map(a=>{const s=suggestForAccount(a,creators,rejections);return '<tr><td>'+esc(a.handle)+'</td><td>'+esc(a.platform)+'</td><td>'+esc(cname(s.creator))+'</td><td>'+esc(s.confidence)+'</td></tr>'}).join("")+'</tbody></table></div>';
+  showModal("Approve suggested mappings",body,button("Cancel",'data-act="close"')+'<button class="primary" data-cm-action="confirm-suggestions">Confirm mappings</button>');
  }
- function renderConfirm(ids){
-  const creatorOpts=creators.map(c=>({value:c.id,label:c.display_name}));
-  let body='<p><strong>'+ids.length+'</strong> account(s) selected.</p><label>Proposed creator'+select("target",[{value:"",label:"— Choose creator —"},...creatorOpts],"")+'</label>';
-  body+='<label class="check full"><input type="checkbox" name="confirm_assign" required> I confirm assigning the selected account(s) to the chosen creator.</label>';
-  body+='<label class="full">Reason for this mapping decision *<textarea name="reason" required maxlength="4000" placeholder="Recorded with the audit trail"></textarea></label>';
-  body+='<div class="bulk-review"><table><thead><tr><th>Account</th><th>Platform</th><th>Suggested creator</th><th>Proposed</th><th>Match</th></tr></thead><tbody>'+ids.map(a=>{const s=suggestForAccount(a,creators,rejections);return '<tr data-confirm-row="'+a.id+'"><td>'+esc(a.handle)+'</td><td>'+esc(a.platform)+'</td><td>'+(s?esc(cname(s.creator))+' ('+s.confidence+')':'—')+'</td><td class="proposed">—</td><td class="match-kind">'+(s?esc(s.confidence):"none")+'</td></tr>'}).join("")+'</tbody></table></div>';
-  showModal("Bulk assignment confirmation",body,button("Cancel",'data-act="close"')+'<button class="primary" data-cm-action="confirmbulk">Confirm assignment</button>');
-  const sel=document.querySelector('#modal select[name="target"]');
-  sel.addEventListener("change",()=>{document.querySelectorAll("#modal [data-confirm-row]").forEach(tr=>{tr.querySelector(".proposed").textContent=sel.value?cname(sel.value):"—"})});
- }
- async function applyBulk(target){
-  if(!target)return toast("Choose a creator first.");
+ async function applySuggested(){
   const reason=(document.querySelector('#modal textarea[name="reason"]')||{}).value||"";
   if(!reason.trim())return toast("A reason is required for every mapping decision.");
   const confirmBox=document.querySelector('#modal input[name="confirm_assign"]');
   if(!confirmBox||!confirmBox.checked)return toast("Explicit confirmation is required for every mapping decision.");
   modal.close();
   const outcomes=[];
-  for(const a of confirmState.ids){
-   const sug=suggestForAccount(a,creators,rejections);
-   if(!sug||sug.confidence==="low"){outcomes.push({id:a.id,handle:a.handle,ok:false,error:"Suggestion withdrawn — review individually."});continue}
-   try{const r=await socialMappingCommand(a.id,a.health_version,"assign",target,true,reason.trim());outcomes.push({id:a.id,handle:a.handle,ok:true,result:r})}
+  for(const id of confirmState.ids){
+   const a=accounts.find(x=>x.id===id),s=a&&suggestForAccount(a,creators,rejections);
+   if(!a||a.creator_id||!s||s.confidence==="low"){outcomes.push({id,handle:a?.handle||id,ok:false,error:"Suggestion changed — review individually."});continue}
+   try{const r=await socialMappingCommand(a.id,a.health_version,"assign",s.creator,true,reason.trim());outcomes.push({id:a.id,handle:a.handle,creator:cname(s.creator),ok:true,result:r})}
    catch(e){outcomes.push({id:a.id,handle:a.handle,ok:false,error:friendlyError(e)})}
   }
   selected.clear();confirmState=null;
   await refreshData();
   results=outcomes;tab="Account mapping";render();
   const fail=outcomes.filter(o=>!o.ok).length;
-  showModal("Bulk assignment results",(fail?'<p class="muted">Failed rows include any account whose assignment changed while you were reviewing (stale request). Reload the mapping screen and retry the failed rows.</p>':"")+'<p><strong>'+(outcomes.length-fail)+'</strong> succeeded, <strong>'+fail+'</strong> failed.</p><table><thead><tr><th>Account</th><th>Outcome</th></tr></thead><tbody>'+outcomes.map(o=>'<tr><td>'+esc(o.handle)+'</td><td>'+(o.ok?'<span class="badge green">Assigned</span>':'<span class="badge red">Failed: '+esc(o.error||"")+'</span>')+'</td></tr>').join("")+'</tbody></table>',button("Close",'data-act="close"'));
+  showModal("Mapping results",(fail?'<p class="muted">Failed rows were not changed. They may have been updated while you were reviewing them.</p>':"")+'<p><strong>'+(outcomes.length-fail)+'</strong> succeeded, <strong>'+fail+'</strong> failed.</p><table><thead><tr><th>Account</th><th>Creator</th><th>Outcome</th></tr></thead><tbody>'+outcomes.map(o=>'<tr><td>'+esc(o.handle)+'</td><td>'+esc(o.creator||"—")+'</td><td>'+(o.ok?'<span class="badge green">Assigned</span>':'<span class="badge red">Failed: '+esc(o.error||"")+'</span>')+'</td></tr>').join("")+'</tbody></table>',button("Close",'data-act="close"'));
  }
  function friendlyError(e){
   const msg=e.message||"Operation failed.";
@@ -538,8 +531,8 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   if(d.cmAction==="selectall"){queuesFor().suggested.forEach(e=>selected.add(e.account.id));render();return}
   if(d.cmAction==="selectpage"){pageRowsIds().forEach(id=>selected.add(id));render();return}
   if(d.cmAction==="clearsel"){selected.clear();render();return}
-  if(d.cmAction==="bulkassign"){bulkAssign();return}
-  if(d.cmAction==="confirmbulk"){const target=document.querySelector('#modal select[name="target"]')?.value;applyBulk(target);return}
+  if(d.cmAction==="approve-suggestions"){approveSuggestions();return}
+  if(d.cmAction==="confirm-suggestions"){applySuggested();return}
  });
  document.addEventListener("change",e=>{});
  return {view,isDemo:()=>mode==="demo",exitDemo(){mode=null;render()}};
