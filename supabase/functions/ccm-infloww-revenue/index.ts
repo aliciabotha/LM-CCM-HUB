@@ -10,7 +10,7 @@
 // slot through ccm_revenue.acquire_rate_slot (database-stored), so two administrators
 // previewing at once cannot exceed the provider's per-second limit.
 import { createClient } from 'npm:@supabase/supabase-js@2';
-import { extractList, parsePagination, describeStructure } from './pagination.js';
+import { extractList, parsePagination, describeStructure, paginationReason } from './pagination.js';
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -337,7 +337,11 @@ Deno.serve(async (req: Request) => {
     }
 
     const providerLimit = Math.min(100, Math.max(1, Number(payload.limit) || 25));
-    const cursor = payload.cursor !== undefined && payload.cursor !== null && String(payload.cursor) !== '' ? String(payload.cursor) : null;
+    // Cursors are opaque provider strings. Never coerce, trim or synthesize them.
+    if (payload.cursor != null && (typeof payload.cursor !== 'string' || payload.cursor.trim().length === 0)) {
+      return json(400, { error: 'A continuation cursor must be a non-empty opaque string.' });
+    }
+    const cursor = typeof payload.cursor === 'string' ? payload.cursor : null;
 
     // Shared (cross-caller) rate limiting before every provider request: the slot count
     // lives in the database, so concurrent administrators share one budget.
@@ -355,7 +359,7 @@ Deno.serve(async (req: Request) => {
         return json(200, {
           mode: 'refunds', account_id: account.id, window_start_ms: Math.round(startMs), window_end_ms: Math.round(endMs),
           rows_in_page: 0, has_more: false, next_cursor: null, rows: [],
-          refund_source: 'unavailable', note: 'The provider does not expose a refund listing for this account. Refund totals are unavailable for this window; reversed and refund-pending transactions still appear in the transaction preview.',
+          pagination_state: 'indeterminate', pagination_reason_code: 'refund_unavailable', pagination_reason: paginationReason('refund_unavailable'), completeness: 'partial', refund_source: 'unavailable', note: 'The provider does not expose a refund listing for this account. Refund totals are unavailable for this window; reversed and refund-pending transactions still appear in the transaction preview.',
         });
       }
       const mapped = safeError(res.status, res.message || ('HTTP ' + res.status));
@@ -366,7 +370,7 @@ Deno.serve(async (req: Request) => {
     // OBSERVED pagination (never assumed): when the provider's more-flag or cursor
     // cannot be determined the page is reported partial with a reason — a full page is
     // never silently declared complete. Cursors pass through as opaque strings.
-    const page = parsePagination(providerJson);
+    const page = parsePagination(providerJson, cursor);
     const { list: rawList } = extractList(providerJson);
     const list = rawList as TxRow[];
     const pagination = {
@@ -374,11 +378,8 @@ Deno.serve(async (req: Request) => {
       next_cursor: page.nextCursor,
       // 'determined' | 'indeterminate': indeterminate forces partial client-side.
       pagination_state: page.indeterminate ? 'indeterminate' : 'determined',
-      pagination_reason: page.indeterminate
-        ? (page.indeterminate === 'more_flag'
-          ? 'The provider response did not contain a recognisable more-pages flag, so it cannot be confirmed that all records were retrieved.'
-          : 'The provider reported more pages but provided no continuation cursor, so the remaining pages cannot be retrieved.')
-        : null,
+      pagination_reason: paginationReason(page.indeterminate),
+      pagination_reason_code: page.indeterminate,
       more_field: page.moreField,
       cursor_field: page.cursorField,
     };
@@ -393,6 +394,7 @@ Deno.serve(async (req: Request) => {
         window_end_ms: Math.round(endMs),
         rows_in_page: list.length,
         ...pagination,
+        completeness: page.hasMore === true || page.indeterminate ? 'partial' : 'page_only',
         refund_source: 'provider',
         rows: (rawList as unknown[]).map(r => {
           const rec = r as Record<string, unknown>;
@@ -565,3 +567,4 @@ async function recordHealth(admin: ReturnType<typeof createClient>, accountId: s
     await admin.rpc('ccm_revenue_service_prune_health', { p_keep_days: retentionDays });
   } catch { /* retention pruning is best-effort */ }
 }
+
