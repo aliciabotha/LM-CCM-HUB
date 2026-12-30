@@ -214,13 +214,21 @@ export function createModelCalendarLive({render,toast:toastFn}){
    meta=r.created_by?('By '+r.created_by):'';
    body=r.note||'(empty note)';
   }
+  if(kind==='events'||kind==='notes'){
+   return '<div class="mc-item '+kind+(unmatched?' unmatched':'')+'">'
+    +'<div class="mc-item-head"><strong>'+esc(body)+'</strong>'+(unmatched?'<span class="mc-chip unmatched">Model not matched</span>':'')+'</div>'
+    +(r.model_name?'<small class="mc-model">Model: '+esc(r.model_name)+'</small>':'')
+    +(meta?'<small class="muted">'+esc(meta)+'</small>':'')
+    +(kind==='notes'&&r.image_url?'<small>Note image on file</small>':'')
+    +'</div>';
+  }
   return '<div class="mc-item '+kind+(unmatched?' unmatched':'')+'">'
    +'<div class="mc-item-head"><strong>'+esc(body)+'</strong>'+(unmatched?'<span class="mc-chip unmatched">Model not matched</span>':'')+'</div>'
-   +(r.complaint_at&&kind==='complaints'?'<small class="muted">'+esc(new Date(r.complaint_at).toLocaleString("en-GB",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"}))+'</small>':'')
+   +(r.complaint_at?'<small class="muted">'+esc(new Date(r.complaint_at).toLocaleString("en-GB",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"}))+'</small>':'')
+   +(r.model_name?'<small class="mc-model">Model: '+esc(r.model_name)+'</small>':'')
    +(meta?'<small class="muted">'+esc(meta)+'</small>':'')
    +(r.resolution?'<small>Resolution: '+esc(r.resolution)+'</small>':'')
    +(r.dock_issued===true?'<small>Dock issued'+(r.dock_amount!=null?' · amount '+esc(r.dock_amount):'')+'</small>':'')
-   +(r.image_url&&kind==='notes'?'<small>Note image on file</small>':'')
    +'</div>';
  }
 

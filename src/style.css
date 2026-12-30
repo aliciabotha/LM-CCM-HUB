@@ -121,4 +121,5 @@ body.dark .mc-chip.unmatched{color:#e0aa5e}
 .mc-item.unmatched{border-style:dashed}
 .mc-item-head{display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:space-between}
 .mc-item small{display:block;margin-top:2px}
+.mc-item .mc-model{font-weight:600}
 @media(max-width:700px){.mc-day{min-height:56px;padding:4px}.mc-chip{font-size:9px;padding:1px 5px}.mc-syncbar{flex-direction:column;align-items:stretch}}
