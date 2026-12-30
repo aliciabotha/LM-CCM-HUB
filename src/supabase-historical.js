@@ -569,3 +569,15 @@ export async function loadSharedHistorical(){
  snapshots.forEach(s=>{let r=byReport.get(s.report_id);if(r)r.accounts++}); observations.forEach(o=>{let r=byReport.get(o.report_id);if(r){r.posts++;r.views+=o.reported_views||0}});
  return {schema:1,source:'Supabase staging historical records',reports:[...byReport.values()],accounts:accounts.map(a=>({id:a.id,platform:a.platform,handle:a.handle,creator:a.source_profile_name||a.handle,externalId:a.external_id})),posts:posts.map(p=>[p.id,p.account_id,p.published_source_timestamp,p.content_type,p.post_url]),snapshots:snapshots.map(s=>[s.report_id,s.account_id,s.followers,s.posts,s.reported_views,s.engagements]),observations:observations.map(o=>[o.report_id,o.post_id,o.reported_views,o.engagements,o.reactions,o.comments,o.shares]),skipped:[]};
 }
+
+
+// Phase 8C2 — administrator-only metadata planning. No execution route in this client.
+export async function revenuePilot(action,scope={}){
+ if(!['capabilities','prepare','status'].includes(action))throw edgeError('denied','Pilot execution is locked in this build.');
+ if(!token||currentRole()!=='admin')throw edgeError('denied','Administrator session required.');
+ const body=action==='prepare'?{action,accounts:scope.accounts,from:scope.from,to:scope.to}:action==='status'?{action,plan:scope.plan}:{action};
+ const r=await fetch(config.url+'/functions/v1/ccm-revenue-history-pilot',{method:'POST',headers:headers({'Content-Type':'application/json'}),body:JSON.stringify(body)});
+ let parsed=null;try{parsed=await r.json()}catch{}
+ if(!r.ok||!parsed||typeof parsed!=='object')throw edgeError('generic',r.status===401||r.status===403?'Administrator session required. Sign in again.':r.status===404?'Pilot backend not deployed.':'Pilot metadata request failed ('+r.status+'). No execution started.');
+ return parsed;
+}
