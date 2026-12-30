@@ -1,113 +1,98 @@
-// Phase 8B live validation: pagination-shape resolution for the Infloww provider.
-// Pure ESM (no Deno or Node APIs) so the same file is unit-tested by node test scripts
-// and imported by the edge function. The provider's paging field names were NOT
-// assumed: parsePagination reports which recognised fields it found; when none can be
-// found the result is marked indeterminate and the caller MUST treat the page as
-// partial — a full page is never silently declared complete.
-
+// Phase 8B strict, fail-closed provider pagination. Field aliases are provisional
+// until both live endpoint shapes have been confirmed by the administrator.
 const LIST_FIELDS = ['list', 'items', 'records', 'rows', 'results', 'result', 'transactions', 'refunds', 'entries'];
 const MORE_FIELDS = ['hasMore', 'has_more', 'more'];
 const CURSOR_FIELDS = ['cursor', 'next_cursor', 'nextCursor', 'nextPage', 'next_page', 'next'];
-// Containers the payload may nest paging fields under, in probe order. The provider's
-// own response envelope is only known with certainty after a live `diag` call; these
-// candidates cover the common shapes without guessing a single fixed one.
 const CONTAINER_FIELDS = ['data', 'result', 'pagination', 'pageInfo', 'page_info', 'meta', 'paging'];
+const object = x => x !== null && typeof x === 'object' && !Array.isArray(x);
+const has = (x, k) => Object.prototype.hasOwnProperty.call(x, k);
+const opaque = x => typeof x === 'string' && x.trim().length > 0;
 
-function firstDefined(obj, fields) {
-  for (const f of fields) {
-    if (obj && Object.prototype.hasOwnProperty.call(obj, f) && obj[f] !== undefined && obj[f] !== null) return { field: f, value: obj[f] };
+function containers(payload) {
+  if (!object(payload)) return [];
+  const nodes = [{ value: payload, path: '' }];
+  for (let i = 0; i < nodes.length; i++) {
+    const {value, path} = nodes[i];
+    if (path.split('.').filter(Boolean).length >= 2) continue;
+    for (const key of CONTAINER_FIELDS) {
+      if (object(value[key])) nodes.push({value: value[key], path: path ? path + '.' + key : key});
+    }
   }
-  return null;
+  return nodes;
 }
-
-// Extracts the record list from a provider payload, checking the top level first and
-// then common envelope containers. Returns { list, listField } — list is always an array.
+function fields(payload, names) {
+  return containers(payload).flatMap(({value, path}) =>
+    names.filter(key => has(value, key)).map(key => ({field: path ? path + '.' + key : key, value: value[key]})));
+}
 export function extractList(payload) {
-  if (Array.isArray(payload)) return { list: payload, listField: '(root array)' };
-  const top = firstDefined(payload, LIST_FIELDS);
-  if (top && Array.isArray(top.value)) return { list: top.value, listField: top.field };
-  for (const c of CONTAINER_FIELDS) {
-    const inner = payload && payload[c];
-    if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
-      const nested = firstDefined(inner, LIST_FIELDS);
-      if (nested && Array.isArray(nested.value)) return { list: nested.value, listField: c + '.' + nested.field };
-    }
-  }
-  return { list: [], listField: null };
+  const matches = Array.isArray(payload)
+    ? [{field: '(root array)', value: payload}]
+    : fields(payload, LIST_FIELDS).filter(x => Array.isArray(x.value));
+  // More than one list candidate is ambiguous, even if both lists happen to be empty.
+  if (matches.length !== 1) return {list: [], listField: null, issue: matches.length ? 'ambiguous_list' : 'missing_list'};
+  const {field, value} = matches[0];
+  if (!value.every(object)) return {list: [], listField: field, issue: 'invalid_records'};
+  return {list: value, listField: field, issue: null};
 }
 
-// Resolves "more pages?" and the continuation cursor as an opaque string.
-// hasMore: true | false | null. null means pagination could NOT be determined from the
-// response — the caller must mark the result Partial and say why. The cursor is passed
-// through as String(value) untouched; it is never generated or modified.
-export function parsePagination(payload) {
-  const found = { more: null, cursor: null };
-  const probe = obj => {
-    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return;
-    if (!found.more) {
-      const m = firstDefined(obj, MORE_FIELDS);
-      if (m && typeof m.value === 'boolean') found.more = m;
-    }
-    if (!found.cursor) {
-      const c = firstDefined(obj, CURSOR_FIELDS);
-      if (c && (typeof c.value === 'string' || typeof c.value === 'number')) found.cursor = c;
-    }
-  };
-  probe(payload);
-  for (const c of CONTAINER_FIELDS) probe(payload && payload[c]);
-  // Two levels deep: e.g. { data: { pagination: { more, next } } } — the paging block
-  // may sit inside the response envelope's own container.
-  for (const c of CONTAINER_FIELDS) {
-    const inner = payload && payload[c];
-    if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
-      for (const c2 of CONTAINER_FIELDS) probe(inner[c2]);
-    }
-  }
-
-  const hasMore = found.more ? found.more.value : null;
-  // A boolean "more" that is false but WITH a cursor present is contradictory — the
-  // cursor wins as evidence of another page only when "more" is absent entirely.
-  let hasMoreResolved = hasMore;
-  if (hasMore === null && found.cursor) hasMoreResolved = true;
-  if (hasMoreResolved === true && !found.cursor) {
-    // More pages exist but no continuation pointer was provided: partial, never invented.
-    return { hasMore: true, nextCursor: null, moreField: found.more ? found.more.field : null, cursorField: null, indeterminate: 'cursor' };
-  }
-  if (hasMoreResolved === null) {
-    return { hasMore: null, nextCursor: null, moreField: null, cursorField: found.cursor ? found.cursor.field : null, indeterminate: 'more_flag' };
-  }
-  return {
-    hasMore: hasMoreResolved,
-    nextCursor: found.cursor && hasMoreResolved === true ? String(found.cursor.value) : null,
-    moreField: found.more ? found.more.field : null,
-    cursorField: found.cursor ? found.cursor.field : null,
-    indeterminate: null,
-  };
+export function parsePagination(payload, requestedCursor = null) {
+  const flags = fields(payload, MORE_FIELDS);
+  const cursors = fields(payload, CURSOR_FIELDS);
+  const moreField = flags[0]?.field ?? null;
+  const cursorField = cursors[0]?.field ?? null;
+  const base = {moreField, cursorField};
+  const partial = (indeterminate, hasMore = null) => ({...base, hasMore, nextCursor: null, indeterminate});
+  const list = extractList(payload);
+  if (list.issue) return partial(list.issue);
+  if (!flags.length) return partial('more_flag');
+  if (flags.some(x => typeof x.value !== 'boolean')) return partial('invalid_more_flag');
+  const hasMore = flags[0].value;
+  if (flags.some(x => x.value !== hasMore)) return partial('conflicting_more_flags');
+  const present = cursors.filter(x => x.value !== null && x.value !== undefined);
+  // Null/absent is allowed only when the provider explicitly reports an end.
+  if (present.some(x => !opaque(x.value))) return partial('invalid_cursor', hasMore);
+  if (present.length && cursors.some(x => x.value == null)) return partial('conflicting_cursors', hasMore);
+  if (present.some(x => x.value !== present[0].value)) return partial('conflicting_cursors', hasMore);
+  if (!hasMore && present.length) return partial('contradictory_end');
+  if (hasMore && !present.length) return partial('cursor', true);
+  const nextCursor = hasMore ? present[0].value : null;
+  if (hasMore && nextCursor === requestedCursor) return partial('repeated_cursor', true);
+  return {...base, hasMore, nextCursor, indeterminate: null};
 }
 
-// Structural map for the admin-only diag mode: FIELD NAMES ONLY, never values, so no
-// provider payload ever reaches the browser through diagnostics.
+const reasons = {
+  missing_list: 'The provider record list was not recognised.',
+  ambiguous_list: 'The response contains multiple candidate record lists.',
+  invalid_records: 'The provider list contains a malformed record.',
+  more_flag: 'The provider did not explicitly report whether more pages exist.',
+  invalid_more_flag: 'A provider more-pages flag is not a boolean.',
+  conflicting_more_flags: 'Provider more-pages flags disagree.',
+  cursor: 'The provider reports more pages without a continuation cursor.',
+  invalid_cursor: 'A continuation cursor is not a non-empty opaque string.',
+  conflicting_cursors: 'Provider continuation cursor fields disagree.',
+  contradictory_end: 'The provider reports the end of pagination but also supplies a continuation cursor.',
+  repeated_cursor: 'The provider returned the same continuation cursor as the request.',
+  refund_unavailable: 'The provider refund endpoint is unavailable for this account.'
+};
+export function paginationReason(issue) { return issue ? (reasons[issue] ?? 'Provider pagination is indeterminate.') : null; }
+
 export function describeStructure(payload) {
-  const topKeys = payload && typeof payload === 'object' && !Array.isArray(payload) ? Object.keys(payload).sort() : [];
-  const containers = {};
-  for (const c of CONTAINER_FIELDS) {
-    const inner = payload && payload[c];
-    if (inner && typeof inner === 'object' && !Array.isArray(inner)) containers[c] = Object.keys(inner).sort();
-  }
-  const { list, listField } = extractList(payload);
-  const recordKeys = list.length && list[0] && typeof list[0] === 'object' ? Object.keys(list[0]).sort() : [];
+  const {list, listField, issue} = extractList(payload);
   const page = parsePagination(payload);
+  const nodes = containers(payload);
+  const map = Object.fromEntries(nodes.filter(n => n.path).map(n => [n.path, Object.keys(n.value).sort()]));
   return {
-    top_level_keys: topKeys,
-    containers,
+    top_level_keys: object(payload) ? Object.keys(payload).sort() : [],
+    containers: map,
     list_field: listField,
     list_length: list.length,
-    first_record_keys: recordKeys,
+    list_issue: issue,
+    first_record_keys: list[0] ? Object.keys(list[0]).sort() : [],
     pagination: {
       more_field: page.moreField,
       cursor_field: page.cursorField,
-      has_more_resolved: page.hasMore === null ? 'indeterminate' : page.hasMore,
-      indeterminate_reason: page.indeterminate,
-    },
+      has_more_resolved: page.indeterminate ? 'indeterminate' : page.hasMore,
+      indeterminate_reason: page.indeterminate
+    }
   };
 }
