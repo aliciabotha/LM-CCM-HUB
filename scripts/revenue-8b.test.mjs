@@ -477,6 +477,10 @@ test('8B missing explicit pagination state is partial',async()=>{
  previewPages=[{mode:'preview',has_more:false,rows:[tx('a','done','25')]}];refundPages=[{mode:'refunds',pagination_state:'determined',has_more:false,refund_source:'provider',rows:[]}];
  await mod.runFullPreview();assert.equal(S().full.accounts[0].status,'partial');assert.equal(S().full.reconciliation.perCurrency[0].net_after_refunds,null);
 });
+test('8B epoch-millisecond string is included in timezone summaries',()=>{
+ const rows=[tx('epoch','done','25','USD','1764631800000')];const s=mod.__test.summarize(rows,'UTC');
+ assert.equal(s.daily.length,1);assert.equal(s.daily[0].sum,25);assert.equal(s.weekly.length,1);assert.equal(s.monthly.length,1);
+});
 let pass=0,fail=0;
 for(const r of results){
  try{await r.run();pass++;console.log('PASS '+r.name)}
