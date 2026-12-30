@@ -43,6 +43,14 @@ globalThis.fetch=async (url,opts={})=>{
  let body=null;try{body=opts.body?JSON.parse(opts.body):null}catch{}
  if(u.includes('/auth/v1/token?grant_type=password'))return json(200,{access_token:jwtWith({sub:'uid-1'}),refresh_token:'r'});
  if(u.includes('/rest/v1/ccm_staff?'))return json(200,[{user_id:'uid-1',role:staffRole,enabled:true,display_name:'Admin'}]);
+ if(u.includes('/functions/v1/ccm-revenue-history-pilot')){
+  calls.push({url:u,body});
+  if(queue.length)return queue.shift()();
+  if(body.action==='capabilities')return json(200,{pilot_enabled:false,max_accounts:2,max_days:7,ledger_imports_enabled:false,scheduling_enabled:false});
+  if(body.action==='prepare')return json(200,{plan:ACC,approved:false});
+  if(body.action==='status')return json(200,{plan:ACC,approved:false,date_from:'2026-12-23',date_to:'2026-12-29',tasks:[{endpoint:'transactions',pages:0,inserted:0},{endpoint:'refunds',pages:0,inserted:0}]});
+  return json(400,{});
+ }
  if(u.includes('/functions/v1/ccm-infloww-revenue')){
   calls.push({url:u,body});
   if(queue.length)return queue.shift()();
@@ -510,6 +518,23 @@ test('8C all scopes keep identical references separated by account and no networ
 });
 test('8C rehearsal controls only appear on administrator import centre',async()=>{
  await loginAs('admin');await mod.ensure();mod.__test.setTab('imports');assert.match(mod.revenueView(),/Phase 8C — Historical sync rehearsal/);assert.match(mod.revenueView(),/DEMO — fictional data only/);await loginAs('management');await mod.ensure();mod.__test.setTab('imports');assert.doesNotMatch(mod.revenueView(),/Prepare demo sync/);
+});
+const pilotClick=async key=>{for(const fn of globalThis.__docListeners.click||[])await fn({target:{closest:()=>({dataset:{[key]:''}})}})};
+test('8C2 locked admin panel and metadata-only preparation',async()=>{
+ await loginAs('admin');await mod.ensure();mod.__test.setAccounts(accountRows);mod.__test.setTab('imports');reset();
+ assert.match(html(),/Restricted real-data pilot/);assert.match(html(),/<button disabled>Run real-data pilot/);assert.match(html(),/data-pilot-prepare disabled/);
+ await pilotClick('pilotCheck');assert.match(html(),/Backend lock verified/);assert.deepEqual(calls.map(x=>x.body.action),['capabilities']);
+ S().pilot.a=ACC;S().pilot.b=ACC2;await pilotClick('pilotPrepare');assert.deepEqual(calls.map(x=>x.body.action),['capabilities','prepare','status']);assert.equal(calls[1].body.accounts.length,2);assert.match(html(),/Not approved/);assert.match(html(),/<button disabled>Run real-data pilot/);
+ await assert.rejects(transport.revenuePilot('step',{plan:ACC}),/locked/);assert.equal(calls.length,3);
+});
+test('8C2 invalid scope and unexpected caps fail closed',async()=>{
+ await loginAs('admin');await mod.ensure();mod.__test.setAccounts(accountRows);mod.__test.setTab('imports');reset();
+ await pilotClick('pilotCheck');S().pilot.a=ACC;S().pilot.b=ACC;await pilotClick('pilotPrepare');assert.match(html(),/different eligible accounts/);assert.equal(calls.length,1);
+ S().pilot.b='';S().pilot.from='2000-01-01';await pilotClick('pilotPrepare');assert.match(html(),/one to seven completed UTC days/);assert.equal(calls.length,1);
+ when(()=>json(200,{pilot_enabled:true}));await pilotClick('pilotCheck');assert.match(html(),/planning blocked/i);assert.match(html(),/data-pilot-prepare disabled/);
+});
+test('8C2 management cannot use pilot transport or see controls',async()=>{
+ await loginAs('management');await mod.ensure();mod.__test.setTab('imports');reset();assert.doesNotMatch(html(),/Restricted real-data pilot/);await assert.rejects(transport.revenuePilot('capabilities'),/Administrator session required/);assert.equal(calls.length,0);
 });
 let pass=0,fail=0;
 for(const r of results){
