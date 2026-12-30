@@ -38,6 +38,24 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
  const staffName=uid=>staff.find(s=>s.user_id===uid)?.display_name||"Staff member";
  const rosterName=id=>nameRoster.find(n=>n.id===id)?.name||"Former roster name";
  const currentNamedCcm=id=>creator(id)?.ccm_name_id?rosterName(creator(id).ccm_name_id):"";
+ // Display cell for a creator's CCM: the roster name is always shown first; once the
+ // name is linked to a staff login, the linked person's name/email replaces the
+ // "no account yet" placeholder.
+ const rosterLinked=id=>{const n=nameRoster.find(x=>x.id===id);return n&&n.user_id?{displayName:n.linked_display_name||"",email:n.linked_email||""}:null};
+ const ccmCell=c=>{
+  const namedId=c?.ccm_name_id;
+  if(!namedId){
+   const ms=activeMembershipsFor(c.id);
+   return esc(ms.map(m=>staffName(m.user_id)+(m.is_primary?" (primary)":"")).join(", ")||"—");
+  }
+  const linked=rosterLinked(namedId);
+  let namePart=esc(currentNamedCcm(c.id))+' <span class="badge '+(linked?"green":"amber")+'">'+(linked?"linked":"no account yet")+"</span>";
+  const ms=activeMembershipsFor(c.id);
+  const linkedLogins=ms.map(m=>staffName(m.user_id)+(m.is_primary?" (primary)":""));
+  if(linked)namePart+='<br><small class="muted">'+esc(linked.email||linked.displayName||"Linked staff account")+'</small>';
+  else if(linkedLogins.length)namePart+='<br><small class="muted">Linked: '+esc(linkedLogins.join(", "))+'</small>';
+  return namePart;
+ };
  function filterCreators(){
   const q=creatorFilter.q.toLowerCase();
   return creators.filter(c=>{
@@ -86,11 +104,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   h+='<div class="kpis">'+kpi("Creators shown",rows.length,creators.length+" total in live database")+kpi("Mapped accounts",accounts.filter(a=>!a.archived_at&&a.creator_id).length,"of "+accounts.filter(a=>!a.archived_at).length+" active source accounts")+kpi("Unmapped",unmapped().length,"Awaiting review")+'</div>';
   if(!rows.length)return h+'<div class="pane">No creators match. '+(creators.length?"Adjust the filters.":"Create the first creator record.")+'</div>';
   return h+table(["Creator","Status","FIN ID","Infloww ID","Infloww accounts","Social accounts","CCMs",""],rows.map(c=>{
-   const ms=activeMembershipsFor(c.id);
-   const named=currentNamedCcm(c.id);
-   const loginCcms=ms.map(m=>staffName(m.user_id)+(m.is_primary?" (primary)":""));
-   const ccmCell=named?esc(named)+' <span class="badge gray">no account yet</span>'+(loginCcms.length?'<br><small class="muted">Linked: '+esc(loginCcms.join(", "))+'</small>':""):esc(loginCcms.join(", ")||"—");
-   return '<tr data-cm-expand="'+c.id+'"><td><strong>'+esc(c.display_name)+'</strong>'+(c.archived_at?' <span class="badge gray">Archived '+dayOnly(c.archived_at)+'</span>':"")+'</td><td>'+statusPill(c.status)+'</td><td>'+esc(c.fin_creator_id||"—")+'</td><td>'+esc(c.infloww_creator_id||"—")+'</td><td>'+iwFor(c.id).length+'</td><td>'+accountsFor(c.id).length+'</td><td>'+ccmCell+'</td><td class="si-actions">'+button("Open profile",'data-cm-open="'+c.id+'"',"small")+'</td></tr>';
+   return '<tr data-cm-expand="'+c.id+'"><td><strong>'+esc(c.display_name)+'</strong>'+(c.archived_at?' <span class="badge gray">Archived '+dayOnly(c.archived_at)+'</span>':"")+'</td><td>'+statusPill(c.status)+'</td><td>'+esc(c.fin_creator_id||"—")+'</td><td>'+esc(c.infloww_creator_id||"—")+'</td><td>'+iwFor(c.id).length+'</td><td>'+accountsFor(c.id).length+'</td><td>'+ccmCell(c)+'</td><td class="si-actions">'+button("Open profile",'data-cm-open="'+c.id+'"',"small")+'</td></tr>';
   }));
  }
  function creatorProfile(id){
@@ -100,10 +114,11 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   const ccmsActive=ms.filter(m=>!m.ended_at);
   const primaryPrimary=ccmsActive.filter(m=>m.is_primary).length;
   let h=head(c.display_name+" — Creator 360",[c.status,"FIN "+(c.fin_creator_id||"—"),"Infloww "+(c.infloww_creator_id||"—")].join(" · "),button("Back to creators",'data-cm-action="back"'));
-  h+='<div class="kpis">'+kpi("Infloww accounts",iws.length,iws.filter(a=>!a.archived_at).length+" active · "+iws.filter(a=>a.archived_at).length+" archived")+kpi("Social accounts",acs.length,acs.filter(a=>a.mapping_role==="primary").length+" primary · "+acs.filter(a=>a.mapping_role==="secondary").length+" secondary")+kpi("Assigned CCMs",ccmsActive.length,primaryPrimary+" primary")+'</div>';
+  h+='<div class="kpis">'+kpi("Infloww accounts",iws.length,iws.filter(a=>!a.archived_at).length+" active · "+iws.filter(a=>a.archived_at).length+" archived")+kpi("Social accounts",acs.length,acs.filter(a=>a.mapping_role==="primary").length+" primary · "+acs.filter(a=>a.mapping_role==="secondary").length+" secondary")+kpi("Assigned CCMs",ccmsActive.length,currentNamedCcm(id)?currentNamedCcm(id)+(rosterLinked(creator(id).ccm_name_id)?" · linked":" · awaiting login"):primaryPrimary+" primary")+'</div>';
   if(isAdmin())h+='<div class="actions">'+button("Edit creator",'data-cm-edit="'+c.id+'"')+button(c.archived_at?"Restore":"Archive",'data-cm-archive="'+c.id+'"')+(c.archived_at?"":button("Assign CCM",'data-cm-assign="'+c.id+'"')+button("Assign named CCM",'data-cm-nameassign="'+c.id+'"',"primary")+button("Transfer primary",'data-cm-transfer="'+c.id+'"')+button("Map accounts",'data-cm-map="'+c.id+'"'))+'</div>';
-  if(isAdmin()&&currentNamedCcm(id))h+='<div class="note">Named CCM: <strong>'+esc(currentNamedCcm(id))+'</strong>'+(creator(id).ccm_name_assigned_at?' · assigned '+dayOnly(creator(id).ccm_name_assigned_at):"")+'. When this person accepts their staff invitation, link their account from the Staff tab and every model assigned to them converts to a real login automatically.</div>';
-  h+='<div class="split"><section class="panel"><h2>CCM assignments</h2>'+(ms.length?table(["CCM","Role","Primary","Assigned","Coverage","Ended","Reason",""],ms.map(m=>'<tr><td>'+esc(staffName(m.user_id))+'</td><td>'+esc(m.role)+'</td><td>'+(m.is_primary?"Yes":"")+'</td><td>'+dayOnly(m.assigned_at)+'</td><td>'+(m.role==='covering'?dayOnly(m.coverage_start)+" – "+dayOnly(m.coverage_until):"—")+'</td><td>'+(m.ended_at?dayOnly(m.ended_at):"Active")+'</td><td>'+esc(m.ended_reason||(m.handover_note?"Note: "+m.handover_note:"—"))+'</td><td class="si-actions">'+(isAdmin()&&!m.ended_at?button("End",'data-cm-end="'+m.id+'" data-cm-creator="'+c.id+'"',"small"):"")+'</td></tr>')):'<p class="muted">No CCM assignments.</p>')+'</section>';
+  if(currentNamedCcm(id))h+='<div class="note">Named CCM: <strong>'+esc(currentNamedCcm(id))+'</strong>'+(rosterLinked(creator(id).ccm_name_id)?' <span class="badge green">linked to '+esc(rosterLinked(creator(id).ccm_name_id).email||rosterLinked(creator(id).ccm_name_id).displayName||"a staff login")+'</span>':' <span class="badge amber">no account yet</span>')+(creator(id).ccm_name_assigned_at?' · assigned '+dayOnly(creator(id).ccm_name_assigned_at):"")+'. When this person accepts their staff invitation, link their account from the Staff tab and every model assigned to them converts to a real login automatically.</div>';
+  const namedRow=currentNamedCcm(id)?'<tr><td><strong>'+esc(currentNamedCcm(id))+'</strong>'+(rosterLinked(creator(id).ccm_name_id)?'<br><small class="muted">'+esc(rosterLinked(creator(id).ccm_name_id).email||rosterLinked(creator(id).ccm_name_id).displayName||"Linked staff account")+'</small>':' <span class="badge amber">no account yet</span>')+'</td><td>named</td><td>—</td><td>'+dayOnly(creator(id).ccm_name_assigned_at||creator(id).created_at)+'</td><td>—</td><td>Active</td><td>'+esc("Assigned as the named CCM for this model")+'</td><td></td></tr>':'';
+  h+='<div class="split"><section class="panel"><h2>CCM assignments</h2>'+(ms.length||namedRow?table(["CCM","Role","Primary","Assigned","Coverage","Ended","Reason",""],[namedRow,...ms.map(m=>'<tr><td>'+esc(staffName(m.user_id))+'</td><td>'+esc(m.role)+'</td><td>'+(m.is_primary?"Yes":"")+'</td><td>'+dayOnly(m.assigned_at)+'</td><td>'+(m.role==='covering'?dayOnly(m.coverage_start)+" – "+dayOnly(m.coverage_until):"—")+'</td><td>'+(m.ended_at?dayOnly(m.ended_at):"Active")+'</td><td>'+esc(m.ended_reason||(m.handover_note?"Note: "+m.handover_note:"—"))+'</td><td class="si-actions">'+(isAdmin()&&!m.ended_at?button("End",'data-cm-end="'+m.id+'" data-cm-creator="'+c.id+'"',"small"):"")+'</td></tr>')]):'<p class="muted">No CCM assignments.</p>')+'</section>';
   h+='<section class="panel"><h2>Mapped social accounts</h2>'+(acs.length?table(["Platform","Handle (current)","Class","Status","Verified","History",""],acs.map(a=>{const u=safe(a.profile_url);return '<tr><td>'+esc(a.platform)+'</td><td>'+(u?'<a href="'+esc(u)+'" target="_blank" rel="noopener noreferrer">'+esc(a.current_handle||a.handle)+'</a>':esc(a.current_handle||a.handle))+'</td><td>'+(a.mapping_role?'<span class="badge '+(a.mapping_role==="primary"?"green":"gray")+'">'+esc(a.mapping_role)+'</span>':'—')+'</td><td>'+accPill(a.account_status)+'</td><td>'+dayOnly(a.mapping_verified_at)+'</td><td>'+histSummary(a.id)+'</td><td class="si-actions">'+(isAdmin()?button("History",'data-cm-hist="'+a.id+'"',"small"):"")+'</td></tr>'})):'<p class="muted">No accounts mapped.</p>')+'</section></div>';
   h+=iwPanel(id);
   h+='<section class="panel"><h2>Audit history (recorded by the database)</h2>'+(events.length?table(["When","Event","Detail"],events.slice(0,50).map(e=>'<tr><td>'+fmt(e.occurred_at)+'</td><td>'+esc(e.event_type)+'</td><td class="audit-detail">'+esc(JSON.stringify(e.detail||{}).slice(0,180))+'</td></tr>')):'<p class="muted">No recorded changes yet.</p>')+'</section>';
