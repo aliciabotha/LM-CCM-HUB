@@ -192,7 +192,7 @@ Deno.serve(async (req: Request) => {
 
     let feed: {
       events?: unknown; complaints?: unknown; notes?: unknown;
-      counts?: Row; last_sync?: string; unmatched_model_names?: unknown;
+      counts?: Row; last_sync?: Row | string | null; unmatched_model_names?: unknown;
     } | null = null;
     try {
       feed = await feedRes.json();
@@ -291,32 +291,44 @@ Deno.serve(async (req: Request) => {
     // ---------- retire rows the feed no longer returns ----------
     // Rows last synced BEFORE this run started, inside the window, were absent from
     // this feed response — remove them so the mirror matches the feed exactly.
+    // Date columns compare as calendar dates; the complaint column is a timestamp.
     let removed = 0;
-    for (const [table, dateCol] of [
-      ['ccm_model_calendar_events', 'event_date'],
-      ['ccm_model_calendar_complaints', 'complaint_at'],
-      ['ccm_model_calendar_notes', 'note_date'],
-    ] as [string, string][]) {
-      const { data: stale, error } = await admin
-        .from(table)
-        .select('id')
-        .lt('synced_at', started)
-        .or(`${dateCol}.gte.${start},${dateCol}.is.null`)
-        .lt(dateCol, end + 'T23:59:59');
-      // Feed windows are date-based; notes/events use dates, complaints a timestamp.
-      const { data: reallyStale, error: staleErr } = error || !stale
-        ? { data: null, error }
-        : { data: stale, error: null };
-      if (staleErr || !reallyStale || !reallyStale.length) continue;
-      const ids = reallyStale.map((r) => (r as Row).id);
-      const { error: delErr } = await admin.from(table).delete().in('id', ids);
-      if (delErr) throw new Error('Mirror cleanup failed for ' + table + '.');
-      removed += ids.length;
+    for (const [table, dateCol, isTimestamp] of [
+      ['ccm_model_calendar_events', 'event_date', false],
+      ['ccm_model_calendar_complaints', 'complaint_at', true],
+      ['ccm_model_calendar_notes', 'note_date', false],
+    ] as [string, string, boolean][]) {
+      try {
+        const { data: stale, error } = await admin
+          .from(table)
+          .select('id')
+          .lt('synced_at', started)
+          .or(`${dateCol}.gte.${start},${dateCol}.is.null`)
+          .lte(dateCol, isTimestamp ? end + 'T23:59:59Z' : end);
+        if (error) throw new Error('Mirror cleanup query failed for ' + table + '.');
+        if (!stale || !stale.length) continue;
+        const ids = stale.map((r) => String((r as Row).id));
+        const { error: delErr } = await admin.from(table).delete().in('id', ids);
+        if (delErr) throw new Error('Mirror cleanup delete failed for ' + table + '.');
+        removed += ids.length;
+      } catch (cleanupErr) {
+        // Cleanup is best-effort: mirror rows were already upserted, so a cleanup
+        // failure must not turn a successful refresh into an error. Leftover stale
+        // rows are retried on the next run.
+        console.error('ccm-calendar-sync stale cleanup skipped:', cleanupErr instanceof Error ? cleanupErr.message : cleanupErr);
+      }
     }
 
     const finished = new Date().toISOString();
     const unmatched = Array.isArray(feed.unmatched_model_names) ? feed.unmatched_model_names.map(String) : [];
-    const sourceLastSync = feed.last_sync ? new Date(feed.last_sync).toISOString() : null;
+    // V2 sends last_sync as an object ({synced_at,status,message,...}) or null;
+    // a bare timestamp string is also accepted. Unparseable values become null
+    // instead of throwing after the mirror writes have completed.
+    const lastSyncRaw = feed.last_sync && typeof feed.last_sync === 'object'
+      ? (feed.last_sync as Row).synced_at
+      : feed.last_sync;
+    const lastSyncMs = lastSyncRaw == null ? NaN : Date.parse(String(lastSyncRaw));
+    const sourceLastSync = Number.isFinite(lastSyncMs) ? new Date(lastSyncMs).toISOString() : null;
     const received = feed.counts
       ? Number(feed.counts.events ?? 0) + Number(feed.counts.complaints ?? 0) + Number(feed.counts.notes ?? 0)
       : evRows.length + coRows.length + noRows.length;
@@ -343,6 +355,7 @@ Deno.serve(async (req: Request) => {
       unmatched_model_names: unmatched, source_last_sync: sourceLastSync, synced_at: finished,
     });
   } catch (err) {
+    console.error('ccm-calendar-sync failed:', err instanceof Error ? err.message : err);
     // Release the lease and record the failure best-effort; never leak internals.
     try {
       const admin = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!);
