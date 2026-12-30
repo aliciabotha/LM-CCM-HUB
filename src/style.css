@@ -131,7 +131,10 @@ body.dark .mc-chip.unmatched{color:#e0aa5e}
 /* PPV analytics: filter pickers, presets, freshness line */
 .ppv-picker{margin-bottom:10px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
 .ppv-picker summary{cursor:pointer;padding:9px 12px;font-size:13px;font-weight:600;color:var(--ink)}
-.ppv-picker-body{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:4px 14px;padding:4px 12px 12px}
+.ppv-picker-body{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:6px 22px;padding:8px 12px 14px}
+.ppv-choice{min-width:0;display:flex;align-items:center;gap:8px;padding:6px 4px;border-radius:6px;line-height:1.3}
+.ppv-choice:hover{background:var(--soft)}
+.ppv-choice span{min-width:0;overflow-wrap:anywhere}
 .ppv-presets{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:10px}
 .ppv-preset{display:inline-flex;align-items:center;gap:2px}
 .ppv-preset button[data-ppv-preset-del]{padding:2px 6px;line-height:1}

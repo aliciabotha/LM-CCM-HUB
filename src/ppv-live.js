@@ -94,7 +94,7 @@ export function createPpvLive({render,toast}){
   if(state.statusState!=='ok'){need=true;loadStatus()}
   if(state.accounts===null&&!state.accountsError){need=true;loadAccounts()}
   if(state.employees===null&&!state.employeesError){need=true;loadEmployees()}
-  if(need){R();await Promise.allSettled([statusP(),accountsP(),employeesP()]);if(state.tab==='overview'&&state.chat.state==='idle')loadChat();R()}
+  if(need){R();await Promise.allSettled([statusP,accountsP,employeesP]);if(state.tab==='overview'&&state.chat.state==='idle')loadChat();R()}
   else if(state.chat.state==='idle')loadChat();
  }
  let statusP,accountsP,employeesP;
@@ -386,7 +386,7 @@ export function createPpvLive({render,toast}){
   if(!pids.length)return '<p class="muted">No linked Infloww accounts yet. Link creator accounts in the Infloww Creator Import page first.</p>';
   return '<details class="ppv-picker"><summary>Creators ('+state.creatorIds.length+'/'+pids.length+' selected — max 10 per request)</summary><div class="ppv-picker-body">'
    +'<div class="inline">'+btn('All','data-ppv-allc','small')+btn('None','data-ppv-nonec','small')+'</div>'
-   +pids.slice(0,60).map(pid=>'<label class="check"><input type="checkbox" data-ppv-cid="'+esc(pid)+'" '+(state.creatorIds.includes(pid)?'checked':'')+'> '+esc(creatorName(pid))+' <small class="muted">#'+esc(pid)+'</small></label>').join('')
+   +pids.slice(0,60).map(pid=>'<label class="check ppv-choice"><input type="checkbox" data-ppv-cid="'+esc(pid)+'" '+(state.creatorIds.includes(pid)?'checked':'')+'> <span>'+esc(creatorName(pid))+'</span></label>').join('')
    +'</div></details>';
  }
  function employeePicker(){
@@ -432,7 +432,7 @@ export function createPpvLive({render,toast}){
     +'<section class="panel"><h2>PPVs sent by creator</h2>'+bars(state.chat.rows.map(r=>({label:creatorName(r.platformPid),value:Number(r.ppvsSent)||0})),int)+'</section>'
     +'<section class="panel" style="margin-top:16px"><div class="tablehead"><h2>Chat summary per creator</h2><span>'+btn('Export CSV','data-ppv-export="chat:csv"','small')+btn('Export JSON','data-ppv-export="chat:json"','small')+'</span></div>'
     +'<div class="tablewrap"><table><thead><tr><th>Creator</th><th>Reply time</th><th>Fans chatted</th><th>Messages sent</th><th>PPVs sent</th></tr></thead><tbody>'
-    +state.chat.rows.map(r=>'<tr><td><strong>'+esc(creatorName(r.platformPid))+'</strong><small>#'+esc(r.platformPid)+'</small></td><td>'+secs(r.replyTime)+'</td><td>'+int(r.fansChatted)+'</td><td>'+int(r.messagesSent)+'</td><td>'+int(r.ppvsSent)+'</td></tr>').join('')
+    +state.chat.rows.map(r=>'<tr><td><strong>'+esc(creatorName(r.platformPid))+'</strong></td><td>'+secs(r.replyTime)+'</td><td>'+int(r.fansChatted)+'</td><td>'+int(r.messagesSent)+'</td><td>'+int(r.ppvsSent)+'</td></tr>').join('')
     +'</tbody></table></div></section>';
   }
   return '<section class="panel">'+filterBar('chat')+'</section>'+body+(c.note?'<div class="note"><small>'+esc(c.note)+'</small></div>':'')+'<div style="margin-top:8px">'+freshness(c)+'</div>';
@@ -541,7 +541,7 @@ export function createPpvLive({render,toast}){
    });
    body='<section class="panel"><div class="tablehead"><h2>Direct unlocks vs mass messaging</h2><span>'+btn('Export CSV','data-ppv-export="compare:csv"','small')+btn('Export JSON','data-ppv-export="compare:json"','small')+'</span></div>'
     +'<div class="tablewrap"><table><thead><tr><th>Creator</th><th>Direct unlocks</th><th>Direct revenue</th><th>Automated purchases</th><th>Automated revenue</th><th>Priority purchases</th><th>Priority revenue</th><th>PPVs sent (chat)</th></tr></thead><tbody>'
-    +rows.map(r=>'<tr><td><strong>'+esc(r.name)+'</strong><small>#'+esc(r.pid)+'</small></td>'
+    +rows.map(r=>'<tr><td><strong>'+esc(r.name)+'</strong></td>'
      +'<td>'+int(r.txCount)+'</td>'
      +'<td>'+(Object.entries(r.txCur).map(([c,v])=>money(v)+' '+c).join(' · ')||'—')+(r.txMissing?' <span class="badge amber">+'+r.txMissing+' missing</span>':'')+'</td>'
      +'<td>'+int(r.auto.purchases)+'</td><td>'+moneyMaybe(r.auto.revenue)+'</td>'
