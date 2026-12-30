@@ -143,7 +143,7 @@ export function createRevenueLive({render,toast:toastFn}){
   // state is 'indeterminate' (server could not verify the provider's more-flag or
   // cursor) is ALWAYS partial with the server's reason — a full page is never silently
   // declared complete, and no cursor is ever invented. Cursors stay opaque strings.
-  const out=[];const seen=new Set();
+  const out=[];const seen=new Set();const cursorsSeen=new Set();
   let cursor=null,page=0,source=kind==='refunds'?'provider':null,note=null,dupes=0,paginationState=null,moreField=null,cursorField=null;
   const maxPages=(state.settings&&state.settings.max_pages_per_run)||40;
   const stop=res=>{res.dupes=dupes;res.paginationState=paginationState;res.moreField=moreField;res.cursorField=cursorField;return res};
@@ -169,32 +169,34 @@ export function createRevenueLive({render,toast:toastFn}){
    }
    if(lastErr)throw lastErr;
    if(!body||typeof body!=='object')throw new Error('The provider response could not be read.');
-   if(kind==='refunds'&&body.refund_source==='unavailable'){source='unavailable';note=body.note||'Refund listing is unavailable for this account.';return stop({rows:out,complete:true,source,note,pages:page})}
-   const rows=Array.isArray(body.rows)?body.rows:[];
+   if(kind==='refunds'&&body.refund_source==='unavailable'){source='unavailable';note=body.note||'Refund listing is unavailable for this account.';paginationState='indeterminate';return stop({rows:out,complete:false,source,note,pages:page})}
+   if(!Array.isArray(body.rows)){paginationState='indeterminate';return stop({rows:out,complete:false,source,note:'The provider record list was not recognised.',pages:page})}
+   const rows=body.rows;
    for(const r of rows){
     const ref=String(kind==='refunds'?(r.external_refund_id||''):r.external_tx_id||'');
     if(ref){if(seen.has(ref)){dupes++;continue}seen.add(ref)}
     out.push(r);
    }
    page++;
-   paginationState=body.pagination_state==='indeterminate'?'indeterminate':'determined';
+   paginationState=body.pagination_state==='determined'?'determined':'indeterminate';
    moreField=body.more_field||null;cursorField=body.cursor_field||null;
-   if(body.pagination_state==='indeterminate'){
+   if(paginationState==='indeterminate'||typeof body.has_more!=='boolean'){
     return stop({rows:out,complete:false,source,note:body.pagination_reason||'Pagination could not be determined from the provider response. Rows up to this point are shown; the result is marked partial.',pages:page});
    }
-   const nextCursor=body.next_cursor||null;
-   const stuck=body.has_more===true&&nextCursor!==null&&nextCursor===cursor;
+   const nextCursor=body.next_cursor;
+   const stuck=body.has_more===true&&typeof nextCursor==='string'&&cursorsSeen.has(nextCursor);
    if(stuck)return stop({rows:out,complete:false,source,note:'Pagination stopped advancing safely (repeated cursor). Rows up to this point are shown; the rest of the window is marked partial.',pages:page});
-   if(body.has_more===true&&!nextCursor)return stop({rows:out,complete:false,source,note:'The provider reported more pages without a cursor to continue. Rows up to this point are shown.',pages:page});
+   if(body.has_more===true&&(typeof nextCursor!=='string'||!nextCursor.trim()))return stop({rows:out,complete:false,source,note:'The provider reported more pages without a cursor to continue. Rows up to this point are shown.',pages:page});
    if(body.has_more!==true)return stop({rows:out,complete:true,source,note,pages:page});
-   cursor=nextCursor;
+   cursorsSeen.add(nextCursor);cursor=nextCursor;
   }
  }
 
  // Reconcile refunds against transactions per currency: refunds matched to a reversed
  // (undo) transaction are NOT subtracted again; unmatched refunds are unresolved diffs.
  function reconcile(txRows,refundRows){
-  const txById=new Map(txRows.map(r=>[String(r.external_tx_id||''),r]));
+  const txKey=(r,id)=>JSON.stringify([String(r.account_id||''),String(r.currency||'UNKNOWN').toUpperCase(),String(id)]);
+  const txById=new Map(txRows.filter(r=>r.external_tx_id).map(r=>[txKey(r,r.external_tx_id),r]));
   const perCur=new Map();
   const bucket=cur=>{
    const c=String(cur||'UNKNOWN').toUpperCase();
@@ -219,17 +221,16 @@ export function createRevenueLive({render,toast:toastFn}){
    const b=bucket(r.currency);
    const amt=r.amount===undefined||r.amount===null?null:Number(r.amount);
    const related=String(r.related_external_tx_id||'');
-   const tx=related?txById.get(related):null;
+   const tx=related?txById.get(txKey(r,related)):null;
    if(tx&&tx.status==='undo'){b.refunds_matched_reversed++;/* already excluded from sales — never subtracted again */}
    else{
-    add(b,'refunds',amt);
-    if(tx&&tx.status==='done')b.refunds_matched_confirmed++;
+    if(tx&&tx.status==='done'){add(b,'refunds',amt);b.refunds_matched_confirmed++;}
     else{b.unresolved.count++;if(amt===null)b.unresolved.missing++;else b.unresolved.sum+=amt;unresolved.push(r)}
    }
   }
   const out=[...perCur.entries()].map(([currency,b])=>{
    const net=b.confirmed.sum-b.refunds.sum;
-   return {currency,confirmed:b.confirmed,provisional:b.provisional,reversed:b.reversed,pending_return:b.pending_return,unknown:b.unknown,fees:b.fees,refunds:b.refunds,refunds_matched_confirmed:b.refunds_matched_confirmed,refunds_matched_reversed:b.refunds_matched_reversed,unresolved:b.unresolved,net_after_refunds:b.refunds.missing>0?null:net};
+   return {currency,confirmed:b.confirmed,provisional:b.provisional,reversed:b.reversed,pending_return:b.pending_return,unknown:b.unknown,fees:b.fees,refunds:b.refunds,refunds_matched_confirmed:b.refunds_matched_confirmed,refunds_matched_reversed:b.refunds_matched_reversed,unresolved:b.unresolved,net_after_refunds:b.refunds.missing>0||b.confirmed.missing>0||b.unresolved.count>0?null:net};
   }).sort((a,b)=>a.currency.localeCompare(b.currency));
   return {perCurrency:out,unresolved};
  }
@@ -310,6 +311,7 @@ export function createRevenueLive({render,toast:toastFn}){
   const allTx=state.full.accounts.flatMap(a=>a.rows.map(r=>({...r,account_id:a.id,account_label:a.label,account_type:a.accountType})));
   const allRf=state.full.accounts.flatMap(a=>a.refundRows.map(r=>({...r,account_id:a.id})));
   state.full.reconciliation=reconcile(allTx,allRf);
+  if(state.full.accounts.some(a=>a.status!=='done'))for(const c of state.full.reconciliation.perCurrency)c.net_after_refunds=null;
   state.full.byCreator=aggregateBy(allTx,'creator_label',r=>r.creator_id||'(unlinked)');
   state.full.byAccount=aggregateBy(allTx,'account',r=>r.account_label);
   state.full.byAccountType=aggregateBy(allTx,'account_type',r=>r.account_type||'other');
@@ -470,14 +472,16 @@ export function createRevenueLive({render,toast:toastFn}){
   const rows=byAccountType.filter(b=>b.currency);
   const byType=new Map();
   for(const b of rows){
-   if(!byType.has(b.label))byType.set(b.label,{label:b.label,total:0,missing:0,currency:b.currency});
-   const g=byType.get(b.label);g.total+=Number(b.sum||0);g.missing+=Number(b.missing||0);
+   const key=JSON.stringify([b.label,b.currency]);
+   if(!byType.has(key))byType.set(key,{label:b.label,total:0,missing:0,currency:b.currency});
+   const g=byType.get(key);g.total+=Number(b.sum||0);g.missing+=Number(b.missing||0);
   }
   const list=[...byType.values()].sort((a,b)=>b.total-a.total);
   if(!list.length)return '<p class="muted">No account-type comparison available yet.</p>';
   const max=Math.max(...list.map(x=>x.total),0.0001);
   return '<div class="rv-bars">'+list.map(x=>{
-   const pct=Math.max(2,Math.round(x.total/max*100));
+   const currencyMax=Math.max(...list.filter(y=>y.currency===x.currency).map(y=>y.total),0.0001);
+   const pct=Math.max(2,Math.round(x.total/currencyMax*100));
    const label=String(x.label||'other').toLowerCase();
    return '<div class="rv-bar-row"><span class="rv-bar-label">'+esc(label==='main'?'Main':label==='free'?'Free':label==='vip'?'VIP':label)+'</span><div class="rv-bar"><i style="width:'+pct+'%"></i></div><small>'+esc(Number(x.total).toFixed(2))+' '+esc(x.currency)+(x.missing?' · '+x.missing+' unavailable':'')+'</small></div>';
   }).join('')+'</div>';
@@ -487,22 +491,17 @@ export function createRevenueLive({render,toast:toastFn}){
  }
 
  function fullPreviewKpis(rec){
-  const cur=rec.perCurrency[0];
-  const gross=rec.perCurrency.reduce((s,c)=>s+c.confirmed.sum,0);
-  const prov=rec.perCurrency.reduce((s,c)=>s+c.provisional.sum,0);
-  const refunds=rec.perCurrency.reduce((s,c)=>s+c.refunds.sum,0);
-  const net=rec.perCurrency.reduce((s,c)=>s+(c.net_after_refunds===null?0:c.net_after_refunds),0);
-  const fees=rec.perCurrency.reduce((s,c)=>s+c.fees.sum,0);
-  const txCount=rec.perCurrency.reduce((s,c)=>s+c.confirmed.count+c.provisional.count,0);
-  const mixed=rec.perCurrency.length>1?'<small>Currencies listed separately below — never summed.</small>':'';
-  return '<div class="kpis">'+
-   kpiCard('Confirmed revenue',esc(Number(gross).toFixed(2))+' '+esc(cur?cur.currency:''),'Finalised transactions only')+
-   kpiCard('Platform fees',esc(Number(fees).toFixed(2))+' '+esc(cur?cur.currency:''),'Fees on finalised transactions; missing fees counted separately')+
-   kpiCard('Provisional revenue',esc(Number(prov).toFixed(2))+' '+esc(cur?cur.currency:''),'Still loading at the provider — can change','amber')+
-   kpiCard('Refunds',esc(Number(refunds).toFixed(2))+' '+esc(cur?cur.currency:''),'Matched to confirmed transactions; reversed originals never deducted twice')+
-   kpiCard('Net after refunds',esc(Number(net).toFixed(2))+' '+esc(cur?cur.currency:''),'Confirmed minus matched refunds')+
-   kpiCard('Transactions',esc(String(txCount)),'Confirmed + provisional; unknown statuses excluded')+
-  '</div>'+mixed;
+  if(!rec.perCurrency.length)return '<p class="muted">No revenue amounts available for this preview.</p>';
+  const complete=state.full.accounts.every(a=>a.status==='done');
+  const fmtKpi=(v,cur,missing=0)=>v===null||v===undefined||missing>0?'<span class="badge amber">Unavailable</span>':esc(Number(v).toFixed(2))+' '+esc(cur);
+  return rec.perCurrency.map(c=>'<h3>Summary — '+esc(c.currency)+'</h3><div class="kpis">'+
+   kpiCard('Confirmed revenue',fmtKpi(c.confirmed.sum,c.currency,c.confirmed.missing),'Finalised transactions retrieved')+
+   kpiCard('Platform fees',fmtKpi(c.fees.sum,c.currency,c.fees.missing),'Fees on finalised transactions')+
+   kpiCard('Provisional revenue',fmtKpi(c.provisional.sum,c.currency,c.provisional.missing),'Still loading at the provider — can change','amber')+
+   kpiCard('Matched refunds',fmtKpi(complete&&c.unresolved.count===0?c.refunds.sum:null,c.currency,c.refunds.missing),'Matched to confirmed transactions; unresolved refunds are separate')+
+   kpiCard('Gross after refunds',fmtKpi(c.net_after_refunds,c.currency),'Confirmed gross minus verified matched refunds; before platform fees')+
+   kpiCard('Transactions',esc(String(c.confirmed.count+c.provisional.count)),'Confirmed + provisional; unknown statuses excluded')+
+  '</div>').join('');
  }
 
  function fullPreviewView(){
@@ -517,7 +516,7 @@ export function createRevenueLive({render,toast:toastFn}){
   }
   h+='<div class="rv-cards">'+f.accounts.map(a=>{
    const cls=a.status==='done'?'green':a.status==='failed'||a.status==='expired'?'red':['running','partial','tx_done'].includes(a.status)?'amber':'gray';
-   const statusLabel={pending:'Pending',running:'Running…',tx_done:'Transactions done',done:'Complete',partial:'Partial',cancelled:'Cancelled',failed:'Failed',skipped:'Skipped',expired:'Session expired'}[a.status]||a.status;
+   const statusLabel={pending:'Pending',running:'Running…',tx_done:'Transactions done',done:'Pages complete',partial:'Partial',cancelled:'Cancelled',failed:'Failed',skipped:'Skipped',expired:'Session expired'}[a.status]||a.status;
    return '<details class="rv-acc-card'+(a.status==='failed'||a.status==='expired'?' rv-acc-fail':'')+'"><summary><span class="badge '+cls+'">'+esc(statusLabel)+'</span><strong>'+esc(a.label)+'</strong><small>'+esc(String(a.tx))+' transaction(s) · '+esc(String(a.refunds))+' refund(s) · '+esc(String(a.pages+ (a.refundPages||0)))+' page(s)</small></summary>'+
     '<div>'+
     '<div class="tablewrap"><table><thead><tr><th>Endpoint</th><th>Pages retrieved</th><th>Unique records</th><th>Duplicates removed</th><th>Pagination</th></tr></thead><tbody>'+
@@ -772,7 +771,8 @@ export function createRevenueLive({render,toast:toastFn}){
   const statuses=state.full.accounts.map(a=>a.status);
   const complete=statuses.length&&statuses.every(s=>s==='done');
   const anyBad=statuses.some(s=>['partial','cancelled','failed','expired'].includes(s));
-  const coverage=complete?'<span class="badge green">Complete</span>':anyBad?'<span class="badge amber">Partial</span>':'<span class="badge amber">Provisional</span>';
+  const reconciled=rec.perCurrency.every(c=>c.unresolved.count===0&&c.refunds.missing===0&&c.confirmed.missing===0);
+  const coverage=complete&&reconciled?'<span class="badge green">Pages complete</span>':complete?'<span class="badge amber">Pages complete — reconciliation unresolved</span>':anyBad?'<span class="badge amber">Partial</span>':'<span class="badge amber">Provisional</span>';
   return '<h3>Currency totals</h3><div class="tablewrap"><table><thead><tr><th>Currency</th><th>Confirmed</th><th>Fees</th><th>Provisional</th><th>Refunds</th><th>Net after refunds</th><th>Unresolved</th><th>Coverage</th></tr></thead><tbody>'+
    rec.perCurrency.map(c=>'<tr><td>'+esc(c.currency)+'</td><td>'+money(c.confirmed.sum,c.currency,c.confirmed.missing)+'</td><td>'+money(c.fees.sum,c.currency,c.fees.missing)+'</td><td>'+money(c.provisional.sum,c.currency,c.provisional.missing)+'</td><td>'+money(c.refunds.sum,c.currency,c.refunds.missing)+'</td><td>'+money(c.net_after_refunds,c.currency,0)+'</td><td>'+(c.unresolved.count?'<span class="badge amber">'+c.unresolved.count+' difference(s)</span>':'<span class="badge green">None</span>')+'</td><td>'+coverage+'</td></tr>').join('')+
    '</tbody></table></div>';
@@ -950,7 +950,7 @@ export function createRevenueLive({render,toast:toastFn}){
  });
  document.addEventListener('change',e=>{
   const d=e.target.dataset;
-  if(d.rvAccount!==undefined){state.accountId=e.target.value;return}
+  if(d.rvAccount!==undefined){state.accountId=e.target.value;R();return}
   if(d.rvFrom!==undefined){state.from=e.target.value;return}
   if(d.rvTo!==undefined){state.to=e.target.value;return}
   if(d.rvLedgerCreator!==undefined){state.ledgerCreator=e.target.value;loadLedger();return}
@@ -965,9 +965,9 @@ export function createRevenueLive({render,toast:toastFn}){
    const id=e.target.value;
    if(e.target.checked){if(!state.multiIds.includes(id))state.multiIds=[...state.multiIds,id]}
    else state.multiIds=state.multiIds.filter(x=>x!==id);
-   return;
+   R();return;
   }
-  if(d.rvCreatorScope!==undefined){state.creatorScope=e.target.value;return}
+  if(d.rvCreatorScope!==undefined){state.creatorScope=e.target.value;R();return}
   if(d.rvAllConfirm!==undefined){state.allConfirmed=e.target.checked;R();return}
   if(d.rvPrepAccount!==undefined){state.prepAccount=e.target.value;loadPrep();return}
  });
