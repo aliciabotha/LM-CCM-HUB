@@ -93,7 +93,7 @@ function freshState(){
   healthState:null,healthError:null,health:[],healthBusyId:'',
   healthQuery:'',healthStatus:'all',healthType:'all',healthCreator:'all',healthSort:'account',healthDir:1,
   tab:'overview',
-  prepAccount:'',prepState:null,prepError:null,prep:null,historyDemo:hdConfig()
+  prepAccount:'',prepState:null,prepError:null,prep:null,historyDemo:hdConfig(),pilot:{a:"",b:"",from:hdIso(Date.now()-7*HDAY),to:hdIso(Date.now()-HDAY),plan:"",status:null,caps:null,busy:false,error:null}
  };
 }
 export function createRevenueLive({render,toast:toastFn}){
@@ -771,6 +771,39 @@ export function createRevenueLive({render,toast:toastFn}){
   return '<div class="note"><strong>Transactions classified as “Other”.</strong><p>The provider types below do not match a standard category and keep their original labels — they are never silently renamed.</p><div class="tablewrap"><table><thead><tr><th>Original provider type</th><th>Count</th></tr></thead><tbody>'+state.full.rawOther.map(r=>'<tr><td>'+esc(r.raw_type)+'</td><td>'+esc(String(r.count))+'</td></tr>').join('')+'</tbody></table></div></div>';
  }
 
+
+ function pilotAccounts(){return (state.accounts||[]).filter(a=>!a.archived_at&&String(a.platform||'').toLowerCase()==='onlyfans'&&String(a.external_account_id||'').trim())}
+ function pilotLabel(a){return (a.source_name||a.source_username||a.id)+(a.account_type?' · '+a.account_type:'')}
+ function pilotLocked(c){return c.caps?.pilot_enabled===false&&c.caps?.ledger_imports_enabled===false&&c.caps?.scheduling_enabled===false&&c.caps?.max_accounts===2&&c.caps?.max_days===7}
+ function pilotView(){
+  const c=state.pilot,accounts=pilotAccounts(),disabled=c.busy?'disabled':'';
+  const options=(selected,other)=>'<option value="">— Choose an account —</option>'+accounts.filter(a=>a.id!==other).map(a=>'<option value="'+esc(a.id)+'" '+(a.id===selected?'selected':'')+'>'+esc(pilotLabel(a))+'</option>').join('');
+  let h='<section class="panel" style="margin-top:16px"><h2>Phase 8C2 — Restricted real-data pilot</h2><div class="note warning"><strong>Pilot execution locked — no live imports or scheduling</strong><p>Administrator planning only. Prepare an unapproved metadata plan for one or two linked accounts and up to seven completed UTC days. No provider requests or ledger writes occur. Execution requires separate approval and a new backend release.</p></div>';
+  h+='<div class="filters"><button class="small" data-pilot-check '+disabled+'>Check backend lock</button><span role="status">'+(pilotLocked(c)?'Backend lock verified · imports and scheduling disabled':c.caps?'Unexpected backend capabilities — planning blocked':'Backend lock not yet verified')+'</span></div>';
+  if(!accounts.length)h+='<p>No eligible linked OnlyFans accounts are loaded. Link accounts or refresh the Revenue Overview first.</p>';
+  h+='<div class="filters"><label>First account <select data-pilot-a '+disabled+'>'+options(c.a,c.b)+'</select></label><label>Second account (optional) <select data-pilot-b '+disabled+'>'+options(c.b,c.a)+'</select></label><label>From (UTC) <input type="date" data-pilot-from value="'+esc(c.from)+'" max="'+esc(daysAgoIso(1))+'" '+disabled+'></label><label>To (UTC) <input type="date" data-pilot-to value="'+esc(c.to)+'" max="'+esc(daysAgoIso(1))+'" '+disabled+'></label></div>';
+  h+='<div class="filters"><button class="primary" data-pilot-prepare '+(c.busy||!pilotLocked(c)||!c.a?'disabled':'')+'>Prepare unapproved plan (metadata only)</button><button disabled>Run real-data pilot (locked)</button></div>';
+  h+='<div class="filters"><label>Plan ID <input data-pilot-plan value="'+esc(c.plan)+'" placeholder="Existing plan UUID" '+disabled+'></label><button class="small" data-pilot-status '+(c.busy||!c.plan?'disabled':'')+'>Refresh plan status</button></div>';
+  if(c.error)h+='<div class="note warning" role="status">'+esc(c.error)+'</div>';
+  if(c.busy)h+='<p role="status">Checking pilot metadata…</p>';
+  if(c.status){const s=c.status,tasks=Array.isArray(s.tasks)?s.tasks:[];h+='<p><strong>Plan status:</strong> '+(s.approved?'Approval recorded; execution remains locked':'Not approved')+' · '+esc(s.date_from)+' → '+esc(s.date_to)+'</p><div class="kpis">'+kpi('Endpoint tasks',String(tasks.length),'Transactions and refunds separately')+kpi('Pages processed',String(tasks.reduce((n,x)=>n+(Number(x.pages)||0),0)),'Metadata checkpoint')+kpi('Staged records',String(tasks.reduce((n,x)=>n+(Number(x.inserted)||0),0)),'Never written to the live ledger')+'</div>';}
+  return h+'</section>';
+ }
+ async function pilotAction(action){
+  if(!isAdmin())return;const c=state.pilot;if(c.busy)return;c.busy=true;c.error=null;R();
+  try{
+   if(action==='capabilities'){c.caps=await t.revenuePilot('capabilities');if(!pilotLocked(c))throw Error('Backend lock could not be verified. Planning blocked.');}
+   if(action==='prepare'){
+    if(!pilotLocked(c))throw Error('Verify the backend lock first.');const accounts=[c.a,c.b].filter(Boolean),eligible=pilotAccounts();
+    if(!c.a||accounts.length>2||new Set(accounts).size!==accounts.length||accounts.some(id=>!eligible.some(a=>a.id===id)))throw Error('Choose one or two different eligible accounts.');
+    const from=hdDate(c.from),to=hdDate(c.to),today=hdDate(hdIso(Date.now()));if(from>to||to>=today||from<today-365*HDAY||to-from>6*HDAY)throw Error('Choose one to seven completed UTC days within the last year.');
+    const prepared=await t.revenuePilot('prepare',{accounts,from:c.from,to:c.to});if(typeof prepared.plan!=='string'||prepared.approved!==false)throw Error('Unexpected preparation response.');c.plan=prepared.plan;c.status=null;
+   }
+   if(action==='status'||action==='prepare'){if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(c.plan))throw Error('Enter a valid plan ID.');c.status=await t.revenuePilot('status',{plan:c.plan});}
+  }catch(err){c.error=err?.message||'Pilot metadata could not be read.';if(action==='capabilities')c.caps=null;}
+  finally{c.busy=false;if(state.pilot===c&&isAdmin())R();}
+ }
+
  function historicalDemoView(){
   const c=state.historyDemo,run=c.run,locked=!!run;
   const option=(value,label,selected)=>'<option value="'+esc(value)+'" '+(selected?'selected':'')+'>'+esc(label)+'</option>';
@@ -963,7 +996,7 @@ export function createRevenueLive({render,toast:toastFn}){
   else if(state.tab==='transactions'&&!isCcm())h+=transactionsTabView();
   else if(state.tab==='refunds'&&!isCcm())h+=refundsTabView();
   else if(state.tab==='health'&&canSeeSync())h+=healthView();
-  else if(state.tab==='imports'&&!isCcm())h+=(isAdmin()?historicalDemoView():'')+importPrepView()+otherInvestigationView();
+  else if(state.tab==='imports'&&!isCcm())h+=(isAdmin()?pilotView()+historicalDemoView():'')+importPrepView()+otherInvestigationView();
   else if(state.tab==='history'&&canSeeSync())h+=syncHistoryView();
   else h='<p class="muted">Choose a tab.</p>';
   return h;
@@ -1022,9 +1055,12 @@ export function createRevenueLive({render,toast:toastFn}){
  function getState(){return state}
 
  document.addEventListener('click',async e=>{
-  const el=e.target.closest('[data-hd-plan],[data-hd-run],[data-hd-pause],[data-hd-reset],[data-hd-replay],[data-rv-preview],[data-rv-reload],[data-rv-ledger-reload],[data-rv-full],[data-rv-cancel],[data-rv-health],[data-rv-health-all],[data-rv-rank],[data-rv-tab],[data-rv-hsort]');
+  const el=e.target.closest('[data-pilot-check],[data-pilot-prepare],[data-pilot-status],[data-hd-plan],[data-hd-run],[data-hd-pause],[data-hd-reset],[data-hd-replay],[data-rv-preview],[data-rv-reload],[data-rv-ledger-reload],[data-rv-full],[data-rv-cancel],[data-rv-health],[data-rv-health-all],[data-rv-rank],[data-rv-tab],[data-rv-hsort]');
   if(!el)return;
   if(isAdmin()){
+   if(el.dataset.pilotCheck!==undefined){await pilotAction('capabilities');return}
+   if(el.dataset.pilotPrepare!==undefined){await pilotAction('prepare');return}
+   if(el.dataset.pilotStatus!==undefined){await pilotAction('status');return}
    const c=state.historyDemo,d=el.dataset;
    if(d.hdPlan!==undefined){if(!c.run){try{c.run=hdCreate(c);c.error=null}catch(err){c.error=err.message}R()}return}
    if(d.hdRun!==undefined){await historicalDemoRun();return}
@@ -1049,6 +1085,7 @@ export function createRevenueLive({render,toast:toastFn}){
  });
  document.addEventListener('change',e=>{
   const d=e.target.dataset;
+  if(isAdmin()&&!state.pilot.busy){const c=state.pilot;const key=[['pilotA','a'],['pilotB','b'],['pilotFrom','from'],['pilotTo','to'],['pilotPlan','plan']].find(([k])=>d[k]!==undefined);if(key){c[key[1]]=e.target.value.trim();if(key[1]==='plan')c.status=null;c.error=null;R();return;}}
   if(isAdmin()&&!state.historyDemo.run){const c=state.historyDemo;let changed=true;
    if(d.hdScope!==undefined){c.scope=e.target.value;c.allConfirmed=false;if(!c.selected.length)c.selected=['demo-a-main'];}
    else if(d.hdAccount!==undefined)c.selected=[e.target.value];
