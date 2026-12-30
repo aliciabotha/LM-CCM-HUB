@@ -1,4 +1,4 @@
-import {configured,signedIn,currentRole,currentUserId,login,logout,disconnect,acceptInvite,inviteRefFromHash,clearInviteRef,setPassword,staffAdmin,loadStaffDirectory,loadMasterCreators,loadMembershipRecords,loadMappingAccounts,loadMappingRejections,loadAuditEvents,restInsert,restUpdate,rpc,socialMappingCommand,reassignAccount,insertMappingRejection,restoreMappingRejection,loadInflowwAccounts,inflowwAccountCommand,loadAccountObservations,loadImportReports} from './supabase-historical.js';
+import {configured,signedIn,currentRole,currentUserId,login,logout,disconnect,acceptInvite,inviteRefFromHash,clearInviteRef,setPassword,staffAdmin,loadStaffDirectory,loadMasterCreators,loadMembershipRecords,loadMappingAccounts,loadMappingRejections,loadAuditEvents,restInsert,restUpdate,rpc,socialMappingCommand,reassignAccount,insertMappingRejection,restoreMappingRejection,loadInflowwAccounts,inflowwAccountCommand,loadAccountObservations,loadImportReports,loadCcmNameRoster,ccmNameCommand} from './supabase-historical.js';
 import {config} from './supabase-config.js';
 import {buildQueues,suggestForAccount,accountSignals} from './mapping-suggestions.js';
 /* Live Creator Master Database module. Fictional demo data lives only in the existing prototype screens and never mixes with these records. */
@@ -20,6 +20,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
  let accountObservations=[],importReports=[];
  let mappingPage=0;const MAPPING_PAGE_SIZE=100;
  let invite=null,staffDir=[],staffError="",staffBusy=false;
+ let nameRoster=[],rosterError="";
  const production=Boolean(config.production);
  const inviteToken=inviteRefFromHash();
  if(inviteToken){clearInviteRef();invite={status:"working"};acceptInvite(inviteToken).then(()=>{invite={status:"ready"};render()}).catch(e=>{invite={status:"error",message:e.message};render()})}
@@ -35,6 +36,8 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
  const unmapped=()=>accounts.filter(a=>!a.archived_at&&!a.creator_id);
  const duplicateAccountsFor=a=>accounts.filter(x=>!x.archived_at&&x.id!==a.id&&x.platform===a.platform&&mappingKey(x.handle)===mappingKey(a.handle));
  const staffName=uid=>staff.find(s=>s.user_id===uid)?.display_name||"Staff member";
+ const rosterName=id=>nameRoster.find(n=>n.id===id)?.name||"Former roster name";
+ const currentNamedCcm=id=>creator(id)?.ccm_name_id?rosterName(creator(id).ccm_name_id):"";
  function filterCreators(){
   const q=creatorFilter.q.toLowerCase();
   return creators.filter(c=>{
@@ -84,7 +87,10 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   if(!rows.length)return h+'<div class="pane">No creators match. '+(creators.length?"Adjust the filters.":"Create the first creator record.")+'</div>';
   return h+table(["Creator","Status","FIN ID","Infloww ID","Infloww accounts","Social accounts","CCMs",""],rows.map(c=>{
    const ms=activeMembershipsFor(c.id);
-   return '<tr data-cm-expand="'+c.id+'"><td><strong>'+esc(c.display_name)+'</strong>'+(c.archived_at?' <span class="badge gray">Archived '+dayOnly(c.archived_at)+'</span>':"")+'</td><td>'+statusPill(c.status)+'</td><td>'+esc(c.fin_creator_id||"—")+'</td><td>'+esc(c.infloww_creator_id||"—")+'</td><td>'+iwFor(c.id).length+'</td><td>'+accountsFor(c.id).length+'</td><td>'+esc(ms.map(m=>staffName(m.user_id)+(m.is_primary?" (primary)":"")).join(", ")||"—")+'</td><td class="si-actions">'+button("Open profile",'data-cm-open="'+c.id+'"',"small")+'</td></tr>';
+   const named=currentNamedCcm(c.id);
+   const loginCcms=ms.map(m=>staffName(m.user_id)+(m.is_primary?" (primary)":""));
+   const ccmCell=named?esc(named)+' <span class="badge gray">no account yet</span>'+(loginCcms.length?'<br><small class="muted">Linked: '+esc(loginCcms.join(", "))+'</small>':""):esc(loginCcms.join(", ")||"—");
+   return '<tr data-cm-expand="'+c.id+'"><td><strong>'+esc(c.display_name)+'</strong>'+(c.archived_at?' <span class="badge gray">Archived '+dayOnly(c.archived_at)+'</span>':"")+'</td><td>'+statusPill(c.status)+'</td><td>'+esc(c.fin_creator_id||"—")+'</td><td>'+esc(c.infloww_creator_id||"—")+'</td><td>'+iwFor(c.id).length+'</td><td>'+accountsFor(c.id).length+'</td><td>'+ccmCell+'</td><td class="si-actions">'+button("Open profile",'data-cm-open="'+c.id+'"',"small")+'</td></tr>';
   }));
  }
  function creatorProfile(id){
@@ -95,7 +101,8 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   const primaryPrimary=ccmsActive.filter(m=>m.is_primary).length;
   let h=head(c.display_name+" — Creator 360",[c.status,"FIN "+(c.fin_creator_id||"—"),"Infloww "+(c.infloww_creator_id||"—")].join(" · "),button("Back to creators",'data-cm-action="back"'));
   h+='<div class="kpis">'+kpi("Infloww accounts",iws.length,iws.filter(a=>!a.archived_at).length+" active · "+iws.filter(a=>a.archived_at).length+" archived")+kpi("Social accounts",acs.length,acs.filter(a=>a.mapping_role==="primary").length+" primary · "+acs.filter(a=>a.mapping_role==="secondary").length+" secondary")+kpi("Assigned CCMs",ccmsActive.length,primaryPrimary+" primary")+'</div>';
-  if(isAdmin())h+='<div class="actions">'+button("Edit creator",'data-cm-edit="'+c.id+'"')+button(c.archived_at?"Restore":"Archive",'data-cm-archive="'+c.id+'"')+(c.archived_at?"":button("Assign CCM",'data-cm-assign="'+c.id+'"')+button("Transfer primary",'data-cm-transfer="'+c.id+'"')+button("Map accounts",'data-cm-map="'+c.id+'"'))+'</div>';
+  if(isAdmin())h+='<div class="actions">'+button("Edit creator",'data-cm-edit="'+c.id+'"')+button(c.archived_at?"Restore":"Archive",'data-cm-archive="'+c.id+'"')+(c.archived_at?"":button("Assign CCM",'data-cm-assign="'+c.id+'"')+button("Assign named CCM",'data-cm-nameassign="'+c.id+'"',"primary")+button("Transfer primary",'data-cm-transfer="'+c.id+'"')+button("Map accounts",'data-cm-map="'+c.id+'"'))+'</div>';
+  if(isAdmin()&&currentNamedCcm(id))h+='<div class="note">Named CCM: <strong>'+esc(currentNamedCcm(id))+'</strong>'+(creator(id).ccm_name_assigned_at?' · assigned '+dayOnly(creator(id).ccm_name_assigned_at):"")+'. When this person accepts their staff invitation, link their account from the Staff tab and every model assigned to them converts to a real login automatically.</div>';
   h+='<div class="split"><section class="panel"><h2>CCM assignments</h2>'+(ms.length?table(["CCM","Role","Primary","Assigned","Coverage","Ended","Reason",""],ms.map(m=>'<tr><td>'+esc(staffName(m.user_id))+'</td><td>'+esc(m.role)+'</td><td>'+(m.is_primary?"Yes":"")+'</td><td>'+dayOnly(m.assigned_at)+'</td><td>'+(m.role==='covering'?dayOnly(m.coverage_start)+" – "+dayOnly(m.coverage_until):"—")+'</td><td>'+(m.ended_at?dayOnly(m.ended_at):"Active")+'</td><td>'+esc(m.ended_reason||(m.handover_note?"Note: "+m.handover_note:"—"))+'</td><td class="si-actions">'+(isAdmin()&&!m.ended_at?button("End",'data-cm-end="'+m.id+'" data-cm-creator="'+c.id+'"',"small"):"")+'</td></tr>')):'<p class="muted">No CCM assignments.</p>')+'</section>';
   h+='<section class="panel"><h2>Mapped social accounts</h2>'+(acs.length?table(["Platform","Handle (current)","Class","Status","Verified","History",""],acs.map(a=>{const u=safe(a.profile_url);return '<tr><td>'+esc(a.platform)+'</td><td>'+(u?'<a href="'+esc(u)+'" target="_blank" rel="noopener noreferrer">'+esc(a.current_handle||a.handle)+'</a>':esc(a.current_handle||a.handle))+'</td><td>'+(a.mapping_role?'<span class="badge '+(a.mapping_role==="primary"?"green":"gray")+'">'+esc(a.mapping_role)+'</span>':'—')+'</td><td>'+accPill(a.account_status)+'</td><td>'+dayOnly(a.mapping_verified_at)+'</td><td>'+histSummary(a.id)+'</td><td class="si-actions">'+(isAdmin()?button("History",'data-cm-hist="'+a.id+'"',"small"):"")+'</td></tr>'})):'<p class="muted">No accounts mapped.</p>')+'</section></div>';
   h+=iwPanel(id);
@@ -187,8 +194,10 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
  }
  function staffView(){
   if(!staffDir.length&&!staffError&&!staffBusy)loadStaffDir();
-  let h='<div class="pane"><div class="actions">'+button("Invite staff member",'data-cm-action="invite"',"primary")+button("Refresh",'data-cm-action="staffreload"')+'</div></div>';
-  h+='<div class="kpis">'+kpi("Staff members",staffDir.length,staffDir.filter(s=>s.enabled).length+" enabled")+kpi("Pending invitations",staffDir.filter(s=>s.enabled&&s.invite_status==="pending").length,"Awaiting password setup")+kpi("Revoked access",staffDir.filter(s=>!s.enabled).length,"Disabled accounts")+'</div>';
+  if(!nameRoster.length&&!rosterError)loadRoster();
+  let h='<div class="pane"><div class="actions">'+button("Invite staff member",'data-cm-action="invite"',"primary")+button("Add CCM name",'data-cm-action="rosteradd"')+button("Refresh",'data-cm-action="staffreload"')+'</div></div>';
+  h+='<div class="kpis">'+kpi("Staff members",staffDir.length,staffDir.filter(s=>s.enabled).length+" enabled")+kpi("Pending invitations",staffDir.filter(s=>s.enabled&&s.invite_status==="pending").length,"Awaiting password setup")+kpi("Revoked access",staffDir.filter(s=>!s.enabled).length,"Disabled accounts")+kpi("CCM names",nameRoster.length,nameRoster.filter(n=>n.user_id).length+" linked to a login")+'</div>';
+  h+=rosterPanel();
   if(staffBusy&&!staffDir.length)return h+'<div class="pane">Loading staff directory…</div>';
   if(staffError)return h+'<div class="note warning"><strong>Staff directory could not be loaded.</strong><p>'+esc(staffError)+'</p></div><button data-cm-action="staffreload">Retry</button>';
   if(!staffDir.length)return h+'<div class="pane">No staff members yet. Invite the first team member.</div>';
@@ -199,6 +208,80 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
     :button("Reinstate",'data-cm-staffreinstate="'+s.user_id+'"',"small");
    return '<tr><td><strong>'+esc(s.display_name||"—")+'</strong></td><td>'+esc(s.email||"—")+'</td><td>'+esc(s.role)+'</td><td>'+status+'</td><td class="si-actions">'+actions+'</td></tr>';
   }));
+ }
+ function rosterPanel(){
+  let h='<section class="panel"><h2>CCM names</h2><p class="muted">Named CCMs work before they have a login. Assign one name per model from the creator profile; when the person accepts their staff invitation, link their account here and every model assigned to them converts to a real login immediately.</p>';
+  if(rosterError)h+='<div class="note warning"><strong>CCM name list could not be loaded.</strong><p>'+esc(rosterError)+'</p></div><button data-cm-action="rosterreload">Retry</button>';
+  else if(!nameRoster.length)h+='<p class="muted">No CCM names yet. Add the first name.</p>';
+  else h+=table(["Name","Assigned models","Login",""],nameRoster.map(n=>{
+   const loginCell=n.user_id
+    ?'<span class="badge green">Linked</span><br><small>'+esc(n.linked_display_name||n.linked_email||n.user_id.slice(0,8))+'</small>'
+    :'<span class="badge amber">No account yet</span>';
+   const actions=(n.user_id?button("Unlink",'data-cm-roster="unlink|'+n.id+'"',"small"):(staffDir.some(s=>s.enabled&&!nameRoster.some(x=>x.user_id===s.user_id))?button("Link account",'data-cm-roster="link|'+n.id+'"',"small"):""))+button("Remove",'data-cm-roster="remove|'+n.id+'"',"small");
+   return '<tr><td><strong>'+esc(n.name)+'</strong></td><td>'+(n.assigned_creators||0)+'</td><td>'+loginCell+'</td><td class="si-actions">'+actions+'</td></tr>';
+  }));
+  return h+'</section>';
+ }
+ async function loadRoster(){
+  rosterError="";
+  try{nameRoster=await loadCcmNameRoster()}
+  catch(e){rosterError=e.message||"CCM name list could not be loaded."}
+  render();
+ }
+ function rosterAddForm(){
+  openForm("Add CCM name",label("Name *",input("name","","text","required maxlength='80'"))+label("Reason *",area("reason","","required"),"full"),async d=>{
+   if(!d.name.trim())return toast("A name is required.");
+   if(!d.reason.trim())return toast("A reason is required.");
+   try{await ccmNameCommand('add',{name:d.name.trim(),reason:d.reason.trim()});await loadRoster();toast("Name added to the roster.")}
+   catch(e){toast(friendlyError(e))}
+  });
+ }
+ function rosterActionForm(action,nameId){
+  const n=nameRoster.find(x=>x.id===nameId);if(!n)return toast("This roster name could not be found. Refresh the page.");
+  if(action==="remove"){
+   openForm("Remove CCM name · "+n.name,'<div class="note warning">'+(n.assigned_creators?'<strong>'+n.assigned_creators+' model(s) still use this name.</strong> Reassign those models first — nothing is removed while the name is in use.':"The name leaves the dropdown but stays in the history. No data is deleted.")+'</div>'+label("Reason *",area("reason","","required"),"full"),async d=>{
+    if(!d.reason.trim())return toast("A reason is required.");
+    try{await ccmNameCommand('remove',{name_id:nameId,reason:d.reason.trim()});await loadRoster();toast("Name removed from the dropdown.")}
+    catch(e){toast(friendlyError(e))}
+   });
+   return;
+  }
+  if(action==="link"){
+   const candidates=staffDir.filter(s=>s.enabled&&!nameRoster.some(x=>x.user_id===s.user_id));
+   if(!candidates.length)return toast("No unlinked staff account is available. Invite the team member first.");
+   openForm("Link account · "+n.name,
+    '<div class="note"><strong>'+(n.assigned_creators||0)+'</strong> model(s) currently assigned to '+esc(n.name)+' will become live portfolio assignments for the linked account immediately.</div>'+
+    label("Staff account",'<select name="user_id" required>'+candidates.map(s=>'<option value="'+s.user_id+'">'+esc(s.display_name||s.email||s.user_id.slice(0,8))+' · '+esc(s.role)+'</option>').join("")+'</select>')+
+    label("Confirm",'<input type="checkbox" name="confirm_link" required> I confirm linking this account and converting the assignments.','full')+
+    label("Reason *",area("reason","","required"),"full"),async d=>{
+     if(!d.confirm_link)return toast("Explicit confirmation is required.");
+     if(!d.reason.trim())return toast("A reason is required.");
+     try{const r=await ccmNameCommand('link',{name_id:nameId,user_id:d.user_id,reason:d.reason.trim()});await Promise.all([loadRoster(),refreshCore()]);toast(r&&r.converted!=null?"Account linked. "+r.converted+" model(s) converted.":"Account linked.")}
+     catch(e){toast(friendlyError(e))}
+    });
+   return;
+  }
+  if(action==="unlink"){
+   openForm("Unlink account · "+n.name,'<div class="note warning">The login detaches from the name. Portfolio assignments already converted stay in place.</div>'+label("Reason *",area("reason","","required"),"full"),async d=>{
+    if(!d.reason.trim())return toast("A reason is required.");
+    try{await ccmNameCommand('unlink',{name_id:nameId,reason:d.reason.trim()});await Promise.all([loadRoster(),refreshCore()]);toast("Account unlinked.")}
+    catch(e){toast(friendlyError(e))}
+   });
+   return;
+  }
+ }
+ function nameAssignForm(creatorId){
+  const c=creator(creatorId);
+  if(!nameRoster.length&&!rosterError)loadRoster();
+  const current=c?.ccm_name_id||"";
+  const body=(nameRoster.length?'':'<div class="note warning">No CCM names available yet. Add names in the Staff tab.</div>')+
+   label("Named CCM",'<select name="name_id" required><option value="">— None —</option>'+nameRoster.map(n=>'<option value="'+n.id+'" '+(current===n.id?"selected":"")+'>'+esc(n.name)+(n.user_id?" (linked)":" (no account yet)")+'</option>').join("")+'</select>')+
+   label("Reason * (recorded in the audit trail)",area("reason","","required"),"full");
+  openForm("Assign named CCM · "+c.display_name,body,async d=>{
+   if(!d.reason.trim())return toast("A reason is required.");
+   try{await ccmNameCommand('assign',{name_id:d.name_id||null,creator_id:creatorId,reason:d.reason.trim()});await refreshCore();toast(d.name_id?"Named CCM assigned.":"Named CCM cleared.")}
+   catch(e){toast(friendlyError(e))}
+  });
  }
  function inviteForm(){
   openForm("Invite staff member",label("Email *",input("email","","email","required"))+label("Display name",input("display_name","","text"))+label("Role",select("role",["ccm","management","admin"],"ccm")),async d=>{
@@ -225,6 +308,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
    try{rejections=await loadMappingRejections();rejectionsError=""}catch(e){rejections=[];rejectionsError=e.message||"Rejected suggestions could not be loaded."}
    try{importReports=await loadImportReports();accountObservations=await loadAccountObservations(accounts.map(a=>a.id).slice(0,500))}catch{importReports=[];accountObservations=[]}
    try{audit=await loadAuditEvents()}catch{audit=[]}
+   try{nameRoster=await loadCcmNameRoster();rosterError=""}catch(e){rosterError=e.message||"";nameRoster=nameRoster||[]}
    try{iwAccounts=await loadInflowwAccounts();iwAccountsError=""}catch(e){iwAccounts=[];iwAccountsError=e.message||"Infloww accounts could not be read."}
    directoryError="";
   }catch(e){
@@ -245,6 +329,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
    creators=cs;memberships=ms;accounts=acs;
    try{rejections=await loadMappingRejections();rejectionsError=""}catch{rejections=rejections||[]}
    try{audit=await loadAuditEvents()}catch{audit=audit||[]}
+   try{nameRoster=await loadCcmNameRoster();rosterError=""}catch{nameRoster=nameRoster||[]}
    directoryError="";
   }catch(e){
    const msg=e.message||"";
@@ -538,7 +623,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   const demo=e.target.closest("[data-gate-demo]");
   if(demo){mode="demo";render();return}
   if(e.target.closest("[data-cm-exitdemo]")){mode=null;render();return}
-  const el=e.target.closest("[data-cm-tab],[data-cm-action],[data-cm-cfilter],[data-cm-mfilter],[data-cm-select],[data-cm-open],[data-cm-edit],[data-cm-archive],[data-cm-assign],[data-cm-editmap],[data-cm-expand],[data-cm-map],[data-cm-end],[data-cm-transfer],[data-cm-staffresend],[data-cm-staffrevoke],[data-cm-staffreinstate],[data-cm-staffrole],[data-cm-iw],[data-cm-queue],[data-cm-mapact],[data-cm-restore],[data-cm-hist]");
+  const el=e.target.closest("[data-cm-tab],[data-cm-action],[data-cm-cfilter],[data-cm-mfilter],[data-cm-select],[data-cm-open],[data-cm-edit],[data-cm-archive],[data-cm-assign],[data-cm-nameassign],[data-cm-roster],[data-cm-editmap],[data-cm-expand],[data-cm-map],[data-cm-end],[data-cm-transfer],[data-cm-staffresend],[data-cm-staffrevoke],[data-cm-staffreinstate],[data-cm-staffrole],[data-cm-iw],[data-cm-queue],[data-cm-mapact],[data-cm-restore],[data-cm-hist]");
   if(!el)return;
   const d=el.dataset;
   if(d.cmQueue){mappingFilter.queue=d.cmQueue;mappingPage=0;selected.clear();render();return}
@@ -551,10 +636,12 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   if(d.cmExpand){const h=creatorProfile(d.cmExpand);document.querySelector(".content").innerHTML=h;return}
   if(d.cmCfilter!==undefined){creatorFilter[d.cmCfilter]=el.value;render();return}
   if(d.cmMfilter!==undefined){mappingFilter[d.cmMfilter]=el.value;render();return}
-  if(d.cmAction==="signout"){const b=el;b.disabled=true;logout().finally(()=>{disconnect();mode=null;booted=false;loading=false;refreshing=false;creators=[];accounts=[];memberships=[];staff=[];audit=[];iwAccounts=[];iwAccountsError="";rejections=[];rejectionsError="";selected.clear();mappingPage=0;expandedCreator=null;results=null;confirmState=null;staffDir=[];staffError="";document.dispatchEvent(new Event("ccm-signedout"));render()});return}
+  if(d.cmAction==="signout"){const b=el;b.disabled=true;logout().finally(()=>{disconnect();mode=null;booted=false;loading=false;refreshing=false;creators=[];accounts=[];memberships=[];staff=[];audit=[];iwAccounts=[];iwAccountsError="";nameRoster=[];rosterError="";rejections=[];rejectionsError="";selected.clear();mappingPage=0;expandedCreator=null;results=null;confirmState=null;staffDir=[];staffError="";document.dispatchEvent(new Event("ccm-signedout"));render()});return}
   if(d.cmAction==="reload"){refreshData();return}
   if(!signedIn())return;
   if(d.cmAction==="staffreload"){loadStaffDir();return}
+  if(d.cmAction==="rosterreload"){loadRoster();return}
+  if(d.cmAction==="rosteradd"){rosterAddForm();return}
   if(d.cmAction==="invite"){inviteForm();return}
   if(d.cmStaffRole){staffRoleForm(d.cmStaffRole);return}
   if(d.cmStaffResend){openForm("Resend invitation",'<div class="note">A new invitation email will be sent to <strong>'+esc(d.cmStaffResend)+'</strong>. The link lets them set their own password.</div>',async()=>{await staffAdmin({action:'resend',email:d.cmStaffResend,app_url:location.origin});await loadStaffDir();toast("Invitation resent.")});return}
@@ -564,6 +651,8 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   if(d.cmEdit){creatorForm(d.cmEdit);return}
   if(d.cmArchive){archiveCreator(d.cmArchive);return}
   if(d.cmAssign){assignForm(d.cmAssign);return}
+  if(d.cmNameassign){nameAssignForm(d.cmNameassign);return}
+  if(d.cmRoster){const [action,nameId]=d.cmRoster.split("|");rosterActionForm(action,nameId);return}
   if(d.cmEnd){endForm(d.cmCreator,d.cmEnd);return}
   if(d.cmTransfer){transferForm(d.cmTransfer);return}
   if(d.cmEditmap){editMapping(d.cmEditmap,Boolean(d.cmCorrect));return}

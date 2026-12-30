@@ -292,6 +292,14 @@ export async function restUpdate(table,id,patch){
 export async function loadStaffDirectory(){
  return all('ccm_staff','user_id,role,enabled,display_name','role');
 }
+// --- CCM name roster: named CCMs without logins yet; one name per creator; linking a
+// login converts every creator carrying the name into a real membership immediately.
+export async function loadCcmNameRoster(){
+ return rpc('load_ccm_name_roster',{});
+}
+export function ccmNameCommand(p_action,p){
+ return rpc('ccm_name_command',{p_action,p_name_id:(p&&p.name_id)||null,p_name:(p&&p.name)||null,p_user_id:(p&&p.user_id)||null,p_creator_id:(p&&p.creator_id)||null,p_reason:(p&&p.reason)||null});
+}
 export async function ticketCreate(p){return rpc('ccm_ticket_create',{p})}
 export async function ticketCommand(p_ticket,p_expected_version,p_action,p){
  const r=await rpc('ccm_ticket_command',{p_ticket,p_expected_version,p_action,p:p||{}});
@@ -419,7 +427,7 @@ export async function loadTicketEvents(ticketId){
  return await r.json();
 }
 export async function loadMasterCreators(){
- return all('ccm_creators','id,display_name,fin_creator_id,infloww_creator_id,status,archived_at,created_at,updated_at','display_name');
+ return all('ccm_creators','id,display_name,fin_creator_id,infloww_creator_id,status,archived_at,created_at,updated_at,ccm_name_id,ccm_name_assigned_at','display_name');
 }
 export async function loadMembershipRecords(){
  return all('ccm_creator_memberships','creator_id,user_id,role,assigned_at,ended_at,is_primary,coverage_start,coverage_until,handover_note,ended_reason,id','assigned_at');
