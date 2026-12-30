@@ -46,8 +46,8 @@ globalThis.fetch=async (url,opts={})=>{
  if(u.includes('/functions/v1/ccm-infloww-revenue')){
   calls.push({url:u,body});
   if(queue.length)return queue.shift()();
-  if(body&&body.mode==='preview'&&body.include_rows)return json(200,previewPages.length?previewPages.shift():{mode:'preview',rows_in_page:0,has_more:false,next_cursor:null,rows:[],buckets:[],sample:[],status_done:0,status_loading:0});
-  if(body&&body.mode==='refunds')return json(200,refundPages.length?refundPages.shift():{mode:'refunds',rows_in_page:0,has_more:false,next_cursor:null,rows:[],refund_source:'provider'});
+  if(body&&body.mode==='preview'&&body.include_rows)return json(200,previewPages.length?previewPages.shift():{mode:'preview',rows_in_page:0,pagination_state:'determined',has_more:false,next_cursor:null,rows:[],buckets:[],sample:[],status_done:0,status_loading:0});
+  if(body&&body.mode==='refunds')return json(200,refundPages.length?refundPages.shift():{mode:'refunds',rows_in_page:0,pagination_state:'determined',has_more:false,next_cursor:null,rows:[],refund_source:'provider'});
   if(body&&body.mode==='health')return json(200,healthBody);
   if(body&&body.mode==='status')return json(200,statusBody);
   return json(200,{});
@@ -108,12 +108,12 @@ test('P8B-T2 full preview: multi-account run with per-account progress, totals a
  S().scope='creator';S().creatorScope='c-1';
  S().from='2026-12-01';S().to='2026-12-07';
  previewPages=[
-  {mode:'preview',rows_in_page:2,has_more:false,next_cursor:null,rows:[tx('t1','done','25.00'),tx('t2','loading','10.00')],buckets:[],sample:[]},
-  {mode:'preview',rows_in_page:1,has_more:false,next_cursor:null,rows:[tx('t3','done','5.00','EUR')],buckets:[],sample:[]}
+  {mode:'preview',rows_in_page:2,pagination_state:'determined',has_more:false,next_cursor:null,rows:[tx('t1','done','25.00'),tx('t2','loading','10.00')],buckets:[],sample:[]},
+  {mode:'preview',rows_in_page:1,pagination_state:'determined',has_more:false,next_cursor:null,rows:[tx('t3','done','5.00','EUR')],buckets:[],sample:[]}
  ];
  refundPages=[
-  {mode:'refunds',rows_in_page:1,has_more:false,next_cursor:null,refund_source:'provider',rows:[{external_refund_id:'r1',related_external_tx_id:'t1',amount:'5.00',currency:'USD'}]},
-  {mode:'refunds',rows_in_page:0,has_more:false,next_cursor:null,refund_source:'provider',rows:[]}
+  {mode:'refunds',rows_in_page:1,pagination_state:'determined',has_more:false,next_cursor:null,refund_source:'provider',rows:[{external_refund_id:'r1',related_external_tx_id:'t1',amount:'5.00',currency:'USD'}]},
+  {mode:'refunds',rows_in_page:0,pagination_state:'determined',has_more:false,next_cursor:null,refund_source:'provider',rows:[]}
  ];
  await mod.runFullPreview();
  const f=S().full;
@@ -147,9 +147,9 @@ test('P8B-T3 refunds matched to REVERSED transactions are never deducted twice',
  );
  const usd=rec.perCurrency[0];
  assert.equal(usd.reversed.count,1);
- assert.equal(usd.refunds.sum,3,'refund on the reversed tx is NOT subtracted again');
+ assert.equal(usd.refunds.sum,0,'neither reversal nor unmatched refund is deducted');
  assert.equal(usd.refunds_matched_reversed,1);
- assert.equal(usd.net_after_refunds,27,'net = 30 confirmed - 3 unmatched refund');
+ assert.equal(usd.net_after_refunds,null,'unmatched refund makes the net unavailable');
  assert.equal(rec.unresolved.length,1,'unmatched refund is an unresolved difference');
 });
 
@@ -157,8 +157,8 @@ test('P8B-T4 unknown provider statuses land in their own bucket, never as confir
  await loginAs('admin');
  await mod.ensure();
  S().scope='single';S().accountId=ACC;S().from='2026-12-01';S().to='2026-12-07';
- previewPages=[{mode:'preview',rows_in_page:2,has_more:false,next_cursor:null,rows:[tx('t1','done','25.00'),tx('t2','weird_status','10.00')],buckets:[],sample:[]}];
- refundPages=[{mode:'refunds',rows_in_page:0,has_more:false,next_cursor:null,refund_source:'provider',rows:[]}];
+ previewPages=[{mode:'preview',rows_in_page:2,pagination_state:'determined',has_more:false,next_cursor:null,rows:[tx('t1','done','25.00'),tx('t2','weird_status','10.00')],buckets:[],sample:[]}];
+ refundPages=[{mode:'refunds',rows_in_page:0,pagination_state:'determined',has_more:false,next_cursor:null,refund_source:'provider',rows:[]}];
  await mod.runFullPreview();
  const rec=S().full.reconciliation;
  const usd=rec.perCurrency[0];
@@ -174,10 +174,10 @@ test('P8B-T5 duplicate transactions across pages are filtered by unique referenc
  await mod.ensure();
  S().scope='single';S().accountId=ACC;S().from='2026-12-01';S().to='2026-12-07';
  previewPages=[
-  {mode:'preview',rows_in_page:2,has_more:true,next_cursor:'c2',rows:[tx('t1','done','25.00'),tx('t2','done','10.00')],buckets:[],sample:[]},
-  {mode:'preview',rows_in_page:2,has_more:false,next_cursor:null,rows:[tx('t2','done','10.00'),tx('t3','done','7.00')],buckets:[],sample:[]}
+  {mode:'preview',rows_in_page:2,pagination_state:'determined',has_more:true,next_cursor:'c2',rows:[tx('t1','done','25.00'),tx('t2','done','10.00')],buckets:[],sample:[]},
+  {mode:'preview',rows_in_page:2,pagination_state:'determined',has_more:false,next_cursor:null,rows:[tx('t2','done','10.00'),tx('t3','done','7.00')],buckets:[],sample:[]}
  ];
- refundPages=[{mode:'refunds',rows_in_page:0,has_more:false,next_cursor:null,refund_source:'provider',rows:[]}];
+ refundPages=[{mode:'refunds',rows_in_page:0,pagination_state:'determined',has_more:false,next_cursor:null,refund_source:'provider',rows:[]}];
  await mod.runFullPreview();
  const f=S().full;
  assert.equal(f.accounts[0].tx,3,'t2 seen twice, stored once');
@@ -191,10 +191,10 @@ test('P8B-T6 non-advancing cursor stops safely and marks the run partial',async(
  await mod.ensure();
  S().scope='single';S().accountId=ACC;S().from='2026-12-01';S().to='2026-12-07';
  previewPages=[
-  {mode:'preview',rows_in_page:1,has_more:true,next_cursor:'same',rows:[tx('t1','done','25.00')],buckets:[],sample:[]},
-  {mode:'preview',rows_in_page:1,has_more:true,next_cursor:'same',rows:[tx('t2','done','10.00')],buckets:[],sample:[]}
+  {mode:'preview',rows_in_page:1,pagination_state:'determined',has_more:true,next_cursor:'same',rows:[tx('t1','done','25.00')],buckets:[],sample:[]},
+  {mode:'preview',rows_in_page:1,pagination_state:'determined',has_more:true,next_cursor:'same',rows:[tx('t2','done','10.00')],buckets:[],sample:[]}
  ];
- refundPages=[{mode:'refunds',rows_in_page:0,has_more:false,next_cursor:null,refund_source:'provider',rows:[]}];
+ refundPages=[{mode:'refunds',rows_in_page:0,pagination_state:'determined',has_more:false,next_cursor:null,refund_source:'provider',rows:[]}];
  await mod.runFullPreview();
  const f=S().full;
  assert.equal(f.accounts[0].status,'partial');
@@ -206,8 +206,8 @@ test('P8B-T7 cancellation keeps retrieved pages, labels them partial and skips r
  await loginAs('admin');
  await mod.ensure();
  S().scope='creator';S().creatorScope='c-1';S().from='2026-12-01';S().to='2026-12-07';
- previewPages=[{mode:'preview',rows_in_page:1,has_more:false,next_cursor:null,rows:[tx('t1','done','25.00')],buckets:[],sample:[]}];
- refundPages=[{mode:'refunds',rows_in_page:0,has_more:false,next_cursor:null,refund_source:'provider',rows:[]}];
+ previewPages=[{mode:'preview',rows_in_page:1,pagination_state:'determined',has_more:false,next_cursor:null,rows:[tx('t1','done','25.00')],buckets:[],sample:[]}];
+ refundPages=[{mode:'refunds',rows_in_page:0,pagination_state:'determined',has_more:false,next_cursor:null,refund_source:'provider',rows:[]}];
  // cancel before the run begins: the runner should mark everything skipped
  S().full={running:true,cancelRequested:false,accounts:[{id:ACC,label:'Emi Main',accountType:'main',creator_id:'c-1',status:'pending',pages:0,tx:0,refunds:0,error:null,rows:[],refundRows:[]},{id:ACC2,label:'Emi Free',accountType:'free',creator_id:'c-1',status:'pending',pages:0,tx:0,refunds:0,error:null,rows:[],refundRows:[]}],startedAt:Date.now(),finishedAt:null};
  S().fullBusy=true;
@@ -226,11 +226,11 @@ test('P8B-T8 retry on transient provider failures then success',async()=>{
  await mod.ensure();
  S().scope='single';S().accountId=ACC;S().from='2026-12-01';S().to='2026-12-07';
  previewPages=[
-  {mode:'preview',rows_in_page:1,has_more:false,next_cursor:null,rows:[tx('t1','done','25.00')],buckets:[],sample:[]}
+  {mode:'preview',rows_in_page:1,pagination_state:'determined',has_more:false,next_cursor:null,rows:[tx('t1','done','25.00')],buckets:[],sample:[]}
  ];
- refundPages=[{mode:'refunds',rows_in_page:0,has_more:false,next_cursor:null,refund_source:'provider',rows:[]}];
+ refundPages=[{mode:'refunds',rows_in_page:0,pagination_state:'determined',has_more:false,next_cursor:null,refund_source:'provider',rows:[]}];
  let first=true;
- when(()=>{if(first){first=false;return json(429,{error:'Infloww rate limit reached.',category:'rate_limited'})}return json(200,previewPages.length?previewPages.shift():{mode:'preview',rows_in_page:0,has_more:false,next_cursor:null,rows:[],buckets:[],sample:[]})});
+ when(()=>{if(first){first=false;return json(429,{error:'Infloww rate limit reached.',category:'rate_limited'})}return json(200,previewPages.length?previewPages.shift():{mode:'preview',rows_in_page:0,pagination_state:'determined',has_more:false,next_cursor:null,rows:[],buckets:[],sample:[]})});
  await mod.runFullPreview();
  const f=S().full;
  assert.equal(f.accounts[0].status,'done','transient 429 retried, then completed');
@@ -241,8 +241,8 @@ test('P8B-T9 failed account is summarised clearly, other accounts still complete
  await loginAs('admin');
  await mod.ensure();
  S().scope='creator';S().creatorScope='c-1';S().from='2026-12-01';S().to='2026-12-07';
- previewPages=[{mode:'preview',rows_in_page:1,has_more:false,next_cursor:null,rows:[tx('t1','done','25.00')],buckets:[],sample:[]}];
- refundPages=[{mode:'refunds',rows_in_page:0,has_more:false,next_cursor:null,refund_source:'provider',rows:[]}];
+ previewPages=[{mode:'preview',rows_in_page:1,pagination_state:'determined',has_more:false,next_cursor:null,rows:[tx('t1','done','25.00')],buckets:[],sample:[]}];
+ refundPages=[{mode:'refunds',rows_in_page:0,pagination_state:'determined',has_more:false,next_cursor:null,refund_source:'provider',rows:[]}];
  // second account hits a permanent provider refusal
  const realFetch=globalThis.fetch;
  let seenSecond=false;
@@ -368,7 +368,7 @@ test('P8B-T15 pagination variant tolerance: legacy, snake_case and envelope shap
  const {parsePagination,extractList}=await import(pathToFileURL(path.resolve(root,'supabase','functions','ccm-infloww-revenue','pagination.js')).href);
  const shapes=[
   {data:{list:[{transactionId:'t1'}],hasMore:true,cursor:'abc'}},
-  {data:{list:[{transactionId:'t1'}],has_more:true,next_cursor:'abc'}},
+  {data:{list:[{transactionId:'t1'}],pagination_state:'determined',has_more:true,next_cursor:'abc'}},
   {data:{result:[{transactionId:'t1'}],pagination:{more:true,next:'abc'}}}
  ];
  for(const shape of shapes){
@@ -401,7 +401,7 @@ test('P8B-T16 indeterminate pagination marks the account partial with the server
   // more-flag/cursor — must come back partial, never "done".
   {mode:'preview',rows_in_page:2,pagination_state:'indeterminate',pagination_reason:'The provider response did not contain a recognisable more-pages flag.',rows:[tx('t1','done','25.00'),tx('t2','done','10.00')]},
  ];
- refundPages=[{mode:'refunds',rows_in_page:0,has_more:false,next_cursor:null,refund_source:'provider',rows:[]}];
+ refundPages=[{mode:'refunds',rows_in_page:0,pagination_state:'determined',has_more:false,next_cursor:null,refund_source:'provider',rows:[]}];
  await mod.runFullPreview();
  const a=S().full.accounts[0];
  assert.equal(a.status,'partial','full page with unverifiable pagination is PARTIAL');
@@ -417,12 +417,12 @@ test('P8B-T17 transaction and refund pagination are tracked independently',async
  await mod.ensure();
  S().scope='single';S().accountId=ACC;S().from='2026-12-01';S().to='2026-12-07';
  previewPages=[
-  {mode:'preview',rows_in_page:2,has_more:true,next_cursor:'p2',rows:[tx('t1','done','25.00'),tx('t2','done','10.00')]},
-  {mode:'preview',rows_in_page:1,has_more:false,next_cursor:null,rows:[tx('t3','done','7.00')]}
+  {mode:'preview',rows_in_page:2,pagination_state:'determined',has_more:true,next_cursor:'p2',rows:[tx('t1','done','25.00'),tx('t2','done','10.00')]},
+  {mode:'preview',rows_in_page:1,pagination_state:'determined',has_more:false,next_cursor:null,rows:[tx('t3','done','7.00')]}
  ];
  refundPages=[
-  {mode:'refunds',rows_in_page:2,has_more:true,next_cursor:'r2',refund_source:'provider',rows:[{external_refund_id:'r1',related_external_tx_id:'t1',amount:'5.00',currency:'USD'},{external_refund_id:'r1',related_external_tx_id:'t1',amount:'5.00',currency:'USD'}]},
-  {mode:'refunds',rows_in_page:1,has_more:false,next_cursor:null,refund_source:'provider',rows:[{external_refund_id:'r3',related_external_tx_id:'zz',amount:'2.00',currency:'USD'}]}
+  {mode:'refunds',rows_in_page:2,pagination_state:'determined',has_more:true,next_cursor:'r2',refund_source:'provider',rows:[{external_refund_id:'r1',related_external_tx_id:'t1',amount:'5.00',currency:'USD'},{external_refund_id:'r1',related_external_tx_id:'t1',amount:'5.00',currency:'USD'}]},
+  {mode:'refunds',rows_in_page:1,pagination_state:'determined',has_more:false,next_cursor:null,refund_source:'provider',rows:[{external_refund_id:'r3',related_external_tx_id:'zz',amount:'2.00',currency:'USD'}]}
  ];
  await mod.runFullPreview();
  const a=S().full.accounts[0];
@@ -435,7 +435,8 @@ test('P8B-T17 transaction and refund pagination are tracked independently',async
  assert.equal(a.refundDupes,1,'one duplicate refund removed');
  const rec=S().full.reconciliation;
  const usd=rec.perCurrency[0];
- assert.equal(usd.refunds.sum,7,'5 matched + 2 unresolved, never double-deducted');
+ assert.equal(usd.refunds.sum,5,'only matched confirmed refund is deductible');
+ assert.equal(usd.net_after_refunds,null,'unresolved refund prevents a settled net');
  assert.equal(usd.unresolved.count,1);
  const h=html();
  assert.ok(h.includes('Duplicates removed'),'per-endpoint duplicate counts rendered');
@@ -454,6 +455,28 @@ test('P8B-T18 fees reconciliation: platform fees summed from finalised transacti
  assert.equal(usd.fees.sum,0,'no fee value is invented');
 });
 
+test('8B strict account selection refreshes ready controls',async()=>{
+ await loginAs('admin');await mod.ensure();S().scope='single';S().accountId='';mod.__test.setAccounts(accountRows);
+ const prev=rendered;fire('change',{target:{dataset:{rvAccount:''},value:ACC}});
+ assert.equal(S().accountId,ACC);assert.ok(rendered>prev,'render immediately updates full preview controls');
+});
+test('8B matching is scoped to account and currency',()=>{
+ const r=mod.__test.reconcile([{...tx('same','done','25','USD'),account_id:ACC},{...tx('same','undo','10','USD'),account_id:ACC2}], [{external_refund_id:'r',related_external_tx_id:'same',account_id:ACC,currency:'USD',amount:'5'}]);
+ assert.equal(r.perCurrency[0].refunds_matched_confirmed,1);assert.equal(r.perCurrency[0].net_after_refunds,20);
+ const wrong=mod.__test.reconcile([{...tx('same','done','25','USD'),account_id:ACC}], [{external_refund_id:'r',related_external_tx_id:'same',account_id:ACC,currency:'EUR',amount:'5'}]);
+ assert.equal(wrong.perCurrency.find(x=>x.currency==='EUR').unresolved.count,1);
+});
+test('8B unavailable refund endpoint makes full run partial',async()=>{
+ await loginAs('admin');await mod.ensure();S().scope='single';S().accountId=ACC;S().from='2026-12-01';S().to='2026-12-07';
+ previewPages=[{mode:'preview',pagination_state:'determined',has_more:false,rows:[tx('a','done','25')]}];
+ refundPages=[{mode:'refunds',refund_source:'unavailable',pagination_state:'indeterminate',has_more:false,rows:[]}];
+ await mod.runFullPreview();assert.equal(S().full.accounts[0].status,'partial');assert.equal(S().full.reconciliation.perCurrency[0].net_after_refunds,null);
+});
+test('8B missing explicit pagination state is partial',async()=>{
+ await loginAs('admin');await mod.ensure();S().scope='single';S().accountId=ACC;S().from='2026-12-01';S().to='2026-12-07';
+ previewPages=[{mode:'preview',has_more:false,rows:[tx('a','done','25')]}];refundPages=[{mode:'refunds',pagination_state:'determined',has_more:false,refund_source:'provider',rows:[]}];
+ await mod.runFullPreview();assert.equal(S().full.accounts[0].status,'partial');assert.equal(S().full.reconciliation.perCurrency[0].net_after_refunds,null);
+});
 let pass=0,fail=0;
 for(const r of results){
  try{await r.run();pass++;console.log('PASS '+r.name)}
