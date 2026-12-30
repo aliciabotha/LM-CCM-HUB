@@ -144,11 +144,6 @@ function revenueCall(payload){
    if(!r.ok)throw inflowwError(r.status,parsed);return parsed;});
 }
 export function revenueStatus(){return revenueCall({mode:'status'})}
-export function revenueDiagnostic(accountId,endpoint){
- if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(accountId||'')))throw edgeError('generic','Choose a valid Infloww account first.');
- if(endpoint!=='transactions'&&endpoint!=='refunds')throw edgeError('generic','Choose a valid diagnostic endpoint.');
- return revenueCall({mode:'diag',account_id:accountId,endpoint});
-}
 export async function revenuePreview(accountId,startMs,endMs,limit,cursor){
  if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(accountId||'')))throw edgeError('generic','Choose a valid Infloww account first.');
  const start=Number(startMs),end=Number(endMs);
