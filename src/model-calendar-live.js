@@ -137,9 +137,10 @@ export function createModelCalendarLive({render,toast:toastFn}){
 
  function statusBlocks(){
   let h='';
-  if(state.loadState==='loading')h+='<div class="empty">Loading the model calendar…</div>';
+  const hasData=Boolean(state.events.length||state.complaints.length||state.notes.length);
+  if(state.loadState==='loading')h+=hasData?'<div class="cm-updating">Updating the calendar…</div>':'<div class="empty">Loading the model calendar…</div>';
   else if(state.loadState==='expired')h+='<div class="note warning">Your session has expired. Sign in again to view the model calendar.</div>';
-  else if(state.loadError)h+='<div class="note warning">'+esc(state.loadError)+' '+btn('Retry','data-mc-retry','small')+'</div>';
+  else if(state.loadError)h+=hasData?'<div class="note warning">Could not refresh — showing the last successful calendar.</div>':'<div class="note warning">'+esc(state.loadError)+' '+btn('Retry','data-mc-retry','small')+'</div>';
   if(state.syncError)h+='<div class="note warning">'+esc(state.syncError)+'</div>';
   if(state.loadState==='ok'&&stale())h+='<div class="note">This calendar has not refreshed in over 80 minutes. Automatic refreshes run every 40 minutes, or use Refresh now.</div>';
   return h;
@@ -236,7 +237,7 @@ export function createModelCalendarLive({render,toast:toastFn}){
   if(!t.signedIn())return head('Model calendar','Sign in to view the live model event calendar.')+'<section class="panel"><p class="muted">This page shows the live model event calendar once you are signed in.</p></section>';
   let h=head('Model calendar','Live mirror of the V2 model event calendar — events, complaints and notes. Refreshes automatically every 40 minutes.',btn('Refresh now','data-mc-refresh','primary'))
    +statusBlocks();
-  if(state.loadState!=='loading')h+=syncBar()+kpis()+filtersBar()+calendarGrid()+dayDetail();
+  if(state.loadState!=='loading'||state.events.length||state.complaints.length||state.notes.length)h+=syncBar()+kpis()+filtersBar()+calendarGrid()+dayDetail();
   if(state.loadState==='ok'&&!(state.events.length||state.complaints.length||state.notes.length)){
    h+='<section class="panel" style="margin-top:16px"><p class="muted">The mirror is empty. Use Refresh now to pull the calendar from the V2 feed, or wait for the next automatic refresh.</p></section>';
   }

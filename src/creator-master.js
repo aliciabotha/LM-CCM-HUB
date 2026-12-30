@@ -13,7 +13,7 @@ const mappingKey=v=>String(v||"").toLowerCase().replace(/@/g," ").replace(/[^a-z
 const mappingActionValue=(...parts)=>parts.map(v=>encodeURIComponent(String(v??""))).join("|");
 const parseMappingAction=value=>value.split("|").map(v=>decodeURIComponent(v));
 export function createCreatorMaster({render,head,button,kpi,table,toast,showModal,modal,label,input,area,select,btn}){
- let booted=false,mode=null,staff=[],creators=[],memberships=[],accounts=[],audit=[],directoryError="",loading=false;
+ let booted=false,mode=null,staff=[],creators=[],memberships=[],accounts=[],audit=[],directoryError="",loading=false,refreshing=false;
  let iwAccounts=[],iwAccountsError="";
  let tab="Creators",creatorFilter={q:"",status:"",archive:"active"},mappingFilter={q:"",platform:"",status:"",queue:"suggested"},selected=new Set(),confirmState=null,results=null,expandedCreator=null;
  let rejections=[],rejectionsError="";
@@ -60,13 +60,16 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   return viewLive();
  }
  function viewLive(){
-  if(loading)return head("Creator Master Database","Loading live records…")+'<div class="pane">Loading…</div>';
-  if(directoryError)return head("Creator Master Database","Live data unavailable")+'<div class="note warning"><strong>Live data could not be loaded.</strong><p>'+esc(directoryError)+'</p></div><button data-cm-action="reload">Retry</button>';
+  const hasData=Boolean(creators.length||accounts.length||memberships.length);
+  if(loading&&!hasData)return head("Creator Master Database","Loading live records…")+'<div class="pane">Loading…</div>';
+  if(directoryError&&!hasData)return head("Creator Master Database","Live data unavailable")+'<div class="note warning"><strong>Live data could not be loaded.</strong><p>'+esc(directoryError)+'</p></div><button data-cm-action="reload">Retry</button>';
   const tabs=["Creators","Account mapping","My portfolio","Audit history"].filter(t=>t!=="My portfolio"||currentRole()==="ccm");
   if(isAdmin())tabs.push("Staff");
   if(!tabs.includes(tab))tab=tabs[0];
   let h=head("Creator Master Database","Live Supabase records · "+roleLabel()+" view",button("Sign out",'data-cm-action="signout"'));
   h+='<div class="tabs">'+tabs.map(t=>button(t,'data-cm-tab="'+t+'" aria-pressed="'+(tab===t)+'"',tab===t?"active":"")).join("")+'</div>';
+  if(refreshing)h+='<div class="cm-updating">Updating live records…</div>';
+  if(directoryError&&hasData)h+='<div class="note warning"><strong>Could not refresh — showing the last successful data.</strong><p>'+esc(directoryError)+'</p></div><button data-cm-action="reload">Retry</button>';
   if(tab==="Creators")return h+creatorsView();
   if(tab==="Account mapping")return h+mappingView();
   if(tab==="My portfolio")return h+portfolioView();
@@ -212,7 +215,9 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
  }
  function boot(){booted=true;loading=true;render();refreshData(true)}
  async function refreshData(showErrors){
-  loading=true;render();
+  const hasData=Boolean(creators.length||accounts.length||memberships.length);
+  if(hasData){refreshing=true}else{loading=true}
+  render();
   try{
    if(!staff.length)staff=await loadStaffDirectory();
    const [cs,ms,acs]=await Promise.all([loadMasterCreators(),loadMembershipRecords(),loadMappingAccounts()]);
@@ -228,7 +233,26 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
     ?"Your role does not have access to these live records. Ask an administrator to review the staff allow-list. ("+msg.slice(0,120)+")"
     :(msg||"Live data could not be loaded.");
   }
-  loading=false;render();
+  loading=false;refreshing=false;render();
+ }
+ // Post-save refresh: re-reads only the data a change can affect (creators, memberships,
+ // accounts, rejections, audit). Heavy read-only views (import reports, observations,
+ // Infloww accounts) keep their last values and catch up on the next full refresh.
+ async function refreshCore(){
+  refreshing=true;render();
+  try{
+   const [cs,ms,acs]=await Promise.all([loadMasterCreators(),loadMembershipRecords(),loadMappingAccounts()]);
+   creators=cs;memberships=ms;accounts=acs;
+   try{rejections=await loadMappingRejections();rejectionsError=""}catch{rejections=rejections||[]}
+   try{audit=await loadAuditEvents()}catch{audit=audit||[]}
+   directoryError="";
+  }catch(e){
+   const msg=e.message||"";
+   directoryError=/42501|permission denied|row-level security/i.test(msg)
+    ?"Could not refresh — showing the last successful data. Ask an administrator to review the staff allow-list."
+    :"Could not refresh — showing the last successful data.";
+  }
+  refreshing=false;render();
  }
  function creatorForm(id){
   const c=id?creator(id):{display_name:"",fin_creator_id:"",infloww_creator_id:"",status:"active"};
@@ -236,7 +260,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
    if(!d.display_name.trim())return toast("Display name is required.");
    const patch={display_name:d.display_name.trim(),status:d.status,fin_creator_id:d.fin_creator_id.trim()||null,infloww_creator_id:d.infloww_creator_id.trim()||null};
    if(id)await restUpdate('ccm_creators',id,patch);else await restInsert('ccm_creators',patch);
-   await refreshData();toast(id?"Creator updated.":"Creator created.");
+   await refreshCore();toast(id?"Creator updated.":"Creator created.");
   });
  }
  function archiveCreator(id){
@@ -244,7 +268,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   openForm(c.archived_at?"Restore creator":"Archive creator",label("Reason / note",area("reason","","required"),"full"),async d=>{
    if(!d.reason.trim())return toast("A reason is required.");
    if(c.archived_at)await restUpdate('ccm_creators',id,{archived_at:null});else await restUpdate('ccm_creators',id,{archived_at:new Date().toISOString()});
-   await refreshData();toast(c.archived_at?"Creator restored.":"Creator archived.");
+   await refreshCore();toast(c.archived_at?"Creator restored.":"Creator archived.");
   });
  }
  function assignForm(creatorId){
@@ -270,7 +294,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
    }else{
     await restInsert('ccm_creator_memberships',{creator_id:creatorId,user_id:d.user_id,role:d.mrole,handover_note:note,...(d.mrole==="covering"?{coverage_start:d.coverage_start,coverage_until:d.coverage_until}:{})});
    }
-   await refreshData();toast(d.is_primary==="1"?"Primary CCM transferred.":"CCM assigned.");
+   await refreshCore();toast(d.is_primary==="1"?"Primary CCM transferred.":"CCM assigned.");
   });
   const roleSel=document.querySelector('#cm-form select[name="mrole"]');
   if(roleSel)roleSel.addEventListener("change",()=>{const box=document.querySelector('[data-cm-coverage]');if(box)box.hidden=roleSel.value!=="covering"});
@@ -280,7 +304,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   openForm("End assignment · "+staffName(m.user_id),label("Reason for ending *",area("ended_reason","","required"),"full"),async d=>{
    if(!d.ended_reason.trim())return toast("An ending reason is required.");
    await restUpdate('ccm_creator_memberships',membershipId,{ended_at:new Date().toISOString(),ended_reason:d.ended_reason.trim()});
-   await refreshData();toast("Assignment ended and recorded in history.");
+   await refreshCore();toast("Assignment ended and recorded in history.");
   });
  }
  function transferForm(creatorId){
@@ -294,7 +318,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   async d=>{
    if(!currentPrimary&&!confirm("Appoint "+staffName(d.user_id)+" as the first primary CCM for "+c.display_name+"?"))return;
    await rpc('transfer_primary_ccm',{p_creator_id:creatorId,p_new_user_id:d.user_id,p_end_previous:d.end_previous==="1",p_expected_current_primary:currentPrimary?.user_id||null});
-   await refreshData();toast("Primary CCM transferred.");
+   await refreshCore();toast("Primary CCM transferred.");
   });
  }
  function editMapping(accountId,correctMode){
@@ -335,7 +359,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
    }catch(e){return toast(friendlyError(e))}
    const patch={current_handle:d.current_handle.trim()||null,profile_url:d.profile_url.trim()||null,account_status:d.account_status};
    try{await restUpdate('ccm_social_accounts',accountId,patch)}catch(e){return toast(friendlyError(e))}
-   await refreshData();toast("Mapping saved.");
+   await refreshCore();toast("Mapping saved.");
   });
  }
  function iwPanel(id){
@@ -426,7 +450,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
    catch(e){outcomes.push({id:a.id,handle:a.handle,ok:false,error:friendlyError(e)})}
   }
   selected.clear();confirmState=null;
-  await refreshData();
+  await refreshCore();
   results=outcomes;tab="Account mapping";render();
   const fail=outcomes.filter(o=>!o.ok).length;
   showModal("Mapping results",(fail?'<p class="muted">Failed rows were not changed. They may have been updated while you were reviewing them.</p>':"")+'<p><strong>'+(outcomes.length-fail)+'</strong> succeeded, <strong>'+fail+'</strong> failed.</p><table><thead><tr><th>Account</th><th>Creator</th><th>Outcome</th></tr></thead><tbody>'+outcomes.map(o=>'<tr><td>'+esc(o.handle)+'</td><td>'+esc(o.creator||"—")+'</td><td>'+(o.ok?'<span class="badge green">Assigned</span>':'<span class="badge red">Failed: '+esc(o.error||"")+'</span>')+'</td></tr>').join("")+'</tbody></table>',button("Close",'data-act="close"'));
@@ -447,7 +471,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   openForm("Archive duplicate · "+a.handle,body,async d=>{
    if(!d.reason.trim())return toast("A reason is required.");
    if(!d.confirm_archive)return toast("Explicit confirmation is required.");
-   try{await socialMappingCommand(a.id,expectedVersion,"archive_duplicate",null,true,d.reason.trim());await refreshData();toast("Duplicate archived. Historical records were kept.")}
+   try{await socialMappingCommand(a.id,expectedVersion,"archive_duplicate",null,true,d.reason.trim());await refreshCore();toast("Duplicate archived. Historical records were kept.")}
    catch(e){toast(friendlyError(e))}
   });
  }
@@ -471,7 +495,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
    try{
     const commandAction=action==="manual"?(a.creator_id?"reassign":"assign"):action;
     await socialMappingCommand(a.id,expectedVersion,commandAction,d.creator_id||proposedCreator||null,true,d.reason.trim());
-    await refreshData();toast("Mapping decision saved.");
+    await refreshCore();toast("Mapping decision saved.");
    }catch(e){toast(friendlyError(e))}
   });
  }
@@ -482,7 +506,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
    label("Rejection reason *",area("reason","","required"),"full"),
   async d=>{
    if(!d.reason.trim())return toast("A rejection reason is required.");
-   try{await insertMappingRejection(a.id,proposedCreator||null,d.reason.trim());await refreshData();toast("Suggestion rejected. It stays hidden after refresh.")}
+   try{await insertMappingRejection(a.id,proposedCreator||null,d.reason.trim());await refreshCore();toast("Suggestion rejected. It stays hidden after refresh.")}
    catch(e){toast(friendlyError(e))}
   });
  }
@@ -494,7 +518,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
    label("Restoration reason *",area("reason","","required"),"full"),
   async d=>{
    if(!d.reason.trim())return toast("A restoration reason is required.");
-   try{await restoreMappingRejection(rejectionId);await refreshData();toast("Suggestion restored.")}
+   try{await restoreMappingRejection(rejectionId);await refreshCore();toast("Suggestion restored.")}
    catch(e){toast(friendlyError(e))}
   });
  }
@@ -527,7 +551,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   if(d.cmExpand){const h=creatorProfile(d.cmExpand);document.querySelector(".content").innerHTML=h;return}
   if(d.cmCfilter!==undefined){creatorFilter[d.cmCfilter]=el.value;render();return}
   if(d.cmMfilter!==undefined){mappingFilter[d.cmMfilter]=el.value;render();return}
-  if(d.cmAction==="signout"){const b=el;b.disabled=true;logout().finally(()=>{disconnect();mode=null;booted=false;loading=false;creators=[];accounts=[];memberships=[];staff=[];audit=[];iwAccounts=[];iwAccountsError="";rejections=[];rejectionsError="";selected.clear();mappingPage=0;expandedCreator=null;results=null;confirmState=null;staffDir=[];staffError="";document.dispatchEvent(new Event("ccm-signedout"));render()});return}
+  if(d.cmAction==="signout"){const b=el;b.disabled=true;logout().finally(()=>{disconnect();mode=null;booted=false;loading=false;refreshing=false;creators=[];accounts=[];memberships=[];staff=[];audit=[];iwAccounts=[];iwAccountsError="";rejections=[];rejectionsError="";selected.clear();mappingPage=0;expandedCreator=null;results=null;confirmState=null;staffDir=[];staffError="";document.dispatchEvent(new Event("ccm-signedout"));render()});return}
   if(d.cmAction==="reload"){refreshData();return}
   if(!signedIn())return;
   if(d.cmAction==="staffreload"){loadStaffDir();return}

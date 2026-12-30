@@ -123,3 +123,7 @@ body.dark .mc-chip.unmatched{color:#e0aa5e}
 .mc-item small{display:block;margin-top:2px}
 .mc-item .mc-model{font-weight:600}
 @media(max-width:700px){.mc-day{min-height:56px;padding:4px}.mc-chip{font-size:9px;padding:1px 5px}.mc-syncbar{flex-direction:column;align-items:stretch}}
+
+.cm-updating{display:flex;align-items:center;gap:8px;padding:8px 14px;margin-bottom:12px;border-radius:8px;background:var(--soft);color:var(--ink);font-size:13px;font-weight:600}
+.cm-updating::before{content:"";width:12px;height:12px;border-radius:50%;border:2px solid var(--accent);border-top-color:transparent;animation:cm-spin 0.9s linear infinite}
+@keyframes cm-spin{to{transform:rotate(360deg)}}

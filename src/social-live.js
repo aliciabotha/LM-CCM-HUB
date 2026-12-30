@@ -101,9 +101,9 @@ function providerSplit(rows){
 
 export function panelView(){
  if(!t.signedIn())return '<div class="panel"><p class="muted">Sign in to see API-backed social intelligence.</p></div>';
- if(state.loading)return '<div class="panel"><p class="muted">Loading live API observations…</p></div>';
+ if(state.loading&&!state.loaded)return '<div class="panel"><p class="muted">Loading live API observations…</p></div>';
  if(state.denied)return '<div class="panel"><div class="note warning"><strong>Access denied.</strong><p>Your role does not permit reading these records. CCMs see only their assigned portfolios.</p>'+btn("Reload",'data-lsi-retry',"small")+'</div></div>';
- if(state.error)return '<div class="panel"><div class="note warning"><strong>Live API observations could not be loaded.</strong><p>'+esc(state.error)+'</p></div>'+btn("Reload",'data-lsi-retry',"small")+'</div>';
+ if(state.error&&!state.loaded)return '<div class="panel"><div class="note warning"><strong>Live API observations could not be loaded.</strong><p>'+esc(state.error)+'</p></div>'+btn("Reload",'data-lsi-retry',"small")+'</div>';
  if(!state.loaded)return '<div class="panel">'+btn("Load",'data-lsi-retry',"small")+'</div>';
  const f=state.filters,cutoff=new Date(Date.now()-(Number(f.days)||14)*86400000).toISOString();
  const rows=filteredAccounts().filter(a=>obsFor(a).length||!f.creator);

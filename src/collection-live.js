@@ -182,9 +182,9 @@ function costEstimate(provider){
 // --- Views ---
 export function centreView(){
  if(!t.signedIn())return headless("Integration Centre","Sign in to view live provider and collection records.")+'<div class="panel"><p class="muted">Live collection records are available to authenticated staff only.</p></div>';
- if(state.loading)return headless("Integration Centre","Reading live collection records…")+'<div class="panel"><p class="muted">Loading…</p></div>';
+ if(state.loading&&!state.loaded)return headless("Integration Centre","Reading live collection records…")+'<div class="panel"><p class="muted">Loading…</p></div>';
  if(state.denied)return headless("Integration Centre","Access denied")+'<div class="panel"><div class="note warning"><strong>Access denied.</strong><p>Your staff role is not permitted to read collection records. Contact an administrator.</p>'+retryBtn()+'</div></div>';
- if(state.error)return headless("Integration Centre","Live data error")+'<div class="panel"><div class="note warning"><strong>Live records could not be loaded.</strong><p>'+esc(state.error)+'</p></div>'+retryBtn()+'</div>';
+ if(state.error&&!state.loaded)return headless("Integration Centre","Live data error")+'<div class="panel"><div class="note warning"><strong>Live records could not be loaded.</strong><p>'+esc(state.error)+'</p></div>'+retryBtn()+'</div>';
  if(!state.loaded)return headless("Integration Centre","")+'<div class="panel">'+retryBtn()+'</div>';
  return headless("Integration Centre","HikerAPI and ScrapeCreators collection status, job history, usage and budgets.")+
   '<div class="note si-note"><strong>Testing mode · collection disabled by design</strong><span>No external provider calls are made from this application. Providers stay disabled until the server-side worker is verified, credentials are confirmed through a secure backend, and budgets are approved. Queued jobs have not collected anything.</span></div>'+
@@ -280,8 +280,8 @@ function tableWrap(headers,rows){return '<div class="tablewrap"><table><thead><t
 // --- Targets management ---
 export function targetsView(){
  if(!t.signedIn())return headless("Collection Targets","Sign in to manage collection enrolment.")+'<div class="panel"><p class="muted">Available to authenticated staff only.</p></div>';
- if(state.loading)return headless("Collection Targets","Reading…")+'<div class="panel"><p class="muted">Loading…</p></div>';
- if(state.error)return headless("Collection Targets","Live data error")+'<div class="panel"><div class="note warning"><strong>'+esc(state.error)+'</strong></div>'+retryBtn()+'</div>';
+ if(state.loading&&!state.loaded)return headless("Collection Targets","Reading…")+'<div class="panel"><p class="muted">Loading…</p></div>';
+ if(state.error&&!state.loaded)return headless("Collection Targets","Live data error")+'<div class="panel"><div class="note warning"><strong>'+esc(state.error)+'</strong></div>'+retryBtn()+'</div>';
  const eligible=eligibilityQueue(), review=needsReview();
  return headless("Collection Targets","Enrol verified mapped accounts for profile or feed collection. Only administrators may enrol; every enrolment needs an explicit approval reason.")+
  '<div class="note si-note"><strong>No auto-enrolment</strong><span>Newly verified accounts appear in the eligibility queue automatically but stay unenrolled until an administrator approves a specific target. During testing no target is enabled for live collection.</span></div>'+
