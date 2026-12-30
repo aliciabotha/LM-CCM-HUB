@@ -82,6 +82,26 @@ export function createPpvLive({render,toast}){
  function linkedPids(){
   return [...new Set((state.accounts||[]).filter(a=>!a.archived_at&&a.external_account_id).map(a=>String(a.external_account_id)))];
  }
+ function creatorGroups(){
+  const groups=new Map();
+  for(const account of (state.accounts||[])){
+   if(account.archived_at||!account.external_account_id)continue;
+   const pid=String(account.external_account_id);
+   const key=String(account.creator_id||'account:'+pid);
+   const group=groups.get(key)||{key,name:creatorName(pid),pids:[]};
+   if(!group.pids.includes(pid))group.pids.push(pid);
+   groups.set(key,group);
+  }
+  return [...groups.values()].sort((a,b)=>a.name.localeCompare(b.name));
+ }
+ function selectedGroup(group){return group.pids.every(pid=>state.creatorIds.includes(pid))}
+ function initialCreatorSelection(){
+  const selected=[];
+  for(const group of creatorGroups()){
+   if(selected.length+group.pids.length<=10)selected.push(...group.pids);
+  }
+  return selected;
+ }
  function employeeName(id){
   const e=(state.employees||[]).find(e=>String(e.employeeId)===String(id));
   return (e&&(e.employeeName||e.name))||'Employee '+id;
@@ -107,11 +127,11 @@ export function createPpvLive({render,toast}){
   accountsP=t.ppvDirectory().then(body=>{
    if(!body||!Array.isArray(body.accounts)||!Array.isArray(body.creators))throw new Error('The PPV creator directory returned an invalid response.');
    state.accounts=body.accounts;state.creators=body.creators;
-   if(!state.creatorIds.length)state.creatorIds=linkedPids().slice(0,10);
+   if(!state.creatorIds.length)state.creatorIds=initialCreatorSelection();
   }).catch(err=>{
    state.accountsError=err.message||'Linked accounts could not be read.';
    state.accounts=[];state.creators=[];state.creatorIds=[];
-  });
+  }).finally(()=>R());
  }
  function loadEmployees(){
   state.employeesError=null;
@@ -388,11 +408,12 @@ export function createPpvLive({render,toast}){
  function creatorPicker(){
   if(state.accountsError)return '<div class="note warning"><strong>Creator accounts could not be loaded.</strong><p>'+esc(state.accountsError)+'</p>'+btn('Retry','data-ppv-accounts-retry','small')+'</div>';
   if(state.accounts===null)return '<p class="muted">Loading linked Infloww accounts…</p>';
-  const pids=linkedPids();
-  if(!pids.length)return '<p class="muted">No linked Infloww accounts are available for this staff session.</p>';
-  return '<details class="ppv-picker"><summary>Creators ('+state.creatorIds.length+'/'+pids.length+' selected — max 10 per request)</summary><div class="ppv-picker-body">'
+  const groups=creatorGroups();
+  if(!groups.length)return '<p class="muted">No linked Infloww accounts are available for this staff session.</p>';
+  const selected=groups.filter(selectedGroup).length;
+  return '<details class="ppv-picker"><summary>Creators ('+selected+'/'+groups.length+' selected · '+state.creatorIds.length+'/10 linked accounts)</summary><div class="ppv-picker-body">'
    +'<div class="inline">'+btn('All','data-ppv-allc','small')+btn('None','data-ppv-nonec','small')+'</div>'
-   +pids.slice(0,60).map(pid=>'<label class="check ppv-choice"><input type="checkbox" data-ppv-cid="'+esc(pid)+'" '+(state.creatorIds.includes(pid)?'checked':'')+'> <span>'+esc(creatorName(pid))+'</span></label>').join('')
+   +groups.map(group=>'<label class="check ppv-choice"><input type="checkbox" data-ppv-creator="'+esc(group.key)+'" '+(selectedGroup(group)?'checked':'')+'> <span>'+esc(group.name)+'</span></label>').join('')
    +'</div></details>';
  }
  function employeePicker(){
@@ -593,19 +614,24 @@ export function createPpvLive({render,toast}){
 
  // ---------- events ----------
  document.addEventListener('click',e=>{
-  const el=e.target.closest('[data-ppv-tab],[data-ppv-run],[data-ppv-cid],[data-ppv-eid],[data-ppv-allc],[data-ppv-nonec],[data-ppv-alle],[data-ppv-nonee],[data-ppv-export],[data-ppv-preset-save],[data-ppv-preset-load],[data-ppv-preset-del],[data-ppv-status-retry],[data-ppv-accounts-retry],[data-ppv-refresh]');
+  const el=e.target.closest('[data-ppv-tab],[data-ppv-run],[data-ppv-creator],[data-ppv-eid],[data-ppv-allc],[data-ppv-nonec],[data-ppv-alle],[data-ppv-nonee],[data-ppv-export],[data-ppv-preset-save],[data-ppv-preset-load],[data-ppv-preset-del],[data-ppv-status-retry],[data-ppv-accounts-retry],[data-ppv-refresh]');
   if(!el)return;
   const d=el.dataset;
   if(d.ppvTab!==undefined){state.tab=d.ppvTab;R();if(state.tab==='overview'&&state.chat.state==='idle')loadChat();return}
   if(d.ppvStatusRetry!==undefined){loadStatus();R();return}
   if(d.ppvAccountsRetry!==undefined){state.accounts=null;state.creators=null;loadAccounts();R();return}
-  if(d.ppvAllc!==undefined){state.creatorIds=linkedPids().slice(0,10);R();return}
+  if(d.ppvAllc!==undefined){state.creatorIds=initialCreatorSelection();R();return}
   if(d.ppvNonec!==undefined){state.creatorIds=[];R();return}
   if(d.ppvAlle!==undefined){state.employeeIds=(state.employees||[]).slice(0,10).map(e=>String(e.employeeId));R();return}
   if(d.ppvNonee!==undefined){state.employeeIds=[];R();return}
-  if(d.ppvCid!==undefined){
-   const pid=String(d.ppvCid);
-   state.creatorIds=el.checked?(state.creatorIds.includes(pid)?state.creatorIds:[...state.creatorIds,pid]).slice(0,10):state.creatorIds.filter(x=>x!==pid);
+  if(d.ppvCreator!==undefined){
+   const group=creatorGroups().find(item=>item.key===d.ppvCreator);
+   if(!group)return;
+   if(el.checked){
+    const next=[...new Set([...state.creatorIds,...group.pids])];
+    if(next.length>10){toast('This creator has '+group.pids.length+' linked accounts; the 10-account request limit would be exceeded.');return}
+    state.creatorIds=next;
+   }else state.creatorIds=state.creatorIds.filter(pid=>!group.pids.includes(pid));
    R();return;
   }
   if(d.ppvEid!==undefined){
