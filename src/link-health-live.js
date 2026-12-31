@@ -168,12 +168,12 @@ function accountsPage(){
 }
 function linksPage(){
  if(state.loading&&!state.loaded)return head("Tracking links","Loading live records.")+'<div class="empty">Loading…</div>';
- if(state.error&&!state.loaded)return head("Tracking links","Live data could not be loaded.",btn("Retry",'data-lh-retry',"primary"))+'<div class="empty">'+esc(state.error)+'</div>';
+ if(state.error&&!state.loaded)return head("Tracking links","Managed links could not be loaded.",btn("Retry",'data-lh-retry',"primary"))+'<ccm-social-weeks></ccm-social-weeks>'+'<div class="empty">'+esc(state.error)+'</div>';
  if(!t.signedIn())return head("Tracking links","Staff sign-in required.")+'<div class="empty">Sign in to view live tracking links. No fictional records are shown here.</div>';
- if(!state.links.length)return head("Tracking links","Live tracking links with health and mapping state.",btn("＋ Add link",'data-lh-addlink',"primary")+btn("Refresh",'data-lh-retry',""))+'<div class="empty">No tracking links are visible to your role yet.</div>';
+ if(!state.links.length)return head("Tracking links","Live tracking links with health and mapping state.",btn("＋ Add link",'data-lh-addlink',"primary")+btn("Refresh",'data-lh-retry',""))+'<ccm-social-weeks></ccm-social-weeks><p class="muted">No manually managed links. Imported links and attribution are available in creator profiles.</p>';
  const rows=filteredLinks();
  return head("Tracking links","Live records · replacing a link URL with performance history is refused; archive and create a replacement.",btn("＋ Add link",'data-lh-addlink',"primary"))+
-  '<span id="lh-counts">'+countsLine(rows.length,state.links.length)+'</span>'+filterBar(state.linkFilters,"link",
+  '<ccm-social-weeks></ccm-social-weeks><span id="lh-counts">'+countsLine(rows.length,state.links.length)+'</span>'+filterBar(state.linkFilters,"link",
    '<select data-lh-filter="link" data-lh-key="mapping" aria-label="Filter by mapping"><option value="">All mapping</option>'+["linked","unlinked","mapping_review","account_archived"].map(m=>'<option value="'+m+'" '+(state.linkFilters.mapping===m?"selected":"")+'>'+esc(m.replace(/_/g," "))+'</option>').join("")+'</select>')+
   bulkBar("links",rows)+
   '<div class="tablewrap"><table><thead><tr><th></th><th>Creator</th><th>Link</th><th>Platform / mapping</th><th>Health</th><th>Status</th><th></th></tr></thead><tbody>'+
