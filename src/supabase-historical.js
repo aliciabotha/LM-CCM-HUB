@@ -18,30 +18,31 @@ export async function login(email,password){
  uid=payload.sub;role=await detectRole();
  if(!role){disconnect();throw Error('Signed in, but this account is not on the approved staff list. Access denied.');}
 }
-export function inviteRefFromHash(){
- if(typeof location==="undefined")return null;
- const m=(location.hash||"").match(/[#&?]invite_token=([^&]+)/)||null;
- if(m)return decodeURIComponent(m[1]);
- if(/[?&]invite_token=/.test(location.search||"")){const q=new URLSearchParams(location.search);return q.get("invite_token")}
- return null;
+export function inviteRefFromHash(value=location.hash){
+ const hash=String(value).trim().split('#').pop();
+ const code=new URLSearchParams(hash).get('staff_setup');
+ return code&&/^[a-z0-9_-]{32,160}$/i.test(code)?code:null;
 }
-export function clearInviteRef(){
- try{history.replaceState(null,"",location.pathname+location.search+"#invite=1")}catch{}
+export function clearInviteRef(){try{history.replaceState(null,'',location.pathname+location.search)}catch{}}
+let setupSession=null;
+export async function acceptInvite(code){
+ if(setupSession)return;
+ if(!code||!configured())throw Error('Open your private setup link again.');
+ const r=await fetch(config.url+'/auth/v1/verify',{method:'POST',headers:{apikey:config.key,'Content-Type':'application/json'},body:JSON.stringify({token_hash:code,type:'invite'})});
+ if(!r.ok)throw Error('This link has expired or was used. Ask an administrator for a new setup link.');
+ const data=await r.json();
+ if(!data.access_token||!data.user?.id)throw Error('Setup could not be verified.');
+ setupSession={access:data.access_token,id:data.user.id,email:data.user.email};
 }
-export async function acceptInvite(refreshToken){
- if(!configured())throw Error('Configure a Supabase publishable key or anon key before connecting.');
- const r=await fetch(config.url+'/auth/v1/token?grant_type=refresh_token',{method:'POST',headers:{apikey:config.key,'Content-Type':'application/json'},body:JSON.stringify({refresh_token:refreshToken})});
- if(!r.ok)throw Error('This invitation link is invalid or has expired. Ask an administrator to resend it.');
- const d=await r.json();token=d.access_token;
- if(!token)throw Error('Invitation link could not be verified.');
- const payload=JSON.parse(atob(d.access_token.split('.')[1].replace(/-/g,'+').replace(/_/g,'/')));
- uid=payload.sub;role=await detectRole();
- if(!role){disconnect();throw Error('This account is not on the approved staff list. Contact an administrator.')}
-}
-export async function setPassword(newPassword){
- if(!token)throw Error('No active invitation session. Open the invitation link again.');
- const r=await fetch(config.url+'/auth/v1/user',{method:'PUT',headers:headers({'Content-Type':'application/json'}),body:JSON.stringify({password:newPassword})});
- if(!r.ok){const body=await r.text();throw Error(body.slice(0,200)||('Password could not be saved ('+r.status+').'))}
+export async function setPassword(password){
+ const s=setupSession;if(!s)throw Error('Open your setup link again.');
+ const h={apikey:config.key,Authorization:'Bearer '+s.access,'Content-Type':'application/json'};
+ const check=await fetch(config.url+'/rest/v1/ccm_staff?select=enabled&user_id=eq.'+encodeURIComponent(s.id),{headers:h});
+ if(!check.ok||!(await check.json()).some(row=>row.enabled))throw Error('Staff access is unavailable. Contact your administrator.');
+ const r=await fetch(config.url+'/auth/v1/user',{method:'PUT',headers:h,body:JSON.stringify({password})});
+ if(!r.ok)throw Error('Password was not saved. Try a stronger password or contact your administrator.');
+ setupSession=null;token=s.access;uid=s.id;staffEmail=s.email;
+ try{role=await detectRole();if(!role)throw Error()}catch{disconnect();throw Error('Password saved. Reload to sign in with your new password.')}
  return true;
 }
 export async function staffAdmin(payload){
