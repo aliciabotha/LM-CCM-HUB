@@ -12,6 +12,7 @@
 // platform/onlyfans/v2 base with the creator's OnlyFans accountId. Snapshot tables in the
 // private `scripts` schema are written only by the daily 00:00 UK cron or a super user.
 import { createClient } from 'npm:@supabase/supabase-js@2';
+import { tick } from './worker.mjs';
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -215,6 +216,7 @@ async function providerScriptsCall(
   mode: string,
   creatorId: string,
   payload: Record<string, unknown>,
+  pilotTimeout = false,
 ): Promise<Response | null> {
   if (!Deno.env.get('INFLOWW_API_KEY') || !Deno.env.get('INFLOWW_AGENCY_OID')) return null;
   const apiKey = Deno.env.get('INFLOWW_API_KEY')!;
@@ -257,7 +259,7 @@ async function providerScriptsCall(
   for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
   let res: Response;
   try {
-    res = await fetch(url.toString(), { method: 'GET', headers: { 'Authorization': apiKey, 'x-oid': agencyOid } });
+    res = await fetch(url.toString(), { method: 'GET', headers: { 'Authorization': apiKey, 'x-oid': agencyOid }, ...(pilotTimeout ? {signal:AbortSignal.timeout(8000)} : {}) });
   } catch (err) {
     const mapped = safeError(0, err instanceof Error ? err.message : 'network');
     return json(mapped.status, { error: mapped.error, category: mapped.category, upstream_status: 0 });
@@ -303,131 +305,28 @@ async function providerScriptsCall(
 }
 
 // Module-scoped reference so providerScriptsCall can reach the per-request admin client.
-const SCRIPT_PAGE_GUARD = 10;
-
-// Daily refresh: for every creator in the map (seeded from ccm_infloww_accounts), pull
-// tags, sequences, scripts (per tag/sequence) and their statistics, then store snapshots.
-// Snapshot rows are written through the service-role-only RPC ccm_scripts_snapshot_write
-// (the private scripts schema is not reachable through PostgREST at all).
-async function scriptsRefresh(
-  admin: ReturnType<typeof createClient>,
-  trigger: 'cron' | 'manual',
-  byUser: string | null,
-): Promise<Response> {
-  adminRef = { value: admin };
-  const started = new Date().toISOString();
-  const { data: accounts, error: accErr } = await admin.from('ccm_infloww_accounts')
-    .select('external_account_id,creator_id,archived_at')
-    .order('id');
-  if (accErr) return json(500, { error: 'The linked account list could not be read for the refresh.' });
-  const creators = [...new Set((accounts || []).filter(a => !a.archived_at && a.external_account_id).map(a => String(a.external_account_id)))];
-  const detail: Array<Record<string, unknown>> = [];
-  let okCount = 0;
-  for (const creatorId of creators.slice(0, 60)) {
-    try {
-      // tags
-      const tags: Array<{ id: number; tagName?: string }> = [];
-      let cursor: string | null = null;
-      for (let p = 0; p < SCRIPT_PAGE_GUARD; p++) {
-        const r = await providerScriptsCall('scripts_tags', creatorId, { cursor, limit: 100 });
-        if (!r) break;
-        if (r.status !== 200) { detail.push({ creator: creatorId, stage: 'tags', ok: false, error: 'provider refused' }); break; }
-        const body = await r.json() as Record<string, unknown>;
-        const rows = Array.isArray(body.rows) ? body.rows as Array<Record<string, unknown>> : [];
-        for (const row of rows) tags.push({ id: Number(row.id), tagName: row.tagName ? String(row.tagName) : undefined });
-        if (body.has_more === true && body.next_cursor) cursor = String(body.next_cursor);
-        else { cursor = null; break; }
-      }
-      // sequences
-      const sequences: Array<{ id: number; name?: string }> = [];
-      cursor = null;
-      for (let p = 0; p < SCRIPT_PAGE_GUARD; p++) {
-        const r = await providerScriptsCall('scripts_sequences', creatorId, { cursor, limit: 100 });
-        if (!r) break;
-        if (r.status !== 200) { detail.push({ creator: creatorId, stage: 'sequences', ok: false, error: 'provider refused' }); break; }
-        const body = await r.json() as Record<string, unknown>;
-        const rows = Array.isArray(body.rows) ? body.rows as Array<Record<string, unknown>> : [];
-        for (const row of rows) sequences.push({ id: Number(row.id), name: row.name ? String(row.name) : undefined });
-        if (body.has_more === true && body.next_cursor) cursor = String(body.next_cursor);
-        else { cursor = null; break; }
-      }
-      // scripts per tag and per sequence
-      const lists: Array<Record<string, unknown>> = [];
-      for (const tag of tags) {
-        const r = await providerScriptsCall('scripts_list', creatorId, { filter_type: 'TAG', filter_id: String(tag.id), limit: 100 });
-        if (r && r.status === 200) {
-          const body = await r.json() as Record<string, unknown>;
-          lists.push({ filter_type: 'TAG', filter_id: String(tag.id), items: body.rows || [], complete: true, fetched_at: new Date().toISOString() });
-        } else detail.push({ creator: creatorId, stage: 'scripts:TAG:' + tag.id, ok: false, error: 'provider refused' });
-      }
-      for (const seq of sequences) {
-        const r = await providerScriptsCall('scripts_list', creatorId, { filter_type: 'SEQUENCE', filter_id: String(seq.id), limit: 100 });
-        if (r && r.status === 200) {
-          const body = await r.json() as Record<string, unknown>;
-          lists.push({ filter_type: 'SEQUENCE', filter_id: String(seq.id), items: body.rows || [], complete: true, fetched_at: new Date().toISOString() });
-        } else detail.push({ creator: creatorId, stage: 'scripts:SEQUENCE:' + seq.id, ok: false, error: 'provider refused' });
-      }
-      // statistics per script and per tag
-      const stats: Array<Record<string, unknown>> = [];
-      for (const tag of tags) {
-        const r = await providerScriptsCall('scripts_stats', creatorId, { stats_kind: 'tag', ref_id: String(tag.id) });
-        if (r && r.status === 200) {
-          const body = await r.json() as Record<string, unknown>;
-          const d = (body.data ?? {}) as Record<string, unknown>;
-          stats.push({ kind: 'tag', ref_id: String(tag.id), send_count: d.sendCount ?? null, pay_used_count: d.payUsedCount ?? null, purchase_count: d.purchaseCount ?? null, revenue_cents: d.revenueAmount ?? null, fetched_at: new Date().toISOString() });
-        } else detail.push({ creator: creatorId, stage: 'tag-stats:' + tag.id, ok: false, error: 'provider refused' });
-      }
-      const seen = new Set<string>();
-      for (const list of lists) {
-        for (const item of (list.items as Array<Record<string, unknown>> || [])) {
-          const sid = String(item.id ?? '');
-          if (!sid || seen.has(sid)) continue;
-          seen.add(sid);
-          const r = await providerScriptsCall('scripts_stats', creatorId, { stats_kind: 'script', ref_id: sid });
-          if (r && r.status === 200) {
-            const body = await r.json() as Record<string, unknown>;
-            const d = (body.data ?? {}) as Record<string, unknown>;
-            stats.push({ kind: 'script', ref_id: sid, send_count: d.sendCount ?? null, pay_used_count: d.payUsedCount ?? null, purchase_count: d.purchaseCount ?? null, revenue_cents: d.revenueAmount ?? null, fetched_at: new Date().toISOString() });
-          } else detail.push({ creator: creatorId, stage: 'script-stats:' + sid, ok: false, error: 'provider refused' });
-        }
-      }
-      // write snapshots through the service-role RPC (private schema is not exposed)
-      const day = new Date().toISOString().slice(0, 10);
-      const { error: writeErr } = await admin.rpc('ccm_scripts_snapshot_write', {
-        p_creator_id: creatorId,
-        p_snapshot_date: day,
-        p_lists: JSON.parse(JSON.stringify(lists)) as unknown as Array<Record<string, unknown>>,
-        p_stats: JSON.parse(JSON.stringify(stats)) as unknown as Array<Record<string, unknown>>,
-        p_log: null as unknown as Record<string, unknown>,
-      });
-      const failed = detail.some(d => d.creator === creatorId && d.ok === false) || Boolean(writeErr);
-      if (!failed) okCount++;
-      detail.push({ creator: creatorId, stage: 'done', ok: !failed, tags: tags.length, sequences: sequences.length, scripts: seen.size });
-    } catch {
-      detail.push({ creator: creatorId, stage: 'unexpected', ok: false, error: 'unexpected error' });
+function londonDay(): string {
+  const parts=new Intl.DateTimeFormat('en-CA',{timeZone:'Europe/London',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date());
+  return ['year','month','day'].map(k=>parts.find(p=>p.type===k)?.value).join('-');
+}
+async function scriptsRefresh(admin: ReturnType<typeof createClient>, trigger: 'cron'|'manual', _byUser: string|null): Promise<Response> {
+  const day=londonDay();
+  try {
+    if(trigger==='manual'){
+      const retry=await admin.rpc('ccm_scripts_queue_retry_failed',{p_day:day});
+      if(retry.error)throw Error('Retry unavailable');
+      const dispatch=await admin.rpc('ccm_scripts_queue_dispatch');
+      if(dispatch.error)throw Error('Dispatch unavailable');
+    }else{
+      await tick(admin,(mode:string,id:string,params:Record<string,unknown>)=>providerScriptsCall(mode,id,params,true),null,{maxSteps:96,maxMs:75000});
     }
-  }
-  const finished = new Date().toISOString();
-  // The refresh log row goes through the same RPC (creators_map upsert is idempotent).
-  const logPayload = {
-    started_at: started, finished_at: finished, trigger, triggered_by: byUser,
-    creators_total: creators.slice(0, 60).length, creators_ok: okCount,
-    creators_failed: creators.slice(0, 60).length - okCount, detail: detail.slice(0, 100),
-  };
-  const { error: logErr } = await admin.rpc('ccm_scripts_snapshot_write', {
-    p_creator_id: creators.slice(0, 60)[0] || '0',
-    p_snapshot_date: new Date().toISOString().slice(0, 10),
-    p_lists: [],
-    p_stats: [],
-    p_log: logPayload,
-  });
-  if (logErr) return json(500, { error: 'The refresh ran but its log entry could not be stored.' });
-  return json(200, {
-    mode: 'scripts_refresh', trigger, started_at: started, finished_at: finished,
-    creators_total: creators.slice(0, 60).length, creators_ok: okCount,
-    creators_failed: creators.slice(0, 60).length - okCount,
-    detail: detail.slice(0, 100),
-  });
+    const result=await admin.rpc('ccm_scripts_queue_status',{p_day:day});
+    if(result.error||!result.data)throw Error('Status unavailable');
+    const q=result.data;
+    return json(200,{mode:'scripts_refresh',trigger,started_at:q.started_at,finished_at:q.pending?null:q.updated_at,
+      creators_total:q.total,creators_ok:q.complete,creators_failed:q.failed,creators_pending:q.pending,
+      status:q.pending?'pending':q.failed?'partial':'complete',detail:[]});
+  }catch{return json(503,{error:'Scripts refresh could not advance; committed checkpoints are retained.'});}
 }
 
 Deno.serve(async (req: Request) => {
