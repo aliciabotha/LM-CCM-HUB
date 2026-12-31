@@ -226,11 +226,25 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
   const controls=rows.length>PPV_DISPLAY_PAGE?'<div class="inline"><button class="btn small" data-cpp-page="'+kind+':-1" '+(page===0?'disabled':'')+'>Previous</button><span class="muted">'+int(start+1)+'–'+int(Math.min(start+PPV_DISPLAY_PAGE,rows.length))+' of '+int(rows.length)+'</span><button class="btn small" data-cpp-page="'+kind+':1" '+(page===last?'disabled':'')+'>Next</button></div>':'';
   return {rows:rows.slice(start,start+PPV_DISPLAY_PAGE),controls};
  }
+ function historyCards(k){
+  const partial=state.ppvState!=='ok'&&state.ppvState!=='empty'||!!state.ppvError;
+  const qty=(value,ready)=>!k||(!ready&&partial)?'—':int(value);
+  const filters=[state.month==='all'?'':state.month,state.search,state.purchase,state.priceMin!==''?'Min '+state.priceMin:'',state.priceMax!==''?'Max '+state.priceMax:'',state.from,state.to].filter(Boolean);
+  const range=filters.length?'Filtered · '+filters.map(esc).join(' · '):state.extendedHistory?'All loaded months':'Current and previous month';
+  return '<p class="muted">'+range+'</p><div class="kpis" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,185px),1fr));gap:12px">'
+   +kpiCard('Revenue (unlock events)',!k||(!k.purchases&&partial)||(k.revMissing&&k.revMissing===k.purchases)?'—':money(k.revenue),k?.revMissing?'+'+k.revMissing+' without amount':'from transactions · type=messages','◈')
+   +kpiCard('Purchases',qty(k?.purchases,k?.purchases),'unlock events in range','◈')
+   +kpiCard('Mass messages',qty(k?.messages,k?.messages),'triggered + priority','◈')
+   +kpiCard('Sends',qty(k?.sent,k?.messages),'times mass messages were sent','◈')+'</div>';
+ }
  function renderPpvBody(){
   const node=ppvBody();if(!node)return;
-  if(state.ppvState==='waiting'){node.innerHTML='<p class="muted">Waiting for linked Infloww accounts. No sales history loaded.</p>';return}
+  const summary=el('[data-cpp-visible]');
+  function pending(message){if(summary)summary.innerHTML=historyCards(null)+message;node.innerHTML=summary?'':message}
+  if(state.ppvState==='idle'){pending('<p class="muted">Loading PPV data…</p>');return}
+  if(state.ppvState==='waiting'){pending('<p class="muted">Waiting for linked Infloww accounts. No sales history loaded.</p>');return}
   if(state.ppvState==='loading'&&!state.ppvMonths.some(m=>m.rows.length)){
-   node.innerHTML='<p class="muted">Loading PPV transactions'+(state.ppvLoadingMonth?' — '+esc(state.ppvLoadingMonth):'')+'…</p>';return}
+   pending('<p class="muted">Loading PPV transactions'+(state.ppvLoadingMonth?' — '+esc(state.ppvLoadingMonth):'')+'…</p>');return}
   const monthBar='<div class="filters">'+
    '<label>Month<select data-cpp-month>'+monthOptions().join('')+'</select></label>'+
    '<label>Find<input class="search" data-cpp-search placeholder="Message, fan, trigger…" value="'+esc(state.search)+'"></label>'+
@@ -241,17 +255,13 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
    '<label>To<input type="date" data-cpp-to value="'+esc(state.to)+'"></label>'+
    '</div>';
   if(state.ppvState==='error'&&!state.ppvMonths.some(m=>m.rows.length)){
-   node.innerHTML='<div class="note warning"><strong>PPV data could not be loaded.</strong><p>'+esc(state.ppvError||'')+'</p></div>'+btn('Retry','data-cpp-retry-ppv="1"','small');return}
+   pending('<div class="note warning"><strong>PPV data could not be loaded.</strong><p>'+esc(state.ppvError||'')+'</p></div>'+btn('Retry','data-cpp-retry-ppv="1"','small'));return}
   const rows=ppvFiltered();const k=ppvKpis(rows);
   let h=monthBar+(state.ppvState!=='loading'&&!state.extendedHistory?'<button class="small" data-cpp-older>Load older months</button>':'');
-  if(state.ppvLoadingMonth)h+='<p class="muted">Loading '+esc(state.ppvLoadingMonth)+' ('+state.ppvMonths.length+'/'+monthWindows().length+' months) — totals are provisional.</p>';
-  if(state.ppvError&&state.ppvMonths.length)h+='<div class="note warning"><strong>Partial PPV coverage — totals reflect retrieved records only.</strong><p>'+esc(state.ppvError)+'</p></div>'+btn('Retry PPV','data-cpp-retry-ppv="1"','small');
-  h+='<div class="kpis">'
-   +kpiCard('Revenue (unlock events)',!k.purchases&&(state.ppvLoadingMonth||state.ppvError)?'—':money(k.revenue),k.revMissing?'+'+k.revMissing+' without amount':'from transactions · type=messages','◈')
-   +kpiCard('Purchases',!k.purchases&&(state.ppvLoadingMonth||state.ppvError)?'—':int(k.purchases),'unlock events in range','◈')
-   +kpiCard('Mass messages',int(k.messages),'triggered + priority','◈')
-   +kpiCard('Sends',int(k.sent),'times mass messages were sent','◈')
-   +'</div>';
+  let status='';
+  if(state.ppvLoadingMonth)status+='<p class="muted">Loading '+esc(state.ppvLoadingMonth)+' ('+state.ppvMonths.length+'/'+monthWindows().length+' months) — totals are provisional.</p>';
+  if(state.ppvError&&state.ppvMonths.length)status+='<div class="note warning"><strong>Partial PPV coverage — totals reflect retrieved records only.</strong><p>'+esc(state.ppvError)+'</p></div>'+btn('Retry PPV','data-cpp-retry-ppv="1"','small');
+  if(summary)summary.innerHTML=historyCards(k)+status;else h=historyCards(k)+status+h;
   if(!rows.length){
    h+='<p class="muted">No PPV records match these filters'+(state.ppvState==='loading'?' (more months still loading)':'')+'.</p>';
   }else{
@@ -335,7 +345,7 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
   let h='<section class="panel"><h2>Scripts (by tag)</h2><div data-cpp-scripts-body><p class="muted">Loading scripts by tag…</p></div></section>';
   h+='<section class="panel"><h2>PPV Tech</h2><div data-cpp-tech-body><p class="muted">Loading PPV Tech…</p></div></section>';
   if(!monthlyShown)h=ppvMonthly(creatorId)+h;
-  h+='<section class="panel"><details class="cpp-history"><summary style="font-size:16px;font-weight:650;cursor:pointer">PPV history · purchases and sends</summary><p class="muted">Current and previous month by default. Filters apply to transaction history only.</p><div data-cpp-ppv-body><p class="muted">Loading PPV data…</p></div></details></section>';
+  h+='<section class="panel"><h2>PPV history</h2><div data-cpp-visible>'+historyCards(null)+'</div><details class="cpp-history"><summary style="font-size:14px;font-weight:650;cursor:pointer;padding:12px 0">Filters, purchases and sends</summary><div data-cpp-ppv-body></div></details></section>';
   return h;
  }
  function mount(creatorId){
