@@ -55,11 +55,3 @@ for(const role of ['admin','ccm']){
  x.requestDetail(rows[0]);assert.match(html,/example.com/);assert.doesNotMatch(html,/javascript:no|<review>/);assert.match(html,/&lt;review>/);level=0;assert.equal(x.combinedContent(),'live only');
  console.log('Request history filters, sorting, profile scope, permissions and proof links passed');
 }
-
-if(process.argv.includes('--layout')){
- const sample=Array.from({length:32},(_,i)=>({source_tab:i%2?'social':'of',source_row:5+i,creator_id:i%7===2?null:'a',request_date:'2026-09-01',sheet_visible:true,fields:{'Request Date':'01-Sep-2026',Creator:['Amber','Leah','Jenna Grey','Mila','Erin','Riley'][i%6],Platform:i%2?'Instagram':'OnlyFans','Impact Status':i%3===0?'Logged':'Awaiting data',[i%2?'Request Type':'Event / Campaign']:['Birthday event','New reel','Anniversary','Launch campaign'][i%4],'OF Content Requested':'September campaign and seasonal content for the social promotion',CCM:['Anna','Belle','Jo'][i%3],'Delivery Status':['Delivered','Overdue','Pending','Partially Delivered'][i%4],'Due Date':'09-Sep-2026'}}));
- const fn=app.slice(app.indexOf('const requestHeaders='),app.indexOf("document.addEventListener('keydown'",app.indexOf('function historyEvent(')));
- const setup="const hubUid=()=>1,signedIn=()=>true,currentRole=()=>'ccm',hubLevel=()=>2,canCreateContent=()=>true,liveTicketing={getState:()=>({templates:[{code:'content_request',enabled:true,id:'T'}],loaded:true,tickets:[]})},esc=s=>String(s??'').replaceAll('<','&lt;'),btn=(t,a,c='')=>'<button class=\"'+c+'\" '+a+'>'+t+'</button>',showModal=(t,h)=>document.querySelector('main').innerHTML=h;";
- const fixture='<!doctype html><meta charset=utf-8><link rel=stylesheet href=/style.css><main class=content></main><script>'+setup+fn+';archiveCache={user:1,rows:'+JSON.stringify(sample)+'};function render(){document.querySelector("main").innerHTML=combinedContent()}render();</script>';
- (await import('node:fs')).writeFileSync('src/request-layout-preview.html',fixture,{flag:'wx'});
-}
