@@ -13,10 +13,10 @@ const accountStatusLabels={unverified:"Unverified",active:"Active",restricted:"R
 const mappingKey=v=>String(v||"").toLowerCase().replace(/@/g," ").replace(/[^a-z0-9]+/g," ").trim();
 const mappingActionValue=(...parts)=>parts.map(v=>encodeURIComponent(String(v??""))).join("|");
 const parseMappingAction=value=>value.split("|").map(v=>decodeURIComponent(v));
-export function createCreatorMaster({render,head,button,kpi,table,toast,showModal,modal,label,input,area,select,btn}){
+export function createCreatorMaster({render:hostRender,head,button,kpi,table,toast,showModal,modal,label,input,area,select,btn}){
  let booted=false,mode=null,staff=[],creators=[],memberships=[],accounts=[],audit=[],directoryError="",loading=false,refreshing=false;
  let iwAccounts=[],iwAccountsError="";
- let tab="Creators",creatorFilter={q:"",status:"",archive:"active"},mappingFilter={q:"",platform:"",status:"",queue:"suggested"},selected=new Set(),confirmState=null,results=null,expandedCreator=null;
+ let tab="Creators",creatorFilter={q:"",status:"",archive:"active"},mappingFilter={q:"",platform:"",status:"",queue:"suggested"},selected=new Set(),confirmState=null,results=null,expandedCreator=null,histAccountId=null;
  let rejections=[],rejectionsError="";
  let accountObservations=[],importReports=[];
  let mappingPage=0;const MAPPING_PAGE_SIZE=100;
@@ -26,6 +26,10 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
  const inviteToken=inviteRefFromHash();
  const profilePpv=createCreatorProfilePpv({render,toast,showModal,openForm,label,input,area,btn});
  profilePpv.setHelpers({kpi,table});
+ // The creator profile lives inside the Creators tab of the central render. Every
+ // internal render() re-renders it (keeping the profile stable across background
+ // refreshes) and repaints the Scripts/PPV bodies without refetching.
+ function render(){hostRender();if(expandedCreator&&tab==="Creators")profilePpv.renderAll()}
  if(inviteToken){clearInviteRef();invite={status:"working"};acceptInvite(inviteToken).then(()=>{invite={status:"ready"};render()}).catch(e=>{invite={status:"error",message:e.message};render()})}
  const isAdmin=()=>currentRole()==="admin";
  const roleLabel=()=>({admin:"Administrator",management:"Management",ccm:"CCM"})[currentRole()]||"Staff";
@@ -94,7 +98,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   h+='<div class="tabs">'+tabs.map(t=>button(t,'data-cm-tab="'+t+'" aria-pressed="'+(tab===t)+'"',tab===t?"active":"")).join("")+'</div>';
   if(refreshing)h+='<div class="cm-updating">Updating live records…</div>';
   if(directoryError&&hasData)h+='<div class="note warning"><strong>Could not refresh — showing the last successful data.</strong><p>'+esc(directoryError)+'</p></div><button data-cm-action="reload">Retry</button>';
-  if(tab==="Creators")return h+creatorsView();
+  if(tab==="Creators"){if(expandedCreator&&creator(expandedCreator))return h+creatorProfile(expandedCreator)+(histAccountId?histPanel(histAccountId):'');return h+creatorsView()}
   if(tab==="Account mapping")return h+mappingView();
   if(tab==="My portfolio")return h+portfolioView();
   if(tab==="Staff")return h+staffView();
@@ -649,15 +653,15 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   if(d.cmQueue){mappingFilter.queue=d.cmQueue;mappingPage=0;selected.clear();render();return}
   if(d.cmMapact){const [action,id,ver,proposed]=parseMappingAction(d.cmMapact);mappingActionForm(action,id,Number(ver),proposed||null);return}
   if(d.cmRestore){const [rejectionId]=d.cmRestore.split("|");restoreForm(rejectionId);return}
-  if(d.cmHist){document.querySelector(".content").innerHTML=creatorProfile(expandedCreator)+histPanel(d.cmHist);profilePpv.renderAll();profilePpv.mount(expandedCreator);return}
-  if(d.cmTab){tab=d.cmTab;expandedCreator=null;profilePpv.resetFor(null);render();return}
+  if(d.cmHist){histAccountId=d.cmHist;render();profilePpv.mount(expandedCreator);return}
+  if(d.cmTab){tab=d.cmTab;expandedCreator=null;histAccountId=null;profilePpv.resetFor(null);render();return}
   if(d.cmSelect!==undefined){d.cmSelect?selected.add(d.cmSelect):selected.delete(d.cmSelect);const counter=document.querySelector(".actions span");if(counter&&document.querySelector("[data-cm-select]")){const q=queuesFor()[mappingFilter.queue]||[];counter.textContent=selected.size+" selected · "+q.length+" in queue · page "+(mappingPage+1)}return}
-  if(d.cmOpen){const id=d.cmOpen;if(expandedCreator!==id)profilePpv.resetFor(id);document.querySelector(".content").innerHTML=creatorProfile(id);profilePpv.renderAll();profilePpv.mount(id);return}
-  if(d.cmExpand){const id=d.cmExpand;if(expandedCreator!==id)profilePpv.resetFor(id);document.querySelector(".content").innerHTML=creatorProfile(id);profilePpv.renderAll();profilePpv.mount(id);return}
+  if(d.cmOpen||d.cmExpand){const id=d.cmOpen||d.cmExpand;tab="Creators";histAccountId=null;if(expandedCreator!==id||String(profilePpv.state.creatorId)!==String(id))profilePpv.resetFor(id);expandedCreator=id;render();profilePpv.mount(id);return}
   if(d.cmCfilter!==undefined){creatorFilter[d.cmCfilter]=el.value;render();return}
   if(d.cmMfilter!==undefined){mappingFilter[d.cmMfilter]=el.value;render();return}
   if(d.cmAction==="signout"){const b=el;b.disabled=true;logout().finally(()=>{disconnect();mode=null;booted=false;loading=false;refreshing=false;creators=[];accounts=[];memberships=[];staff=[];audit=[];iwAccounts=[];iwAccountsError="";nameRoster=[];rosterError="";rejections=[];rejectionsError="";selected.clear();mappingPage=0;expandedCreator=null;profilePpv.resetFor(null);results=null;confirmState=null;staffDir=[];staffError="";document.dispatchEvent(new Event("ccm-signedout"));render()});return}
   if(d.cmAction==="reload"){refreshData();return}
+  if(d.cmAction==="back"){expandedCreator=null;histAccountId=null;profilePpv.resetFor(null);render();return}
   if(!signedIn())return;
   if(d.cmAction==="staffreload"){loadStaffDir();return}
   if(d.cmAction==="rosterreload"){loadRoster();return}
@@ -687,5 +691,5 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   if(d.cmAction==="confirm-suggestions"){applySuggested();return}
  });
  document.addEventListener("change",e=>{});
- return {view,isDemo:()=>mode==="demo",exitDemo(){mode=null;render()}};
+ return {view,isDemo:()=>mode==="demo",exitDemo(){mode=null;render()},profilePpv};
 }

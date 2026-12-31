@@ -11,14 +11,14 @@ const PRIORITIES=["Critical","High","Normal","Low"];
 const PRIORITY_INFO={Critical:"Severe creator or revenue impact; act immediately.",High:"Time-sensitive; resolve within the day.",Normal:"Standard operational request.",Low:"Convenience request; no deadline risk."};
 const safeURL=s=>/^https?:\/\//i.test(s)?esc(s):"#";
 
-const hooks={render:null,toast:null,navigate:null};
+const hooks={render:null,toast:null,navigate:null,profilePpv:null};
 function R(){if(hooks.render)hooks.render()}
 function toastMsg(msg){if(hooks.toast)hooks.toast(msg);else toastFallback(msg)}
 function toastFallback(msg){let el=document.querySelector("#toast");if(el){el.textContent=msg;el.style.display="block";setTimeout(()=>el.style.display="none",3500)}}
 
 let state={
  loaded:false,loading:false,error:null,
- tickets:[],templates:[],departments:[],slaRules:[],members:[],staff:[],creators:[],notifications:[],portfolio:[],workload:[],recurring:[],
+ tickets:[],templates:[],departments:[],slaRules:[],members:[],staff:[],creators:[],notifications:[],portfolio:[],workload:[],recurring:[],iwAccounts:[],
  filters:{q:"",creator:"",department:"",owner:"",status:"",priority:"",overdue:false,due:""},
  savedFilters:[],detailId:null,people:[],detailError:null,myDayScope:"My work",overviewMode:"kanban",busy:false,notifFilter:""
 };
@@ -40,12 +40,12 @@ function att(){if(!attachments)attachments=createAttachments({toast:msg=>toastMs
 async function refresh(){
  state.loading=true;state.error=null;
  try{
-  const [tickets,templates,departments,slaRules,staff,creators,notifications,portfolio,workload,recurring]=await Promise.all([
-   t.loadTicketMetrics(),t.loadTicketTemplates(),t.loadDepartments(),t.loadSlaRules(),t.loadStaffDirectory(),t.loadMasterCreators(),t.loadTicketNotifications(),t.loadTicketPortfolio(),t.loadTicketWorkload(),t.loadTicketRecurring()
+  const [tickets,templates,departments,slaRules,staff,creators,notifications,portfolio,workload,recurring,iwAccounts]=await Promise.all([
+   t.loadTicketMetrics(),t.loadTicketTemplates(),t.loadDepartments(),t.loadSlaRules(),t.loadStaffDirectory(),t.loadMasterCreators(),t.loadTicketNotifications(),t.loadTicketPortfolio(),t.loadTicketWorkload(),t.loadTicketRecurring(),t.loadInflowwAccounts().catch(()=>[])
   ]);
   if(!Array.isArray(tickets)||!Array.isArray(templates)||!Array.isArray(departments))throw Error("Unexpected database response.");
   state.tickets=tickets;state.templates=templates.filter(x=>x.enabled);state.departments=departments;state.slaRules=slaRules;state.staff=staff;state.creators=creators;
-  state.notifications=notifications;state.portfolio=portfolio;state.workload=workload;state.recurring=recurring;
+  state.notifications=notifications;state.portfolio=portfolio;state.workload=workload;state.recurring=recurring;state.iwAccounts=Array.isArray(iwAccounts)?iwAccounts:[];
   try{state.members=await t.loadDepartmentMembers()}catch{state.members=[]}
   state.loaded=true;
  }catch(err){state.error=genericError(err)}
@@ -305,8 +305,19 @@ function notificationsView(){
 function creatorProfile(cid){
  let ts=state.tickets.filter(x=>x.creator_id===cid);
  let c=state.creators.find(x=>x.id===cid);
- return head(c?(c.display_name||"Creator"):"Creator 360","Live ticket history for this creator.",btn("Back to Creators",'data-tk-back',""))+
+ let h=head(c?(c.display_name||"Creator"):"Creator 360","Live ticket history for this creator.",btn("Back to Creators",'data-tk-back',""))+
   '<div class="kpis">'+kpi("Open requests",ts.filter(x=>x.status!=="Completed").length,"Portfolio")+kpi("Overdue",ts.filter(isOverdue).length,"Needs attention")+kpi("Completed",ts.filter(x=>x.status==="Completed").length,"Verified")+kpi("Recurring patterns",state.recurring.filter(r=>r.creator_id===cid).length,"Detected")+'</div>'+ticketTable(ts,"Creator ticket history");
+ const ppv=hooks.profilePpv;
+ if(ppv){
+  if(String(ppv.state.creatorId)!==String(cid))ppv.resetFor(cid);
+  const iws=(state.iwAccounts||[]).filter(a=>a.creator_id===cid&&!a.archived_at&&a.external_account_id)
+   .map(a=>({external_account_id:a.external_account_id,account_type:a.account_type,source_name:a.source_name}));
+  ppv.state.accounts=iws;
+  h+=ppv.panels(cid,iws);
+  // Mount after the caller inserts this HTML so the section bodies repaint and load.
+  queueMicrotask(()=>{ppv.renderAll();ppv.mount(cid)});
+ }
+ return h;
 }
 function detail(){
  const tk=detailTicket();
@@ -551,6 +562,7 @@ export function createLiveTicketing(ctx){
  }
  return {
   boot,ensure:boot,overview,ticketsPage,myTicketsPage,approvalsPage,myDay,dashboards,globalSearch,runGlobalSearch,slaRulesView,editSla,approveSla,
+  setProfilePpv:p=>{hooks.profilePpv=p},
   refreshResults,
   setFilterQuiet:(k,v)=>{state.filters[k]=v;refreshResults()},
   departmentsView,addDepartmentMemberForm,toggleMember,notificationsView,creatorProfile,detail,newTicketForm,whatsappForm,
