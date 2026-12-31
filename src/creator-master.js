@@ -1,6 +1,6 @@
 import {profileCalendar,creatorDaySummary} from './model-calendar-live.js';
 import {revenuePanel,ppvMonthly} from './revenue-performance.js';
-import {creatorPhoto} from './creator-photos.js';
+import {creatorPhoto,mainProfileHeader} from './creator-photos.js';
 import {configured,signedIn,currentRole,currentUserId,login,logout,disconnect,acceptInvite,inviteRefFromHash,clearInviteRef,setPassword,staffAdmin,loadStaffDirectory,loadMasterCreators,loadMembershipRecords,loadMappingAccounts,loadMappingRejections,loadAuditEvents,restInsert,restUpdate,rpc,socialMappingCommand,reassignAccount,insertMappingRejection,restoreMappingRejection,loadInflowwAccounts,inflowwAccountCommand,loadAccountObservations,loadImportReports,loadCcmNameRoster,ccmNameCommand,loadPpvTech,ppvTechWrite} from './supabase-historical.js';
 import {createCreatorProfilePpv} from './creator-profile-ppv.js';
 import {config} from './supabase-config.js';
@@ -140,7 +140,7 @@ export function createCreatorMaster({render:hostRender,head,button,kpi,table,toa
   profilePpv.state.accounts=iws.filter(a=>!a.archived_at&&a.external_account_id).map(a=>({external_account_id:a.external_account_id,account_type:a.account_type,source_name:a.source_name}));
   const ccmsActive=ms.filter(m=>!m.ended_at);
   const primaryPrimary=ccmsActive.filter(m=>m.is_primary).length;
-  let h='<div class="inline" style="align-items:center">'+creatorPhoto(c.id,c.display_name,68)+'<div style="flex:1;min-width:0">'+head(c.display_name+" — Creator 360",[c.status,currentNamedCcm(id)?"CCM · "+currentNamedCcm(id):"CCM unassigned"].join(" · "),button("Back to creators",'data-cm-action="back"'))+'</div></div>';
+  let h=mainProfileHeader(c,button("Back to creators",'data-cm-action="back"'));
   h='<div class="creator360"><style>.creator360{min-width:0;max-width:100%;container-type:inline-size}.creator360 :is(.panel,.split>*,.header>*,.inline>*,.kpis>*){min-width:0;max-width:100%}.creator360 .split{grid-template-columns:repeat(2,minmax(0,1fr))}.creator360 .header{flex-wrap:wrap}.creator360 .header p,.creator360 .audit-detail{overflow-wrap:anywhere;white-space:normal}.creator360 .tablewrap{max-width:100%;overflow:auto}.creator360 .panel{margin-bottom:14px}.creator360 .admin360>summary{cursor:pointer;padding:12px 0;font-weight:650}.creator360 .admin360{margin-block:10px;border-top:1px solid #8295ab44}.creator360 .actions{flex-wrap:wrap}@container(max-width:900px){.creator360 .split{grid-template-columns:minmax(0,1fr)}.creator360 .kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}</style>'+h;
   h+=profileCalendar(c);
   h+=ppvMonthly(id);
