@@ -33,6 +33,10 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 // can map categories consistently). Key checks precede agency checks.
 function safeError(status: number, message: string): { status: number; error: string; category: string; upstream_status: number } {
   const m = String(message || '');
+  if (status === 429)
+    return { status: 429, error: 'Infloww rate limit reached. Wait a moment and try again.', category: 'rate_limited', upstream_status: status };
+  if (status === 400)
+    return { status: 502, error: 'Infloww rejected the request parameters. Check the endpoint and requested date range.', category: 'invalid_request', upstream_status: status };
   if (/invalid|expired key|unauthorized|unauthorised/i.test(m) && !/agency|permission|role|session/i.test(m))
     return { status: 502, error: 'The Infloww API key is invalid or expired.', category: 'invalid_key', upstream_status: status };
   if (/missing|not configured/i.test(m))
@@ -131,7 +135,7 @@ function validateMsWindow(payload: Record<string, unknown>): { startMs: number; 
   if (endMs > Date.now() || endMs >= startOfTodayUtc) {
     return json(400, { error: 'Only completed date ranges are supported: today and future times are not allowed.' });
   }
-  const earliest = Date.now() - LOOKBACK_DAYS * 86400000;
+  const earliest = startOfTodayUtc - LOOKBACK_DAYS * 86400000;
   if (startMs < earliest) {
     return json(400, { error: 'Start time is older than the supported lookback limit (' + LOOKBACK_DAYS + ' days).' });
   }
@@ -195,10 +199,11 @@ let adminRef: { value: ReturnType<typeof createClient> | null } = { value: null 
 
 async function acquireRateSlot(): Promise<Response | null> {
   const admin = adminRef.value;
-  if (!admin) return null;
+  if (!admin) return json(503, { error: 'Shared rate limiter temporarily unavailable.', category: 'provider_outage' });
   const { data: slotData, error: slotError } = await admin.rpc('ccm_revenue_service_acquire_rate_slot', { p_max_per_second: RATE_PER_SECOND });
   const inSecond = Number(Array.isArray(slotData) ? slotData[0] : slotData);
-  if (!slotError && Number.isFinite(inSecond) && inSecond > RATE_PER_SECOND) {
+  if (slotError || !Number.isFinite(inSecond)) return json(503, { error: 'Shared rate limiter temporarily unavailable.', category: 'provider_outage' });
+  if (inSecond > RATE_PER_SECOND) {
     return json(429, { error: 'Shared rate limit is saturated (' + inSecond + ' request(s) in the last second across all users). Retry shortly.', category: 'rate_limited' });
   }
   return null;
@@ -245,7 +250,7 @@ async function providerScriptsCall(
   if (cursor !== undefined && cursor !== null && String(cursor) !== '') params.cursor = String(cursor);
   const limitRaw = Number(payload.limit);
   const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(100, Math.max(1, Math.round(limitRaw))) : 100;
-  params.limit = String(limit);
+  if (mode !== 'scripts_stats') params.limit = String(limit);
   const slot = await acquireRateSlot();
   if (slot) return slot;
   const url = new URL(BASE + endpoint);
@@ -262,15 +267,35 @@ async function providerScriptsCall(
     let msg = '';
     try { msg = String((JSON.parse(text) as Record<string, unknown>)?.errorMessage ?? ''); } catch { msg = text.slice(0, 200); }
     const mapped = safeError(res.status, msg || ('HTTP ' + res.status));
-    return json(mapped.status, { error: mapped.error, category: mapped.category, upstream_status: mapped.upstream_status });
+    console.warn('PPV provider request rejected', { endpoint, upstream_status: res.status, category: mapped.category });
+    return json(mapped.status, { error: mapped.error, category: mapped.category, upstream_status: mapped.upstream_status, endpoint });
   }
   const body = (await res.json()) as Record<string, unknown>;
   const list = extractList(body);
   const page = parsePage(body);
+  // Statistics are an object, not a list. Return only the documented numeric fields.
+  if (mode === 'scripts_stats') {
+    const keys = ['sendCount', 'payUsedCount', 'purchaseCount', 'revenueAmount', 'spentAmount', 'spent'];
+    const candidates = [body.data, body, ...list.slice(0, 1)];
+    const source = candidates.find(x => x && typeof x === 'object' && !Array.isArray(x) &&
+      keys.some(k => Object.hasOwn(x as object, k))) as Record<string, unknown> | undefined;
+    if (!source) return json(502, { error: 'The provider statistics response has no recognised metric fields.', category: 'invalid_response', endpoint });
+    const data: Record<string, number | null> = {};
+    for (const key of keys) {
+      const value = source[key];
+      if (value === undefined) continue;
+      if (value === null || value === '') { data[key] = null; continue; }
+      if (typeof value !== 'number' && typeof value !== 'string') continue;
+      const n = Number(value);
+      if (Number.isFinite(n)) data[key] = n;
+    }
+    return json(200, { mode, endpoint, data, fetched_at: new Date().toISOString() });
+  }
   return json(200, {
     mode,
     endpoint,
     rows: list,
+    pagination_state: page.indeterminate ? 'indeterminate' : 'determined',
     has_more: page.hasMore === true,
     next_cursor: page.nextCursor,
     fetched_at: new Date().toISOString(),
@@ -613,7 +638,7 @@ Deno.serve(async (req: Request) => {
         params = { creatorId, startTime: String(win.startMs), endTime: String(win.endMs), limit: String(limit) };
       } else {
         endpoint = mode === 'automated' ? 'automated-messages' : 'priority-mass-messages';
-        params = { creatorId, startTime: String(win.startMs), endTime: String(win.endMs), limit: String(limit) };
+        params = { creatorId, platformCode: 'OnlyFans', startTime: String(win.startMs), endTime: String(win.endMs) };
       }
       if (cursor) params.cursor = cursor;
       // Optional employee filter (max 10) for the mass-message endpoints.
@@ -626,7 +651,8 @@ Deno.serve(async (req: Request) => {
       return json(400, { error: 'Unknown mode.' });
     }
 
-    await acquireRateSlot();
+    const blocked = await acquireRateSlot();
+    if (blocked) return blocked;
 
     const url = new URL(BASE + endpoint);
     for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
@@ -643,7 +669,8 @@ Deno.serve(async (req: Request) => {
       let msg = '';
       try { msg = String((JSON.parse(text) as Record<string, unknown>)?.errorMessage ?? ''); } catch { msg = text.slice(0, 200); }
       const mapped = safeError(res.status, msg || ('HTTP ' + res.status));
-      return json(mapped.status, { error: mapped.error, category: mapped.category, upstream_status: mapped.upstream_status });
+      console.warn('PPV provider request rejected', { endpoint, upstream_status: res.status, category: mapped.category });
+      return json(mapped.status, { error: mapped.error, category: mapped.category, upstream_status: mapped.upstream_status, endpoint });
     }
     const body = (await res.json()) as Record<string, unknown>;
 
