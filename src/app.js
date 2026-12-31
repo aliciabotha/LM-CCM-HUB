@@ -84,10 +84,36 @@ function hubWeekly(id){if(!hubState.week)hubState.week=mondayHub();const week=hu
  return h+(rows.length?table(score?['Creator','Reviewer','Score / 10','Notes']:['Creator','Account','Type','Target'],rows.map(r=>'<tr><td>'+esc(creators.find(z=>z.id===r.creator_id)?.display_name)+'</td>'+(score?[r.author||'Staff',r.score,r.notes]:[r.handle,r.content_type,r.target]).map(v=>'<td>'+esc(v??'')+'</td>').join('')+'</tr>')):'<div class="panel">No '+(score?'scores':'quotas')+' recorded for this week.</div>');}
 document.addEventListener('change',e=>{if(e.target.hasAttribute('data-hub-week')&&e.target.value){hubState.week=mondayHub(e.target.value);render()}});
 document.addEventListener('submit',e=>{if(e.target.id!=='hub-week-form')return;e.preventDefault();const v=Object.fromEntries(new FormData(e.target));if(page==='ccm-scoring')v.creator=v.subject;else{v.account=v.subject;v.creator=hubState.weekly.res.accounts.find(x=>x.id===v.account)?.creator_id}hubWeekLoad(page,v)});
-function hubContent(){const s=liveTicketing.getState();const tpl=s.templates.find(t=>t.code==='content_request'&&t.enabled);const rows=s.tickets.filter(r=>(tpl&&r.template_id===tpl.id)||r.request_type?.toLowerCase()==='content request');return head('Content Requests','Live requests for your accessible creators.',hubLevel('content-requests')>1&&tpl?btn('New content request','data-hub="content"','primary'):'')+(s.error?'<div class="note warning">Could not load tickets.</div>':!s.loaded?'Loading tickets…':!rows.length?'<div class="panel">No content requests in your current scope.</div>':table(['Creator','Request','Status','Due'],rows.map(r=>'<tr><td>'+esc(r.creator_name)+'</td><td>'+btn(esc(r.title),'data-tk="'+esc(r.id)+'"')+'</td><td>'+esc(r.status)+'</td><td>'+esc(r.due_at?.slice(0,10)||'—')+'</td></tr>')))}
+function canCreateContent(){return signedIn()&&['ccm','admin'].includes(currentRole())&&hubLevel('content-requests')>1}
+function hubContent(creatorId=''){
+ const s=liveTicketing.getState(),tpl=s.templates.find(t=>t.code==='content_request'&&t.enabled);
+ const profile=!!creatorId,allow=canCreateContent()&&!!tpl&&s.loaded&&!s.error&&!s.loading&&(!profile||s.creators.some(c=>c.id===creatorId&&c.status==='active'&&!c.archived_at));
+ const action=(allow?btn('New content request','data-hub="content" data-for-creator="'+esc(creatorId)+'"','primary'):'')+(!s.loading&&s.loaded&&!s.error?btn('Refresh','data-tk-retry="1"'):'');
+ const title=profile?'<div class="header"><h2>Content Requests</h2><div class="actions">'+action+'</div></div>':head('Content Requests','Track briefs, deadlines and creator approvals.',action);
+ const wrap=body=>profile?'<section class="panel">'+title+body+'</section>':title+body;
+ if(s.error||!s.loaded)return wrap(ticketReady());
+ const rows=s.tickets.filter(r=>(!profile||r.creator_id===creatorId)&&((tpl&&r.template_id===tpl.id)||r.request_type?.toLowerCase()==='content request')).sort((a,b)=>Date.parse(b.submitted_at)-Date.parse(a.submitted_at));
+ const open=rows.filter(r=>r.status!=='Completed'),late=r=>r.status!=='Completed'&&r.due_at&&Date.parse(r.due_at)<Date.now();
+ if(!rows.length){const msg=allow?(profile?'Create a request here to preselect this creator.':'Select New content request to choose a creator and add the brief, deadline and follow-up.'):canCreateContent()&&!tpl?'The content request template is unavailable. Ask a Super User to check its configuration.':'Requests you have permission to view will appear here.';
+ return wrap('<div class="'+(profile?'':'panel')+'"><strong>No content requests yet</strong><p class="muted">'+msg+'</p></div>')}
+ const stats=profile?'':`<div class="kpis">${kpi('Open',open.length,'Includes overdue requests')}${kpi('Overdue',open.filter(late).length,'Past the deadline')}${kpi('Ready for review',rows.filter(r=>r.status==='Ready for Review').length,'Awaiting verification')}${kpi('Completed',rows.length-open.length,'Verified requests')}</div>`;
+ const renderRow=r=>'<tr data-request-status="'+esc(r.status)+'">'+(profile?'':'<td>'+esc(r.creator_name)+'</td>')+'<td>'+ticketJump(r)+'</td><td>'+esc(r.priority)+'</td><td>'+esc(r.status)+'</td><td>'+(r.due_at?esc(new Date(r.due_at).toLocaleString('en-GB',{day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'})):'—')+(late(r)?' <strong style="color:var(--danger)">Overdue</strong>':'')+'</td></tr>';
+ const grid=items=>table([...(profile?[]:['Creator']),'Request','Priority','Status','Due'],items.map(renderRow));
+ if(profile)return wrap(grid(rows.slice(0,3))+(rows.length>3?'<details><summary>Show '+(rows.length-3)+' earlier requests</summary>'+grid(rows.slice(3))+'</details>':''));
+ return wrap(stats+'<section class="panel" id="hub-requests"><div class="inline" style="flex-wrap:wrap;margin-bottom:12px"><label>Find <input type="search" placeholder="Creator, request or number" data-request-query></label><label>Status <select data-request-filter><option value="">All statuses</option>'+[...new Set(rows.map(r=>r.status))].sort().map(v=>'<option>'+esc(v)+'</option>').join('')+'</select></label></div>'+grid(rows)+'<p hidden role="status">No requests match these filters.</p></section>');
+}
+function filterContentRequests(e){
+ if(!e.target.matches?.('[data-request-query],[data-request-filter]'))return;
+ const box=e.target.closest('#hub-requests');if(!box)return;
+ const q=box.querySelector('[data-request-query]').value.trim().toLowerCase(),status=box.querySelector('[data-request-filter]').value;
+ let count=0;for(const tr of box.querySelectorAll('tr[data-request-status]')){tr.hidden=!!((status&&status!==tr.dataset.requestStatus)||!tr.textContent.toLowerCase().includes(q));if(!tr.hidden)count++}
+ box.querySelector('[role="status"]').hidden=!!count;
+}
+document.addEventListener('input',filterContentRequests);
+document.addEventListener('change',filterContentRequests);
 document.addEventListener('click',async e=>{const el=e.target.closest('[data-hub]');if(!el)return;const act=el.dataset.hub;
  if(act==='retry'){hubLoad();return}if(act==='retry-week'){hubWeekLoad(page);return}
- if(act==='content'&&hubLevel('content-requests')>1){const tpl=liveTicketing.getState().templates.find(t=>t.code==='content_request');if(tpl)liveTicketing.newTicketForm({template_id:tpl.id});return}
+ if(act==='content'&&canCreateContent()){const tpl=liveTicketing.getState().templates.find(t=>t.code==='content_request'&&t.enabled);if(tpl)liveTicketing.newTicketForm({template_id:tpl.id,creator_id:el.dataset.forCreator||''});return}
  if(currentRole()!=='admin'||page!=='access-management')return;const s=hubState;
  if(act==='preview')s.preview=!s.preview;
  if(act==='discard')initHub(s.access);
@@ -173,7 +199,7 @@ function navGroups(){
  return out;
 }
 const LIVE_PAGES=["content-requests","live-tickets","sla-settings","department-setup","global-search","live-tickets-detail","integration-centre","collection-targets"];
-const liveTicketing=createLiveTicketing({render,toast,navigate:p=>{go(p)}});
+const liveTicketing=createLiveTicketing({canContent:canCreateContent,render,toast,navigate:p=>{go(p)}});
 function go(p){
  let id=LEGACY_IDS[p]||p;
  if(!ROUTES[id]){id="not-found"}
@@ -381,7 +407,7 @@ switch(d.ops){case"search":if(signedIn()){if(routeAllowed('global-search'))go('g
 document.addEventListener("change",e=>{let d=e.target.dataset;if(d.notifyPref){db.ops.prefs[d.notifyPref]=e.target.checked;persist();toast("Notification preference saved")}if(d.subtaskToggle!==undefined){let t=db.tickets.find(t=>t.id===detailId),s=t?.subtasks[+d.subtaskToggle];if(s){s.done=e.target.checked;audit(t,(s.done?"Completed":"Reopened")+" subtask: "+s.title);if(t.status==="Ready for Review"&&!s.done)update(t,{status:"In Progress",creatorApproved:false},"Checklist reopened");persist();showTicket(t.id)}}});
 
 const historical=createHistorical({render,head,button:btn,kpi,table,getPage:()=>page,getActor:()=>actor,toast});
-document.addEventListener("ccm-signedout",()=>{historical.setSignedOut();liveTicketing.attachments().cleanup();liveTicketing.reset();linkHealthLive.reset();collectionLive.reset();inflowwLive.reset();socialLive.reset();revenueLive.reset();modelCalendarLive.reset();ppvLive.reset();ppvScripts.reset();if(LIVE_PAGES.includes(page)||["my-tickets","all-tickets","approvals","notifications","link-health","link-dashboard","needs-attention","link-import","link-history","link-metrics","collection-targets","infloww-preview","infloww-revenue","revenue-performance","ppv","scripts"].includes(page))page="overview";render()});const creatorMaster=createCreatorMaster({render,head,button:btn,kpi,table,toast,showModal,label,input,area,select,btn,modal});liveTicketing.setProfilePpv(creatorMaster.profilePpv);
+document.addEventListener("ccm-signedout",()=>{historical.setSignedOut();liveTicketing.attachments().cleanup();liveTicketing.reset();linkHealthLive.reset();collectionLive.reset();inflowwLive.reset();socialLive.reset();revenueLive.reset();modelCalendarLive.reset();ppvLive.reset();ppvScripts.reset();if(LIVE_PAGES.includes(page)||["my-tickets","all-tickets","approvals","notifications","link-health","link-dashboard","needs-attention","link-import","link-history","link-metrics","collection-targets","infloww-preview","infloww-revenue","revenue-performance","ppv","scripts"].includes(page))page="overview";render()});const creatorMaster=createCreatorMaster({contentPanel:id=>signedIn()&&hubLevel('content-requests')>0?hubContent(id):'',render,head,button:btn,kpi,table,toast,showModal,label,input,area,select,btn,modal});liveTicketing.setProfilePpv(creatorMaster.profilePpv);
 const socialIntelligence=createSocialIntelligence({getDb:()=>db,getActor:()=>actor,getPage:()=>page,persist,render,head,btn,kpi,table,select,label,input,area,showModal,toast,modal,download,newForm,notify,ccms,owners});
 const linkHealth=createLinkHealth({getDb:()=>db,getActor:()=>actor,getPage:()=>page,persist,render,head,btn,kpi,table,select,label,input,area,showModal,toast,modal,download,newForm,actorOptions,ccms});
 document.addEventListener("click",e=>{let x=e.target.closest("[data-si-creator]");if(x){socialIntelligence.showCreator(x.dataset.siCreator);go("Social Intelligence")}});
