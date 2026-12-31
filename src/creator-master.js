@@ -93,7 +93,7 @@ export function createCreatorMaster({render:hostRender,head,button,kpi,table,toa
   const hasData=Boolean(creators.length||accounts.length||memberships.length);
   if(loading&&!hasData)return head("Creator Master Database","Loading live records…")+'<div class="pane">Loading…</div>';
   if(directoryError&&!hasData)return head("Creator Master Database","Live data unavailable")+'<div class="note warning"><strong>Live data could not be loaded.</strong><p>'+esc(directoryError)+'</p></div><button data-cm-action="reload">Retry</button>';
-  const tabs=["Creators","Account mapping","My portfolio","Audit history"].filter(t=>t!=="My portfolio"||currentRole()==="ccm");
+  const tabs=(isAdmin()?["Creators","Account mapping","My portfolio","Audit history"]:["Creators","My portfolio"]).filter(t=>t!=="My portfolio"||currentRole()==="ccm");
   if(isAdmin())tabs.push("Staff");
   if(!tabs.includes(tab))tab=tabs[0];
   let h=head("Creator Master Database","Live Supabase records · "+roleLabel()+" view",button("Sign out",'data-cm-action="signout"'));
