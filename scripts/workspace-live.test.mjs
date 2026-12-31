@@ -1,0 +1,32 @@
+// Local, isolated Hub workspace checks. No Supabase connection or staff data.
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+const src=readFileSync('src/ticketing.js','utf8').replace(/^import .*$/gm,'').replace(/^export /gm,'');
+let uid='me',role='admin',sent=[],inputs={},records=[],delegations=[],members=[];
+const now=Date.now(),iso=n=>new Date(now+n*60000).toISOString(),staff=[{user_id:'me',role:'admin',enabled:true},{user_id:'worker',role:'department',enabled:true,display_name:'Worker'},{user_id:'reviewer',role:'ccm',enabled:true,display_name:'Reviewer'}];
+const ticket={id:'t1',ticket_no:10,title:'Real brief',creator_id:'c',creator_name:'Name',department_id:'content',requester_id:'reviewer',owner_id:null,status:'New',due_at:iso(-5),follow_up_at:iso(-10),priority:'Normal',version:1,approval_required:true};
+const transport={currentRole:()=>role,currentUserId:()=>uid,signedIn:()=>!!uid,loadTicketMetrics:async()=>records,loadTicketTemplates:async()=>[{id:'tpl',code:'general',department_id:'content',name:'General',enabled:true}],loadDepartments:async()=>[{id:'content',name:'Content',enabled:true}],loadStaffDirectory:async()=>staff,loadMasterCreators:async()=>[{id:'c',display_name:'Name',status:'active'}],loadDepartmentMembers:async()=>members,ticketPeople:async()=>[],ticketDepartmentRoster:async()=>[staff[1]],ticketCommand:async(...args)=>sent.push(args),mcAll:async table=>table==='ccm_ticket_handovers'?delegations:table==='ccm_model_calendar_events'?[{model_name:'Name',event_name:'Event A'}]:table==='ccm_ticket_notes'?[{body:'<unsafe>',author_id:'reviewer'}]:[]};
+for(const name of ['loadInflowwAccounts','loadSlaRules','loadTicketNotifications','loadTicketPortfolio','loadTicketWorkload','loadTicketRecurring'])transport[name]=async()=>[];
+let form={},alert={},submit={};const modal={showModal(){this.open=true},close(){this.open=false},contains:()=>true,querySelector:()=>form};
+const document={querySelector:()=>modal};function FormData(){return Object.entries(inputs)}
+const mod=Function('t','creatorPhoto','document','FormData','createAttachments',src+';return {createLiveTicketing,ticketActions,covering}')(transport,()=>'',document,FormData,()=>({load:async()=>{},panel:()=>''}));
+const api=mod.createLiveTicketing({toast:()=>{},render:()=>{},canContent:()=>true}),s=api.getState();
+await api.boot();assert.equal(s.loaded,true);assert.match(api.overview(),/Event A/);assert.match(api.overview(),/no active owner/);assert.match(api.ticketsPage(),/data-tk-new/);assert.match(api.myTicketsPage(),/data-tk-new/);
+records=[ticket];await api.retry();assert.match(api.overview(),/Real brief/);assert.match(api.overview(),/Kanban/);assert.doesNotMatch(api.myDay(),/Real brief/);
+const actions=()=>mod.ticketActions(ticket);
+assert.match(actions(),/Assign owner/);assert.doesNotMatch(actions(),/Acknowledge|Verify and close/);
+await api.openTicket(ticket.id);assert.match(api.detail(),/&lt;unsafe&gt;/);assert.doesNotMatch(api.detail(),/<unsafe>/);
+await api.handleCommand('assign');assert.match(modal.innerHTML,/Worker/);
+role='ccm';uid='other';delegations=[{ticket_id:'t1',to_user_id:uid,starts_at:iso(-15),ends_at:iso(10)}];await api.retry();
+assert.equal(api.myDay().split('Real brief').length,2);assert.match(api.myTicketsPage(),/Real brief/);assert.match(actions(),/Set follow-up/);
+delegations[0].ends_at=iso(-1);assert.doesNotMatch(api.myDay(),/Real brief/);assert.equal(actions().includes('Set follow-up'),false);
+role='department';uid='worker';members=[{user_id:uid,department_id:'tech',enabled:true},{user_id:uid,department_id:'content',enabled:true}];await api.retry();
+assert.match(actions(),/Acknowledge/);assert.doesNotMatch(actions(),/Start work/);assert.doesNotMatch(api.ticketsPage(),/data-tk-new/);
+const submitAction=async(a,v)=>{form={dataset:{},elements:{confirmed:{checked:true}},querySelector:q=>q.startsWith('button')?submit:alert};inputs=v;await api.handleCommand(a);assert.equal(typeof form.onsubmit,'function');const send=()=>form.onsubmit({preventDefault(){}});await Promise.all([send(),send()])};
+await submitAction('ack',{});assert.equal(sent.length,1);assert.deepEqual(sent[0],['t1',1,'transition',{status:'Acknowledged'}]);
+ticket.owner_id='someone';assert.doesNotMatch(actions(),/Acknowledge/);ticket.owner_id=uid;ticket.status='Acknowledged';assert.match(actions(),/Start work/);
+ticket.status='Blocked';assert.match(actions(),/Start work/);assert.doesNotMatch(actions(),/Submit for review/);ticket.actioned_at=iso(-1);assert.match(actions(),/Resume work/);assert.match(actions(),/Submit for review/);
+ticket.status='Ready for Review';assert.doesNotMatch(actions(),/Verify and close/);uid='reviewer';role='ccm';assert.match(actions(),/Record creator approval/);assert.doesNotMatch(actions(),/Verify and close/);
+ticket.creator_approved_at=iso(-1);assert.match(actions(),/Verify and close/);await submitAction('verify',{confirmed:'on'});assert.deepEqual(sent.at(-1),['t1',1,'verify',{confirmed:true}]);ticket.status='Completed';assert.equal(actions(),'');assert.doesNotMatch(api.myDay(),/Real brief/);
+api.reset();assert.equal(s.tickets.length,0);assert.equal(s.history.length,0);assert.equal(s.coverage.length,0);
+console.log('Workspace checks passed for admin, owner, CCM, handovers, history and closure');
