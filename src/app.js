@@ -44,7 +44,7 @@ const workspaceIds=new Set(['overview','my-day','my-tickets','all-tickets','cale
 const sharedOps=['content-requests','ccm-scoring','quotas'];
 const hubState={uid:null,access:null,busy:false,error:false,draft:null,role:'ccm',person:'',preview:false,weekly:null,week:'',serial:0};
 function hubLevel(id){if(!signedIn())return 0;if(currentRole()==='admin')return 3;if(workspaceIds.has(id)||id==="workspace-profile")return 1;return hubState.uid===hubUid()?hubState.access?.levels?.[id]||0:0}
-function initHub(data){hubState.access=data;hubState.uid=hubUid();hubState.draft=data.config?structuredClone(data.config):null;hubState.error=false;hubState.weekly=null;hubState.preview=false}
+function initHub(data){clearRequestHistory();hubState.access=data;hubState.uid=hubUid();hubState.draft=data.config?structuredClone(data.config):null;hubState.error=false;hubState.weekly=null;hubState.preview=false}
 async function hubLoad(){if(hubState.busy||!signedIn())return;const uid=hubUid();hubState.busy=true;try{const a=await hubRpc('ccm_hub_access',{});if(!signedIn()||hubUid()!==uid)return;if(a.base!==currentRole())throw Error('Role changed');if(hubState.uid!==uid||a.revision!==hubState.access?.revision||JSON.stringify(a.levels)!==JSON.stringify(hubState.access?.levels)||hubState.error){initHub(a);if(!routeAllowed(page))page='overview';render()}}catch{if(signedIn()&&hubUid()===uid){hubState.error=true;hubState.access=null;hubState.uid=null;hubState.weekly=null;render()}}finally{hubState.busy=false}}
 document.addEventListener('ccm-signedout',()=>{Object.assign(hubState,{uid:null,access:null,draft:null,weekly:null,week:'',weekFilter:'',weekFocus:null,error:false,person:'',role:'ccm',preview:false});hubState.serial++});
 setInterval(()=>{if(signedIn()&&!document.hidden)hubLoad()},60000);
@@ -222,6 +222,149 @@ function filterContentRequests(e){
 }
 document.addEventListener('input',filterContentRequests);
 document.addEventListener('change',filterContentRequests);
+
+const requestHeaders={
+ of:['Request Date','Month','Week','CCM','Creator','Event / Campaign','Platform','OF Content Requested','Qty Requested','Due Date','Delivered Date','Qty Delivered','Delivery Status','On Time?','Delivery Proof','Date Used / Event','How Used','Use / Result Proof','Revenue Generated','Sales / Unlocks','Views / Reach','Impact Notes','Impact Status'],
+ social:['Request Date','Month','Week','CCM','Creator','Request Type','Platform','Account','Requested Content / Brief','Qty Requested','Due Date','Delivered Date','Qty Delivered','Delivery Status','On Time?','Delivery Proof','Date Used / Posted','Use / Post Proof','Reach / Views','Impact Data Source','Impact Notes','Impact Status']
+};
+const archiveColumns=kind=>['Tracker',...new Set(kind==='all'?[...requestHeaders.of,...requestHeaders.social]:requestHeaders[kind])];
+const requestValue=(r,k)=>k==='Tracker'?(r.source_tab==='of'?'OF':'Social'):String(r.fields[k]??'').trim();
+const requestKey=r=>r.source_tab+'-'+r.source_row;
+const requestNorm=s=>String(s??'').toLowerCase().replace(/\s+/g,' ').trim();
+const requestIso=s=>{const m=/^(\d{1,2})-([a-z]{3})-(\d{4})$/i.exec(s);if(!m)return '';const i='jan feb mar apr may jun jul aug sep oct nov dec'.split(' ').indexOf(m[2].toLowerCase());return i<0?'':m[3]+'-'+String(i+1).padStart(2,'0')+'-'+m[1].padStart(2,'0')};
+function requestOrder(a,b,key,dir){
+ let x=requestValue(a,key),y=requestValue(b,key);
+ if(!x||!y)return !x&&!y?0:!x?1:-1;
+ const sign=dir==='desc'?-1:1;
+ if(/Date/.test(key)){x=requestIso(x)||x;y=requestIso(y)||y}
+ if(key==='Month'){const months='january february march april may june july august september october november december'.split(' ');const ix=v=>months.findIndex(m=>m.slice(0,3)===v.toLowerCase().slice(0,3));if(ix(x)>=0&&ix(y)>=0)return sign*(ix(x)-ix(y))}
+ if(/Qty|Revenue|Sales|Reach/.test(key)){const num=v=>Number(v.replace(/[$,\s]/g,''));if(Number.isFinite(num(x))&&Number.isFinite(num(y)))return sign*(num(x)-num(y))}
+ return sign*x.localeCompare(y,'en',{numeric:true,sensitivity:'base'});
+}
+function archiveDefaults(profile=''){return {profile,tab:'all',scope:'all',query:'',filters:{},column:'Creator',sort:'Request Date',direction:'asc',date:'Request Date',from:'',to:'',page:0,mode:'history',expanded:false}}
+function requestSubset(all,v){
+ const terms=requestNorm(v.query).split(' ').filter(Boolean),criteria=Object.entries(v.filters);
+ return all.filter(r=>{
+  if(v.profile&&v.profile!==r.creator_id||v.tab!=='all'&&v.tab!==r.source_tab)return false;
+  if(v.scope==='sheet'&&!r.sheet_visible||v.scope==='unmatched'&&r.creator_id||v.scope==='linked'&&!r.creator_id)return false;
+  if(v.from||v.to){const d=v.date==='Request Date'?r.request_date:requestIso(requestValue(r,v.date));if(!d||v.from&&d<v.from||v.to&&d>v.to)return false}
+  if(!criteria.every(([key,values])=>!values.length||values.includes(requestValue(r,key))))return false;
+  if(terms.length){const content=requestNorm([requestValue(r,'Tracker'),r.source_row,...Object.values(r.fields),...Object.values(r.proof_links||{}).flat()].join(' '));if(!terms.every(term=>content.includes(term)))return false}
+  return true;
+ }).sort((a,b)=>requestOrder(a,b,v.sort,v.direction)||a.source_tab.localeCompare(b.source_tab)||a.source_row-b.source_row);
+}
+
+let archiveCache=null,archiveView=archiveDefaults();
+const canReadArchive=()=>signedIn()&&['admin','ccm'].includes(currentRole())&&hubLevel('content-requests')>0;
+function clearRequestHistory(){archiveCache=null;archiveView=archiveDefaults();if(modal.querySelector?.('[data-history-detail]')&&modal.open)modal.close()}
+document.addEventListener('ccm-signedout',clearRequestHistory);
+function ensureArchive(){
+ const user=hubUid();if(archiveCache?.user===user)return archiveCache;
+ const item={user,loading:true};archiveCache=item;
+ readHubRows('ccm_request_history','source_tab,source_row,creator_id,request_date,fields,proof_links,sheet_visible','source_tab,source_row').then(rows=>{if(!Array.isArray(rows))throw Error();item.rows=rows}).catch(()=>{item.error=true}).finally(()=>{
+  item.loading=false;if(archiveCache===item&&user===hubUid()&&canReadArchive()&&document.getElementById('request-archive'))render();
+ });return item;
+}
+function historyOption(value,label,selected){return '<option value="'+esc(value)+'"'+(value===selected?' selected':'')+'>'+esc(label)+'</option>'}
+function historySelect(label,k,choices,v){return '<label>'+label+'<select data-archive-field="'+k+'" style="max-width:210px">'+choices.map(o=>Array.isArray(o)?historyOption(o[0],o[1],v[k]):historyOption(o,o,v[k])).join('')+'</select></label>'}
+function historyButton(text,action,value='',selected=false){return btn(esc(text),'data-archive-act="'+action+'" data-val="'+esc(value)+'"'+(selected?' aria-pressed="true"':''),selected?'small primary':'small')}
+function historyControls(rows,v){
+ const cols=archiveColumns(v.tab),select=(l,k,arr)=>historySelect(l,k,arr,v);
+ const values=key=>[...new Set(rows.filter(r=>(v.tab==='all'||r.source_tab===v.tab)&&(!v.profile||v.profile===r.creator_id)).map(r=>requestValue(r,key)))].sort((a,b)=>a.localeCompare(b,'en',{numeric:true}));
+ const quick=['Creator','CCM','Platform',...(v.tab==='of'?['Event / Campaign']:v.tab==='social'?['Request Type']:[]),'Delivery Status','On Time?','Impact Status'];
+ const picker=key=>'<label>'+esc(key)+'<select style="max-width:160px" data-archive-quick="'+esc(key)+'">'+historyOption('','All',v.filters[key]?'_':'')+values(key).filter(Boolean).map(s=>historyOption(s,s,v.filters[key]?.length===1?v.filters[key][0]:null)).join('')+'</select></label>';
+ const chips=Object.entries(v.filters).map(([key,vals])=>historyButton(key+' · '+(vals.length===1?(vals[0]||'Blank').slice(0,42):vals.length+' selected')+' ×','remove',key)).join('');
+ const dateInput=(l,k)=>'<label>'+l+'<input type="date" data-archive-field="'+k+'" value="'+esc(v[k])+'"></label>';
+ const advanced='<details data-history-filters><summary style="cursor:pointer;padding:8px 0">Filter by any column</summary><div class="inline" style="flex-wrap:wrap">'+select('Column','column',cols)+'<label>Find a value<input type="search" data-history-find placeholder="Search values"></label>'+historyButton('Clear column','remove',v.column)+'</div><div style="max-height:180px;overflow:auto;margin:8px 0">'+values(v.column).map((val,i)=>'<label data-history-value style="display:flex;align-items:center;gap:6px;overflow-wrap:anywhere;padding:4px"><input type="checkbox" style="width:auto" data-history-check="'+i+'" '+(v.filters[v.column]?.includes(val)?'checked':'')+'>'+esc(val||'(Blank)')+'</label>').join('')+'</div><button type="button" data-archive-act="apply" class="small primary">Apply column filter</button></details>';
+ return '<div class="inline" style="flex-wrap:wrap;gap:8px">'+select('Tracker','tab',[['all','Both trackers'],['of','OF Requests'],['social','Social Requests']])+select('View','scope',[['all','All requests'],['sheet','As filtered in Sheets'],['linked','Linked to profiles'],['unmatched','Needs matching']])+'<label style="flex:1;min-width:160px">Search<input type="search" data-archive-field="query" placeholder="Creator, brief, proof or notes" value="'+esc(v.query)+'"></label>'+historyButton('Clear filters','reset')+'</div><div class="inline" style="flex-wrap:wrap;gap:8px;margin:10px 0">'+quick.filter(k=>!v.profile||k!=='Creator').map(picker).join('')+'</div><div class="inline" style="flex-wrap:wrap;gap:8px">'+select('Date field','date',cols.filter(k=>k.includes('Date')))+dateInput('From','from')+dateInput('To','to')+select('Sort by','sort',cols)+select('Order','direction',[['asc','Ascending'],['desc','Descending']])+'</div>'+advanced+'<div class="inline" style="gap:6px;flex-wrap:wrap">'+chips+'</div>';
+}
+
+function historyResults(rows,v,compact=false){
+ const found=requestSubset(rows,v),size=compact?3:v.profile?8:25,pages=Math.ceil(found.length/size),start= Math.max(0,Math.min(v.page,pages-1))*size;
+ const matched=found.filter(x=>!x.creator_id).length,delivered=found.filter(x=>x.fields['Delivery Status']==='Delivered').length;
+ const counter='<div class="inline" style="justify-content:space-between;margin:14px 0;flex-wrap:wrap"><strong role="status">'+(found.length?(start+1)+'–'+Math.min(found.length,start+size)+' of '+found.length+' requests':'No matching requests')+'</strong><span class="muted">'+(v.profile?delivered+' delivered':matched+' need matching')+'</span><div class="inline">'+(start?historyButton('Previous','page',String(start/size-1)):'')+(!compact&&start+size<found.length?historyButton('Next','page',String(start/size+1)):'')+'</div></div>';
+ if(!found.length)return counter+'<p class="muted">'+(v.from&&v.to&&v.from>v.to?'The end date must be on or after the start date.':'Clear a filter or try another search.')+'</p>';
+ const header=k=>historyButton(k+(v.sort===k?(v.direction==='asc'?' ↑':' ↓'):''),'order',k);
+ const grid=table([header('Request Date'),...(v.profile?[]:[header('Creator')]),'Request and platform',header('CCM'),header('Due Date'),header('Delivery Status'),header('Impact Status')],found.slice(start,start+size).map(r=>{
+  const f=r.fields,title=f['Event / Campaign']||f['Request Type']||'View request',brief=f['OF Content Requested']||f['Requested Content / Brief']||'';
+  const snippet=brief.length>86?brief.slice(0,85)+'…':brief;
+  return '<tr><td>'+esc(f['Request Date'])+'<br><small>'+esc(requestValue(r,'Tracker'))+' · '+esc(f.Week)+'</small></td>'+(v.profile?'':'<td><strong>'+esc(f.Creator)+'</strong>'+(r.creator_id?'':'<br><small style="color:var(--warn)">Needs matching</small>')+'</td>')+'<td style="min-width:190px;max-width:330px;white-space:normal;overflow-wrap:anywhere">'+btn(esc(title),'data-archive-act="detail" data-val="'+esc(requestKey(r))+'"','ticket-title')+'<br><small>'+esc(f.Platform)+' · '+esc(snippet||'Open details')+'</small></td><td>'+esc(f.CCM)+'</td><td>'+esc(f['Due Date']||'—')+'</td><td>'+esc(f['Delivery Status']||'—')+'<br><small>'+esc(f['Qty Delivered']||'—')+' / '+esc(f['Qty Requested']||'—')+' units</small></td><td>'+esc(f['Impact Status']||'—')+'</td></tr>';
+ }));const counts=v.profile?'':'<div class="kpis">'+kpi('OF requests',found.filter(r=>r.source_tab==='of').length,'Current selection')+kpi('Social requests',found.filter(r=>r.source_tab==='social').length,'Current selection')+kpi('Delivered',delivered,'Fully delivered')+kpi('Overdue',found.filter(r=>r.fields['Delivery Status']==='Overdue').length,'At time of import')+'</div>';
+ return counts+counter+grid;
+}
+function requestDetail(r){
+ if(!r||!canReadArchive())return;
+ const fields=requestHeaders[r.source_tab],groups=['Owner and timing','The request','Model delivery','Content used','Measured impact'];
+ const edges=r.source_tab==='of'?[0,5,10,15,18,23]:[0,5,11,16,18,22];
+ let h='<div data-history-detail><p>'+esc(requestValue(r,'Tracker'))+' Requests · Row '+r.source_row+' · '+esc(r.fields['Request Date'])+(r.creator_id?'':' · Needs matching')+'</p>';
+ for(let i=0;i<groups.length;i++){
+  h+='<h3>'+groups[i]+'</h3><dl style="display:grid;grid-template-columns:minmax(100px,1fr) minmax(0,2fr);gap:8px">';
+  for(const key of fields.slice(edges[i],edges[i+1])){
+   const value=r.fields[key]||'',urls=new Set([...(r.proof_links?.[key]||[]),...value.split(/\s+/).filter(v=>/^https?:\/\//i.test(v))]);
+   h+='<dt class="muted">'+esc(key)+'</dt><dd style="margin:0;overflow-wrap:anywhere;white-space:pre-wrap">'+esc(value||'—');
+   for(const raw of urls){try{const link=new URL(raw);if(['https:','http:'].includes(link.protocol)&&!link.username&&!link.password)h+='<br><a href="'+esc(link.href)+'" rel="noopener noreferrer" target="_blank">Open link · '+esc(link.hostname)+'</a>'}catch{}}
+   h+='</dd>';
+  }h+='</dl>';
+ }
+ showModal(esc(r.fields.Creator)+' · Request history',h+'</div>',btn('Close','data-act="close"'));
+}
+function combinedContent(id=''){
+ if(!canReadArchive())return hubContent(id);
+ if(archiveView.profile!==id)archiveView=archiveDefaults(id);
+ const v=archiveView,cache=ensureArchive(),s=liveTicketing.getState(),tpl=s.templates.find(x=>x.code==='content_request'&&x.enabled);
+ const live=s.tickets.filter(r=>(!id||r.creator_id===id)&&((tpl&&r.template_id===tpl.id)||r.request_type?.toLowerCase()==='content request')).length;
+ const rows=(cache.rows||[]).filter(r=>!id||r.creator_id===id);
+ const mode='<div class="inline" style="flex-wrap:wrap;margin:8px 0">'+historyButton('Tracker history'+(cache.rows?' ('+rows.length+')':''),'mode','history',v.mode==='history')+historyButton('Hub requests'+(s.loaded&&!s.error?' ('+live+')':''),'mode','live',v.mode==='live')+'</div>';
+ if(v.mode==='live')return '<div id="request-archive">'+mode+hubContent(id)+'</div>';
+ const add=canCreateContent()&&tpl&&s.loaded&&!s.loading&&!s.error&&(!id||s.creators.some(c=>c.id===id&&c.status==='active'&&!c.archived_at))?btn('New content request','data-hub="content" data-for-creator="'+esc(id)+'"','primary'):'';
+ const title=id?'<div class="header"><h2>Content Requests</h2><div class="actions">'+add+'</div></div>':head('Content Requests','CCM Model Tracker history · New requests are saved in the Hub.',add+historyButton('Refresh','reload'));
+ let body=title+mode;
+ if(cache.error)body+='<div role="alert">Request history could not be loaded. '+historyButton('Retry','reload')+'</div>';
+ else if(cache.loading)body+='<p role="status">Loading request history…</p>';
+ else if(!rows.length)body+='<p class="muted">No tracker entries are linked here.</p>';
+ else if(id&&!v.expanded)body+=historyResults(rows,{...archiveDefaults(id),direction:'desc'},true)+historyButton('Search and filter history','expand');
+ else body+='<section class="panel" style="margin-top:10px"><div data-history-controls>'+historyControls(rows,v)+'</div><div data-history-results>'+historyResults(rows,v)+'</div></section>';
+ return '<div id="request-archive" class="'+(id?'panel':'')+'">'+body+'</div>';
+}
+
+function historyEvent(e){
+ const root=e.target.closest?.('#request-archive');if(!root||!canReadArchive()||archiveCache?.user!==hubUid())return;
+ const v=archiveView,rows=archiveCache.rows||[],el=e.target.closest('[data-archive-act]'),input=e.target;
+ const redraw=()=>{const region=root.querySelector('[data-history-results]');if(region)region.innerHTML=historyResults(rows,v);else render()};
+ const all=()=>{const region=root.querySelector('[data-history-controls]');if(region){region.innerHTML=historyControls(rows,v);redraw()}else render()};
+ if(e.type==='input'){
+  if(input.hasAttribute('data-history-find')){for(const label of root.querySelectorAll('[data-history-value]'))label.style.display=requestNorm(label.textContent).includes(requestNorm(input.value))?'flex':'none';return}
+  if(input.dataset.archiveField==='query'){v.query=input.value;v.page=0;redraw()}return;
+ }
+ if(e.type==='change'){
+  if(input.hasAttribute('data-archive-quick')){const k=input.dataset.archiveQuick;if(input.value)v.filters[k]=[input.value];else delete v.filters[k];v.page=0;all();return}
+  const k=input.dataset.archiveField;if(!['tab','scope','date','from','to','sort','direction','column','query'].includes(k))return;
+  v[k]=input.value;v.page=0;
+  if(k==='tab'){
+   const cols=archiveColumns(v.tab);for(const name of Object.keys(v.filters))if(!cols.includes(name))delete v.filters[name];
+   if(!cols.includes(v.column))v.column='Creator';if(!cols.includes(v.date))v.date='Request Date';if(!cols.includes(v.sort))v.sort='Request Date';all();
+  }else if(k==='column'){all();root.querySelector('[data-history-filters]').open=true}
+  else redraw();return;
+ }
+ if(!el)return;const act=el.dataset.archiveAct,value=el.dataset.val;
+ if(act==='mode'){v.mode=value;render();return}
+ if(act==='reload'){archiveCache=null;render();liveTicketing.retry();return}
+ if(act==='detail'){requestDetail(rows.find(r=>requestKey(r)===value&&(!v.profile||v.profile===r.creator_id)));return}
+ if(act==='reset'){archiveView=archiveDefaults(v.profile);archiveView.expanded=true;render();return}
+ if(act==='expand'){v.expanded=true;render();return}
+ if(act==='page'){v.page=Number(value);redraw();root.querySelector('[data-history-results]')?.scrollIntoView({block:'nearest'});return}
+ v.page=0;
+ if(act==='order'){v.direction=v.sort===value&&v.direction==='asc'?'desc':'asc';v.sort=value;v.expanded=true}
+ if(act==='remove')delete v.filters[value];
+ if(act==='apply'){
+  const vals=[...new Set(rows.filter(r=>(v.tab==='all'||r.source_tab===v.tab)&&(!v.profile||v.profile===r.creator_id)).map(r=>requestValue(r,v.column)))].sort((a,b)=>a.localeCompare(b,'en',{numeric:true}));
+  const picked=[...root.querySelectorAll('[data-history-check]:checked')].map(el=>vals[Number(el.dataset.historyCheck)]);
+  if(picked.length)v.filters[v.column]=picked;else delete v.filters[v.column];
+ }
+ all();
+}
+for(const type of ['click','input','change'])document.addEventListener(type,historyEvent);
+
 document.addEventListener('click',async e=>{const el=e.target.closest('[data-hub]');if(!el)return;const act=el.dataset.hub;
  if(act==='retry'){hubLoad();return}if(act==='retry-week'){hubWeekLoad(page);return}
  if(act==='content'&&canCreateContent()){const tpl=liveTicketing.getState().templates.find(t=>t.code==='content_request'&&t.enabled);if(tpl)liveTicketing.newTicketForm({template_id:tpl.id,creator_id:el.dataset.forCreator||''});return}
@@ -448,7 +591,7 @@ const DISPATCH={
  marketing:()=>signedIn()?marketingCoverage():marketing(),
  socialIntelligence:()=>signedIn()?head('Social intelligence','Provider observations for verified accounts.')+socialLive.panelView():socialIntelligence.view(),
  historicalData:()=>historical.view(),
- contentRequests:()=>signedIn()?hubContent():tickets(),
+ contentRequests:()=>signedIn()?combinedContent():tickets(),
  scores:()=>signedIn()?hubWeekly("ccm-scoring"):scores(),
  quotas:()=>signedIn()?hubWeekly("quotas"):quotas(),
  trackingLinks:()=>signedIn()?linkHealthLive.linksPage():links(),
@@ -513,7 +656,7 @@ switch(d.ops){case"search":if(signedIn()){if(routeAllowed('global-search'))go('g
 document.addEventListener("change",e=>{let d=e.target.dataset;if(d.notifyPref){db.ops.prefs[d.notifyPref]=e.target.checked;persist();toast("Notification preference saved")}if(d.subtaskToggle!==undefined){let t=db.tickets.find(t=>t.id===detailId),s=t?.subtasks[+d.subtaskToggle];if(s){s.done=e.target.checked;audit(t,(s.done?"Completed":"Reopened")+" subtask: "+s.title);if(t.status==="Ready for Review"&&!s.done)update(t,{status:"In Progress",creatorApproved:false},"Checklist reopened");persist();showTicket(t.id)}}});
 
 const historical=createHistorical({render,head,button:btn,kpi,table,getPage:()=>page,getActor:()=>actor,toast});
-document.addEventListener("ccm-signedout",()=>{bootPage=true;liveCreatorProfile=null;if(modal.open)modal.close();historical.setSignedOut();liveTicketing.attachments().cleanup();liveTicketing.reset();linkHealthLive.reset();collectionLive.reset();inflowwLive.reset();socialLive.reset();revenueLive.reset();modelCalendarLive.reset();ppvLive.reset();ppvScripts.reset();if(LIVE_PAGES.includes(page)||["my-tickets","all-tickets","approvals","notifications","link-health","link-dashboard","needs-attention","link-import","link-history","link-metrics","collection-targets","infloww-preview","infloww-revenue","revenue-performance","ppv","scripts"].includes(page))page="overview";render()});const creatorMaster=createCreatorMaster({weekPanel:wkProfile,contentPanel:id=>signedIn()&&hubLevel('content-requests')>0?hubContent(id):'',render,head,button:btn,kpi,table,toast,showModal,label,input,area,select,btn,modal});liveTicketing.setProfilePpv(creatorMaster.profilePpv);
+document.addEventListener("ccm-signedout",()=>{bootPage=true;liveCreatorProfile=null;if(modal.open)modal.close();historical.setSignedOut();liveTicketing.attachments().cleanup();liveTicketing.reset();linkHealthLive.reset();collectionLive.reset();inflowwLive.reset();socialLive.reset();revenueLive.reset();modelCalendarLive.reset();ppvLive.reset();ppvScripts.reset();if(LIVE_PAGES.includes(page)||["my-tickets","all-tickets","approvals","notifications","link-health","link-dashboard","needs-attention","link-import","link-history","link-metrics","collection-targets","infloww-preview","infloww-revenue","revenue-performance","ppv","scripts"].includes(page))page="overview";render()});const creatorMaster=createCreatorMaster({weekPanel:wkProfile,contentPanel:id=>signedIn()&&hubLevel('content-requests')>0?combinedContent(id):'',render,head,button:btn,kpi,table,toast,showModal,label,input,area,select,btn,modal});liveTicketing.setProfilePpv(creatorMaster.profilePpv);
 const socialIntelligence=createSocialIntelligence({getDb:()=>db,getActor:()=>actor,getPage:()=>page,persist,render,head,btn,kpi,table,select,label,input,area,showModal,toast,modal,download,newForm,notify,ccms,owners});
 const linkHealth=createLinkHealth({getDb:()=>db,getActor:()=>actor,getPage:()=>page,persist,render,head,btn,kpi,table,select,label,input,area,showModal,toast,modal,download,newForm,actorOptions,ccms});
 document.addEventListener("click",e=>{let x=e.target.closest("[data-si-creator]");if(x){socialIntelligence.showCreator(x.dataset.siCreator);go("Social Intelligence")}});
