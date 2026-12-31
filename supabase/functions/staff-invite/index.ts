@@ -14,6 +14,15 @@ const json = (status: number, body: unknown) =>
     headers: { ...CORS, 'Cache-Control':'no-store', 'Content-Type': 'application/json' },
   });
 
+function passwordProblem(password: string, email: string): string | null {
+  if (password.length < 12 || password.length > 128) return "The temporary password must be 12 to 128 characters long.";
+  if (!/[a-z]/.test(password) || !/[A-Z]/.test(password) || !/\d/.test(password) || !/[^A-Za-z0-9]/.test(password)) {
+    return "The temporary password needs upper and lower case letters, a number and a symbol.";
+  }
+  const local = email.split("@")[0];
+  if (local.length >= 3 && password.toLowerCase().includes(local)) return "The temporary password must not contain the email address.";
+  return null;
+}
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
   if (req.method !== 'POST') return json(405, { error: 'Method not allowed.' });
@@ -63,7 +72,7 @@ Deno.serve(async (req: Request) => {
     if (action === 'list') {
       const { data: staff, error } = await admin
         .from('ccm_staff')
-        .select('user_id, role, enabled, display_name, created_at');
+        .select('user_id, role, enabled, display_name, created_at, must_change_password, setup_suspended');
       if (error) return json(500, { error: 'Could not read staff directory.' });
 
       // Derive account status from auth.users so pending vs active is visible.
@@ -79,20 +88,31 @@ Deno.serve(async (req: Request) => {
         staff: (staff ?? []).map((s: Record<string, unknown>) => ({
           ...s,
           email: users.users.find((u) => u.id === s.user_id)?.email ?? null,
-          invite_status: statusById.get(String(s.user_id)) ?? 'unknown',
+          enabled:s.must_change_password ? !s.setup_suspended : s.enabled,
+          invite_status: s.must_change_password ? "temporary" : statusById.get(String(s.user_id)) ?? 'unknown',
         })),
       });
     }
 
-    if (action === 'create_link' || action === 'replace_link') {
+    if(action==='add_staff'){
+      const email=emailOf(payload.email),role=roleOf(payload.role);
+      const name=String(payload.display_name??'').trim().slice(0,80);
+      const password=String(payload.password??'');
+      if(!email||email.length>254||!role||!name)return json(400,{error:'Enter a valid email, name and role.'});
+      const problem=passwordProblem(password,email);
+      if(problem)return json(400,{error:problem});
+      const {data,error}=await admin.auth.admin.createUser({email,password,email_confirm:true,user_metadata:{full_name:name}});
+      if(error||!data?.user?.id)return json(400,{error:/already|registered|exist/i.test(error?.message??'')?'This email already has an account. Check Staff.':'Account could not be created. Check the email address and password.'});
+      const {error:save}=await admin.from('ccm_staff').insert({user_id:data.user.id,role,enabled:false,must_change_password:true,display_name:name});
+      if(save)return json(409,{error:'Login created but staff access was not saved. Contact the administrator before retrying.'});
+      return json(200,{ok:true});
+    }
+    if (action === 'replace_link') {
       const email = emailOf(payload.email);
       const role = roleOf(payload.role);
       if (!email || /^(test@gmail\.com)$|@(?:example\.(com|org|net)|.+\.(test|invalid))$/i.test(email)) return json(400,{error:'Use a real staff email address.'});
-      const replacing = action === 'replace_link';
-      if (!replacing && !role) return json(400,{error:'Choose a valid role.'});
-      const displayName = String(payload.display_name ?? '').trim().slice(0,120) || null;
       const id = String(payload.user_id ?? '');
-      if (replacing) {
+      {
         if (!/^[a-f0-9-]{36}$/i.test(id)) return json(400,{error:'Select a pending staff member.'});
         const {data: staff,error} = await admin.from('ccm_staff').select('enabled').eq('user_id',id).maybeSingle();
         if (error || !staff?.enabled) return json(409,{error:'Only enabled pending users can receive a link.'});
@@ -103,7 +123,7 @@ Deno.serve(async (req: Request) => {
       }
       // Invite only. Never issue a recovery or login token for an existing active user.
       const {data,error} = await admin.auth.admin.generateLink({type:'invite',email,
-        options: !replacing && displayName ? {data:{display_name:displayName}} : {} });
+        options: {} });
       if(error) {
         if(error.code==='email_address_invalid')return json(400,{error:'This email address was rejected. Use a real staff address.'});
         if(error.status===429)return json(429,{error:'Too many requests. Wait a minute and try again.'});
@@ -111,24 +131,21 @@ Deno.serve(async (req: Request) => {
         return json(400,{error:'Setup link could not be generated. Check the address and try again.'});
       }
       const u=data?.user, hash=data?.properties?.hashed_token;
-      if (!u?.id || !hash || u.email?.toLowerCase()!==email || u.last_sign_in_at || u.email_confirmed_at || (replacing && u.id!==id))
+      if (!u?.id || !hash || u.email?.toLowerCase()!==email || u.last_sign_in_at || u.email_confirmed_at || u.id!==id)
         return json(409,{error:'Cannot issue a setup link for this account.'});
-      if(!replacing){
-        const {error:saveError}=await admin.from('ccm_staff').insert({user_id:u.id,role,enabled:true,display_name:displayName});
-        if(saveError)return json(409,{error:'Staff record not added. Refresh Staff and check for an existing account.'});
-      }
       return json(200,{setup_hash:hash});
     }
 
-    if (action === 'revoke') {
-      const userId = String(payload.user_id ?? '');
-      if (!/^[0-9a-f-]{36}$/i.test(userId)) return json(400, { error: 'A valid staff member is required.' });
-      if (userId === callerId) return json(400, { error: 'You cannot revoke your own access.' });
-      const { error } = await admin.from('ccm_staff').update({ enabled: false }).eq('user_id', userId);
-      if (error) return json(500, { error: 'Access could not be revoked.' });
-      return json(200, { ok: true });
+    if(action==='revoke'||action==='reinstate'){
+      const id=String(payload.user_id??'');
+      if(id===callerId||!/^[a-f0-9-]{36}$/i.test(id))return json(400,{error:'Choose another staff member.'});
+      const {data:row,error:read}=await admin.from('ccm_staff').select('must_change_password').eq('user_id',id).single();
+      if(read||!row)return json(404,{error:'Staff member not found.'});
+      const suspend=action==='revoke';
+      const {error}=await admin.from('ccm_staff').update({enabled:!suspend&&!row.must_change_password,setup_suspended:suspend}).eq('user_id',id).eq('must_change_password',row.must_change_password).select('user_id').single();
+      if(error)return json(409,{error:'Refresh Staff before trying again.'});
+      return json(200,{ok:true});
     }
-
     if (action === 'update') {
       const userId = String(payload.user_id ?? '');
       const role = roleOf(payload.role);
@@ -138,14 +155,6 @@ Deno.serve(async (req: Request) => {
       if (payload.display_name !== undefined) patch.display_name = String(payload.display_name).trim().slice(0, 120) || null;
       const { error } = await admin.from('ccm_staff').update(patch).eq('user_id', userId);
       if (error) return json(500, { error: 'The staff entry could not be updated.' });
-      return json(200, { ok: true });
-    }
-
-    if (action === 'reinstate') {
-      const userId = String(payload.user_id ?? '');
-      if (!/^[0-9a-f-]{36}$/i.test(userId)) return json(400, { error: 'A valid staff member is required.' });
-      const { error } = await admin.from('ccm_staff').update({ enabled: true }).eq('user_id', userId);
-      if (error) return json(500, { error: 'Access could not be reinstated.' });
       return json(200, { ok: true });
     }
 
