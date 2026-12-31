@@ -1,3 +1,4 @@
+import {ppvSalesSummary} from './revenue-performance.js';
 // Creator profile sections: Scripts (grouped by tags) and PPV (last 12 completed
 // months, fetched month by month), plus the PPV Tech panel (per-creator tech person).
 // Rendered inside the Creator Master profile page. All provider reads go through the
@@ -35,10 +36,10 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
  function monthWindows(){
   const out=[];
   const now=new Date();
-  for(let i=1;i<=MONTHS_BACK;i++){
+  for(let i=0;i<=MONTHS_BACK;i++){
    const d=new Date(Date.UTC(now.getUTCFullYear(),now.getUTCMonth()-i,1));
    const startMs=Math.max(Date.UTC(d.getUTCFullYear(),d.getUTCMonth(),1),Date.UTC(now.getUTCFullYear(),now.getUTCMonth(),now.getUTCDate())-366*86400000);
-   const endMs=Date.UTC(d.getUTCFullYear(),d.getUTCMonth()+1,1)-1;
+   const endMs=Math.min(Date.UTC(d.getUTCFullYear(),d.getUTCMonth()+1,1),Date.UTC(now.getUTCFullYear(),now.getUTCMonth(),now.getUTCDate()))-1;
    if(startMs>=endMs)continue;
    out.push({key:d.getUTCFullYear()+'-'+String(d.getUTCMonth()+1).padStart(2,'0'),
     label:d.toLocaleDateString('en-GB',{month:'long',year:'numeric',timeZone:'UTC'}),
@@ -58,13 +59,14 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
    try{return await call()}catch(err){if(attempt===2||!(/rate limit|temporarily unavailable/i.test(String(err?.message||''))||['rate_limited','unavailable'].includes(err?.kind)))throw err;}
   }
  }
- async function paged(call,maxPages,generation=state.generation){
+ async function paged(call,maxPages,generation=state.generation,onPage=null){
   const out=[],seen=new Set(),cursors=new Set();let cursor=null,pages=0,complete=false,note=null;
   while(pages<maxPages){
    let body;try{body=await request(()=>call(cursor),generation)}catch(err){if(!pages)throw err;note=err.message;break}
    if(!body||!Array.isArray(body.rows)){note='The provider response did not contain a row list.';break}
+   if(state.generation!==generation)return {rows:[],complete:false,note:"Profile changed"};const offset=out.length;
    for(const r of body.rows){const ref=String(r.transactionId||r.automatedMessageId||r.priorityMassMessageId||r.id||'');if(ref){if(seen.has(ref))continue;seen.add(ref)}out.push(r)}
-   pages++;
+   pages++;if(onPage)onPage(out.slice(offset),pages);
    if(body.pagination_state==='indeterminate'||typeof body.has_more!=='boolean'){note='Pagination could not be verified; results may be partial.';break;}
    if(body.errors?.length){note=body.errors.length+' records refused by provider.';break;}
    if(body.has_more===false){complete=true;break}
@@ -147,6 +149,8 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
  // ---------- PPV: monthly progressive loads ----------
  async function loadPpv(){
   const generation=state.generation,accounts=state.accounts,issues=[],unavailable=new Set();
+  state.ppvAccountKey=accounts.map(a=>String(a.external_account_id)).sort().join('|');
+  if(!accounts.length){state.ppvState='waiting';state.ppvMonths=[];state.ppvLoadingMonth=null;renderPpvBody();return}
   state.ppvState='loading';state.ppvError=null;state.ppvMonths=[];state.ppvComplete=false;state.ppvPage={mass:0,unlock:0};renderPpvBody();
   const active=()=>state.generation===generation;
   for(const w of monthWindows().reverse()){
@@ -156,9 +160,12 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
     for(const [method,kind] of [[t.ppvTransactions,'unlock'],[t.ppvTriggered,'triggered'],[t.ppvPriorityMass,'mass']]){
      if(!active())return;const key=pid+'|'+kind;if(unavailable.has(key)){issues.push(w.label+' '+kind+': endpoint previously refused');continue}
      try{
-      const res=await paged(c=>method(pid,w.startMs,w.endMs,100,c,null),kind==='unlock'?MAX_PAGES_TX:MAX_PAGES_MASS,generation);
+      const res=await paged(c=>method(pid,w.startMs,w.endMs,100,c,null),kind==='unlock'?MAX_PAGES_TX:MAX_PAGES_MASS,generation,(batch,page)=>{
+       if(!active())return;const first=!rows.length;
+       for(const r of batch){if(kind==='unlock'&&String(r.type||'').trim().toLowerCase()!=='messages')continue;rows.push({...r,__kind:kind==='unlock'?'unlock':'mass',__sub:kind,__account:acc,__month:w})}
+       if(first||page%5===0)renderPpvBody();
+      });
       if(!active())return;
-      for(const r of res.rows){if(kind==='unlock'&&String(r.type||'').toLowerCase()!=='messages')continue;rows.push({...r,__kind:kind==='unlock'?'unlock':'mass',__sub:kind,__account:acc,__month:w})}
       if(!res.complete)issues.push(w.label+' '+kind+': '+res.note);
      }catch(err){if(!active())return;issues.push(w.label+' '+kind+': '+err.message);if(/rejected the request parameters|refused this creator|permission/i.test(err.message))unavailable.add(key)}
      if(active())renderPpvBody();
@@ -198,7 +205,7 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
   });
  }
  function monthOptions(){
-  return ['<option value="all" '+(state.month==='all'?'selected':'')+'>All 12 months</option>',
+  return ['<option value="all" '+(state.month==='all'?'selected':'')+'>All loaded months</option>',
    ...state.ppvMonths.slice().sort((a,b)=>b.win.key.localeCompare(a.win.key))
     .map(m=>'<option value="'+m.win.key+'" '+(state.month===m.win.key?'selected':'')+'>'+esc(m.win.label)+'</option>')];
  }
@@ -220,8 +227,9 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
  }
  function renderPpvBody(){
   const node=ppvBody();if(!node)return;
+  if(state.ppvState==='waiting'){node.innerHTML='<p class="muted">Waiting for linked Infloww accounts. No sales history loaded.</p>';return}
   if(state.ppvState==='loading'&&!state.ppvMonths.some(m=>m.rows.length)){
-   node.innerHTML='<p class="muted">Loading PPV data for the last 12 months'+(state.ppvLoadingMonth?' — '+esc(state.ppvLoadingMonth):'')+'…</p>';return}
+   node.innerHTML='<p class="muted">Loading PPV transactions'+(state.ppvLoadingMonth?' — '+esc(state.ppvLoadingMonth):'')+'…</p>';return}
   const monthBar='<div class="filters">'+
    '<label>Month<select data-cpp-month>'+monthOptions().join('')+'</select></label>'+
    '<label>Find<input class="search" data-cpp-search placeholder="Message, fan, trigger…" value="'+esc(state.search)+'"></label>'+
@@ -235,11 +243,11 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
    node.innerHTML='<div class="note warning"><strong>PPV data could not be loaded.</strong><p>'+esc(state.ppvError||'')+'</p></div>'+btn('Retry','data-cpp-retry-ppv="1"','small');return}
   const rows=ppvFiltered();const k=ppvKpis(rows);
   let h=monthBar;
-  if(state.ppvLoadingMonth)h+='<p class="muted">Loading '+esc(state.ppvLoadingMonth)+' ('+state.ppvMonths.length+'/12 months) — totals are provisional.</p>';
+  if(state.ppvLoadingMonth)h+='<p class="muted">Loading '+esc(state.ppvLoadingMonth)+' ('+state.ppvMonths.length+'/'+monthWindows().length+' months) — totals are provisional.</p>';
   if(state.ppvError&&state.ppvMonths.length)h+='<div class="note warning"><strong>Partial PPV coverage — totals reflect retrieved records only.</strong><p>'+esc(state.ppvError)+'</p></div>'+btn('Retry PPV','data-cpp-retry-ppv="1"','small');
   h+='<div class="kpis">'
-   +kpiCard('Revenue (unlock events)',money(k.revenue),k.revMissing?'+'+k.revMissing+' without amount':'from transactions · type=messages','◈')
-   +kpiCard('Purchases',int(k.purchases),'unlock events in range','◈')
+   +kpiCard('Revenue (unlock events)',!k.purchases&&(state.ppvLoadingMonth||state.ppvError)?'—':money(k.revenue),k.revMissing?'+'+k.revMissing+' without amount':'from transactions · type=messages','◈')
+   +kpiCard('Purchases',!k.purchases&&(state.ppvLoadingMonth||state.ppvError)?'—':int(k.purchases),'unlock events in range','◈')
    +kpiCard('Mass messages',int(k.messages),'triggered + priority','◈')
    +kpiCard('Sends',int(k.sent),'times mass messages were sent','◈')
    +'</div>';
@@ -318,9 +326,15 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
  // ---------- public surface ----------
  function panels(creatorId,accounts){
   state.creatorId=creatorId;state.accounts=(accounts||[]).filter(a=>a.external_account_id);
+  queueMicrotask(()=>{if(state.creatorId!==creatorId||!ppvBody())return;
+   if(state.ppvState==='waiting'&&state.accounts.length)loadPpv();
+   else if(state.ppvState!=='idle')renderPpvBody();
+   if(state.scriptsState!=='idle'&&bodySel()&&!bodySel().querySelector('[data-sg]'))renderScriptsBody();
+  });
   let h='<section class="panel"><h2>Scripts (by tag)</h2><div data-cpp-scripts-body><p class="muted">Loading scripts by tag…</p></div></section>';
   h+='<section class="panel"><h2>PPV Tech</h2><div data-cpp-tech-body><p class="muted">Loading PPV Tech…</p></div></section>';
-  h+='<section class="panel"><h2>PPV (paid messages · last 12 months)</h2><p class="muted">Mass and triggered paid messages plus purchase events from transactions (type = Messages). Fully searchable and filterable. Month-by-month loading keeps requests small.</p><div data-cpp-ppv-body><p class="muted">Loading PPV data…</p></div></section>';
+  h+=ppvSalesSummary(creatorId);
+  h+='<section class="panel"><h2>PPV history · paid messages</h2><p class="muted">Current month through yesterday UTC and available history within the past year. Filters below apply only to history.</p><div data-cpp-ppv-body><p class="muted">Loading PPV data…</p></div></section>';
   return h;
  }
  function mount(creatorId){
@@ -334,7 +348,7 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
  function renderAll(){
   if(state.waitingForScriptAccounts&&state.accounts.length&&bodySel())loadScripts();
   else renderScriptsBody();
-  renderTechBody();renderPpvBody()
+  renderTechBody();if(state.ppvState==='waiting'&&state.accounts.length)loadPpv();else renderPpvBody()
  }
  function resetFor(creatorId){
   state.waitingForScriptAccounts=false;scriptViews.delete('profile-'+state.creatorId);state.generation++;state.creatorId=creatorId;state.accounts=[];
