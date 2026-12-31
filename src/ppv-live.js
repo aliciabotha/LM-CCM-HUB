@@ -1,3 +1,4 @@
+import {ppvSalesSummary} from './revenue-performance.js';
 // PPV analytics — live Infloww data only. Every number on this page comes from the
 // ccm-ppv-analytics proxy (standard Infloww API); there is no demo fallback and no
 // placeholder numbers. Pro engagement panels are explicit "coming end of Jan 2027"
@@ -149,16 +150,16 @@ export function createPpvLive({render,toast}){
  }
 
  // ---------- filter validation ----------
- function windowDays(){return Math.round((Date.parse(state.to+'T00:00:00Z')-Date.parse(state.from+'T00:00:00Z'))/86400000)}
+ function windowDays(){return Math.round((Date.parse(state.to+'T00:00:00Z')-Date.parse(state.from+'T00:00:00Z'))/86400000)+1}
  function filtersValid(){
   if(!/^\d{4}-\d{2}-\d{2}$/.test(state.from)||!/^\d{4}-\d{2}-\d{2}$/.test(state.to)){toast('Choose a start and end date.');return false}
-  if(windowDays()<=0){toast('The end date must be after the start date.');return false}
+  if(windowDays()<=0){toast('The end date must be on or after the start date.');return false}
   if(windowDays()>MAX_WINDOW_DAYS){toast('The date range exceeds '+MAX_WINDOW_DAYS+' days. Split longer ranges.');return false}
   if(state.to>=yesterdayIso().slice(0,10)&&state.to>=new Date().toISOString().slice(0,10)){toast('Only completed date ranges are supported (no today or future dates).');return false}
   return true;
  }
  function msWindow(){
-  return {startMs:Date.parse(state.from+'T00:00:00Z'),endMs:Date.parse(state.to+'T00:00:00Z')};
+  return {startMs:Date.parse(state.from+'T00:00:00Z'),endMs:Date.parse(state.to+'T00:00:00Z')+86400000-1};
  }
 
  // ---------- paged provider fetch with retry ----------
@@ -446,7 +447,7 @@ export function createPpvLive({render,toast}){
   let body;
   if(c.state==='error')body=errPanel(c.error,'chat');
   else if(c.state==='idle'||c.state==='loading')body='<p class="muted">'+(c.state==='loading'?'Loading live chat summary…':'Choose a range and load the chat summary.')+'</p>';
-  else if(c.state==='empty')body='<p class="empty compact">'+esc(c.error||'The provider returned no chat summary rows for this range.')+'</p>';
+  else if(c.state==='empty')body='<p class="empty compact">'+esc(c.error||'Infloww returned no chat activity summary. Paid-message sales are shown separately above.')+'</p>';
   else{
    const tot=chatTotals();
    body='<div class="kpis">'
@@ -462,7 +463,7 @@ export function createPpvLive({render,toast}){
     +state.chat.rows.map(r=>'<tr><td><strong>'+esc(creatorName(r.platformPid))+'</strong></td><td>'+secs(r.replyTime)+'</td><td>'+int(r.fansChatted)+'</td><td>'+int(r.messagesSent)+'</td><td>'+int(r.ppvsSent)+'</td></tr>').join('')
     +'</tbody></table></div></section>';
   }
-  return '<section class="panel">'+filterBar('chat')+'</section>'+body+(c.note?'<div class="note"><small>'+esc(c.note)+'</small></div>':'')+'<div style="margin-top:8px">'+freshness(c)+'</div>';
+  return '<section class="panel">'+filterBar('chat')+'</section>'+ppvSalesSummary(null,creatorGroups().filter(selectedGroup).map(g=>g.key),state.from,state.to&&Number.isFinite(Date.parse(state.to))?new Date(Date.parse(state.to)+86400000).toISOString().slice(0,10):'')+body+(c.note?'<div class="note"><small>'+esc(c.note)+'</small></div>':'')+'<div style="margin-top:8px">'+freshness(c)+'</div>';
  }
  function employeesTab(){
   const s=state.emp;
