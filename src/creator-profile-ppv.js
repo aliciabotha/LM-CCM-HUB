@@ -115,7 +115,7 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
   const groups=new Map();
   for(const l of lists){
    const tagId=String(l.filter_id);
-   const g=groups.get(tagId)||{id:tagId,name:('Tag '+tagId),description:'',scripts:new Map(),totals:null,spentSeen:false};
+   const g=groups.get(tagId)||{id:tagId,name:l.filter_name||('Tag '+tagId),description:l.filter_description||'',scripts:new Map(),totals:null,spentSeen:false};
    for(const item of (Array.isArray(l.items)?l.items:[])){
     const sid=String(item.id);
     if(!g.scripts.has(sid))g.scripts.set(sid,{id:sid,name:item.name||item.tagName||('Script '+sid),stats:null,spent:null});
