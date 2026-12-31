@@ -196,12 +196,12 @@ document.addEventListener('change',e=>{const el=e.target,d=el.dataset,c=hubState
  }
 
 function canCreateContent(){return signedIn()&&['ccm','admin'].includes(currentRole())&&hubLevel('content-requests')>1}
-function hubContent(creatorId=''){
+function hubContent(creatorId='',embedded=false){
  const s=liveTicketing.getState(),tpl=s.templates.find(t=>t.code==='content_request'&&t.enabled);
  const profile=!!creatorId,allow=canCreateContent()&&!!tpl&&s.loaded&&!s.error&&!s.loading&&(!profile||s.creators.some(c=>c.id===creatorId&&c.status==='active'&&!c.archived_at));
  const action=(allow?btn('New content request','data-hub="content" data-for-creator="'+esc(creatorId)+'"','primary'):'')+(!s.loading&&s.loaded&&!s.error?btn('Refresh','data-tk-retry="1"'):'');
  const title=profile?'<div class="header"><h2>Content Requests</h2><div class="actions">'+action+'</div></div>':head('Content Requests','Track briefs, deadlines and creator approvals.',action);
- const wrap=body=>profile?'<section class="panel">'+title+body+'</section>':title+body;
+ const wrap=body=>embedded?'<div class="cr-live">'+body+'</div>':profile?'<section class="panel">'+title+body+'</section>':title+body;
  if(s.error||!s.loaded)return wrap(ticketReady());
  const rows=s.tickets.filter(r=>(!profile||r.creator_id===creatorId)&&((tpl&&r.template_id===tpl.id)||r.request_type?.toLowerCase()==='content request')).sort((a,b)=>Date.parse(b.submitted_at)-Date.parse(a.submitted_at));
  const open=rows.filter(r=>r.status!=='Completed'),late=r=>r.status!=='Completed'&&r.due_at&&Date.parse(r.due_at)<Date.now();
@@ -268,29 +268,52 @@ function ensureArchive(){
 function historyOption(value,label,selected){return '<option value="'+esc(value)+'"'+(value===selected?' selected':'')+'>'+esc(label)+'</option>'}
 function historySelect(label,k,choices,v){return '<label>'+label+'<select data-archive-field="'+k+'" style="max-width:210px">'+choices.map(o=>Array.isArray(o)?historyOption(o[0],o[1],v[k]):historyOption(o,o,v[k])).join('')+'</select></label>'}
 function historyButton(text,action,value='',selected=false){return btn(esc(text),'data-archive-act="'+action+'" data-val="'+esc(value)+'"'+(selected?' aria-pressed="true"':''),selected?'small primary':'small')}
+
+function crIcon(name){
+ const paths={filter:'M3 6h5m4 0h9M3 18h9m4 0h5M8 4v4h4V4zM12 16v4h4v-4z',sort:'M7 20V4m-4 4 4-4 4 4M17 4v16m-4-4 4 4 4-4',search:'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0m-2 5 6 6',refresh:'M20 10a8 8 0 1 0-1 6M20 4v6h-6',plus:'M12 5v14M5 12h14',next:'m9 6 6 6-6 6',prev:'m15 6-6 6 6 6',close:'M6 6l12 12M6 18 18 6',up:'M12 20V4m-6 6 6-6 6 6',down:'M12 4v16m-6-6 6 6 6-6'};
+ return '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="'+paths[name]+'"/></svg>';
+}
+function crCmd(act,val,label,html,cls='',attrs=''){
+ return '<button type="button" class="cr-btn '+cls+'" data-archive-act="'+act+'" data-val="'+esc(val)+'" aria-label="'+esc(label)+'" '+attrs+'>'+html+'</button>';
+}
+function crValues(rows,v,key){return [...new Set(rows.filter(r=>(v.tab==='all'||v.tab===r.source_tab)&&(!v.profile||v.profile===r.creator_id)).map(r=>requestValue(r,key)))].sort((a,b)=>a.localeCompare(b,'en',{numeric:true}))}
 function historyControls(rows,v){
  const cols=archiveColumns(v.tab),select=(l,k,arr)=>historySelect(l,k,arr,v);
- const values=key=>[...new Set(rows.filter(r=>(v.tab==='all'||r.source_tab===v.tab)&&(!v.profile||v.profile===r.creator_id)).map(r=>requestValue(r,key)))].sort((a,b)=>a.localeCompare(b,'en',{numeric:true}));
  const quick=['Creator','CCM','Platform',...(v.tab==='of'?['Event / Campaign']:v.tab==='social'?['Request Type']:[]),'Delivery Status','On Time?','Impact Status'];
- const picker=key=>'<label>'+esc(key)+'<select style="max-width:160px" data-archive-quick="'+esc(key)+'">'+historyOption('','All',v.filters[key]?'_':'')+values(key).filter(Boolean).map(s=>historyOption(s,s,v.filters[key]?.length===1?v.filters[key][0]:null)).join('')+'</select></label>';
- const chips=Object.entries(v.filters).map(([key,vals])=>historyButton(key+' · '+(vals.length===1?(vals[0]||'Blank').slice(0,42):vals.length+' selected')+' ×','remove',key)).join('');
+ const picker=key=>'<label>'+esc(key)+'<select data-archive-quick="'+esc(key)+'">'+historyOption('','All',v.filters[key]?'_':'')+(v.filters[key]?.length>1?'<option selected disabled>'+v.filters[key].length+' selected</option>':'')+crValues(rows,v,key).filter(Boolean).map(s=>historyOption(s,s,v.filters[key]?.length===1?v.filters[key][0]:null)).join('')+'</select></label>';
+ const scopes=[['all','All requests'],['sheet','As filtered in Sheets'],['linked','Linked to profiles'],['unmatched','Needs matching']];
+ const tags=Object.entries(v.filters).map(([key,vals])=>[key,key+' · '+(vals.length===1?(vals[0]||'Blank').slice(0,38):vals.length+' selected')]);
+ if(v.scope!=='all')tags.unshift(['_scope',scopes.find(o=>o[0]===v.scope)[1]]);
+ if(v.from||v.to)tags.push(['_date',v.date+' · '+(v.from||'Start')+' – '+(v.to||'…')]);
  const dateInput=(l,k)=>'<label>'+l+'<input type="date" data-archive-field="'+k+'" value="'+esc(v[k])+'"></label>';
- const advanced='<details data-history-filters><summary style="cursor:pointer;padding:8px 0">Filter by any column</summary><div class="inline" style="flex-wrap:wrap">'+select('Column','column',cols)+'<label>Find a value<input type="search" data-history-find placeholder="Search values"></label>'+historyButton('Clear column','remove',v.column)+'</div><div style="max-height:180px;overflow:auto;margin:8px 0">'+values(v.column).map((val,i)=>'<label data-history-value style="display:flex;align-items:center;gap:6px;overflow-wrap:anywhere;padding:4px"><input type="checkbox" style="width:auto" data-history-check="'+i+'" '+(v.filters[v.column]?.includes(val)?'checked':'')+'>'+esc(val||'(Blank)')+'</label>').join('')+'</div><button type="button" data-archive-act="apply" class="small primary">Apply column filter</button></details>';
- return '<div class="inline" style="flex-wrap:wrap;gap:8px">'+select('Tracker','tab',[['all','Both trackers'],['of','OF Requests'],['social','Social Requests']])+select('View','scope',[['all','All requests'],['sheet','As filtered in Sheets'],['linked','Linked to profiles'],['unmatched','Needs matching']])+'<label style="flex:1;min-width:160px">Search<input type="search" data-archive-field="query" placeholder="Creator, brief, proof or notes" value="'+esc(v.query)+'"></label>'+historyButton('Clear filters','reset')+'</div><div class="inline" style="flex-wrap:wrap;gap:8px;margin:10px 0">'+quick.filter(k=>!v.profile||k!=='Creator').map(picker).join('')+'</div><div class="inline" style="flex-wrap:wrap;gap:8px">'+select('Date field','date',cols.filter(k=>k.includes('Date')))+dateInput('From','from')+dateInput('To','to')+select('Sort by','sort',cols)+select('Order','direction',[['asc','Ascending'],['desc','Descending']])+'</div>'+advanced+'<div class="inline" style="gap:6px;flex-wrap:wrap">'+chips+'</div>';
+ const panes=(k,l,icon,n='')=>crCmd('pane',k,l,crIcon(icon)+'<span>'+l+'</span>'+n,'cr-toggle','aria-expanded="'+(v.pane===k)+'" aria-controls="cr-'+k+'"');
+ const sources=[['all','All'],['of','OF'],['social','Social']].map(([val,l])=>{const n=rows.filter(r=>(!v.profile||r.creator_id===v.profile)&&(val==='all'||r.source_tab===val)).length;return crCmd('tracker',val,l+' requests',l+' <span>'+n+'</span>','cr-source','aria-pressed="'+(val===v.tab)+'"')}).join('');
+ const toolbar='<div class="cr-toolbar"><div class="cr-sources" role="group" aria-label="Tracker">'+sources+'</div><div class="cr-find">'+crIcon('search')+'<input type="search" aria-label="Search requests" data-archive-field="query" placeholder="Search creators, briefs or notes" value="'+esc(v.query)+'"></div>'+panes('filters','Filters','filter',tags.length?'<b>'+tags.length+'</b>':'')+panes('sort','Sort','sort')+'</div>';
+ const chips=tags.length?'<div class="cr-chips">'+tags.map(([k,l])=>crCmd('remove',k,'Remove '+l,esc(l)+crIcon('close'),'cr-chip')).join('')+historyButton('Clear all','reset')+'</div>':'';
+ const done=crCmd('pane','','Done','Done','cr-done');
+ const sort='<div id="cr-sort" class="cr-drawer" '+(v.pane==='sort'?'':'hidden')+'><div class="cr-fields cr-sort">'+select('Sort by','sort',cols)+select('Order','direction',[['asc','Ascending'],['desc','Descending']])+done+'</div></div>';
+ const advanced='<details data-history-filters><summary>Filter by any column</summary><div class="cr-fields">'+select('Column','column',cols)+'<label>Find a value<input type="search" data-history-find placeholder="Search values"></label>'+historyButton('Clear column','remove',v.column)+'</div><div class="cr-values">'+crValues(rows,v,v.column).map((val,i)=>'<label data-history-value><input type="checkbox" data-history-check="'+i+'" '+(v.filters[v.column]?.includes(val)?'checked':'')+'>'+esc(val||'(Blank)')+'</label>').join('')+'</div>'+historyButton('Apply column filter','apply')+'</details>';
+ const filters='<div id="cr-filters" class="cr-drawer" '+(v.pane==='filters'?'':'hidden')+'><div class="cr-fields">'+select('View','scope',scopes)+quick.filter(k=>!v.profile||k!=='Creator').map(picker).join('')+'</div><div class="cr-fields cr-dates">'+select('Date field','date',cols.filter(k=>k.includes('Date')))+dateInput('From','from')+dateInput('To','to')+'</div>'+advanced+'<div class="cr-footer">'+historyButton('Clear filters','reset')+done+'</div></div>';
+ return toolbar+sort+filters+chips;
 }
+function crDate(value){const d=requestIso(value||'');return d?new Date(d+'T12:00:00Z').toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric',timeZone:'UTC'}):value||'—'}
+function crBadge(value){const shade=({'Delivered':'ok','Partially Delivered':'partial','Overdue':'late','Pending':'wait'})[value]||'neutral';return '<span class="cr-badge cr-'+shade+'">'+esc(value==='Partially Delivered'?'Partial':value||'Not recorded')+'</span>'}
 
 function historyResults(rows,v,compact=false){
- const found=requestSubset(rows,v),size=compact?3:v.profile?8:25,pages=Math.ceil(found.length/size),start= Math.max(0,Math.min(v.page,pages-1))*size;
- const matched=found.filter(x=>!x.creator_id).length,delivered=found.filter(x=>x.fields['Delivery Status']==='Delivered').length;
- const counter='<div class="inline" style="justify-content:space-between;margin:14px 0;flex-wrap:wrap"><strong role="status">'+(found.length?(start+1)+'–'+Math.min(found.length,start+size)+' of '+found.length+' requests':'No matching requests')+'</strong><span class="muted">'+(v.profile?delivered+' delivered':matched+' need matching')+'</span><div class="inline">'+(start?historyButton('Previous','page',String(start/size-1)):'')+(!compact&&start+size<found.length?historyButton('Next','page',String(start/size+1)):'')+'</div></div>';
- if(!found.length)return counter+'<p class="muted">'+(v.from&&v.to&&v.from>v.to?'The end date must be on or after the start date.':'Clear a filter or try another search.')+'</p>';
- const header=k=>historyButton(k+(v.sort===k?(v.direction==='asc'?' ↑':' ↓'):''),'order',k);
- const grid=table([header('Request Date'),...(v.profile?[]:[header('Creator')]),'Request and platform',header('CCM'),header('Due Date'),header('Delivery Status'),header('Impact Status')],found.slice(start,start+size).map(r=>{
+ const found=requestSubset(rows,v),size=compact?3:v.profile?8:25,pages=Math.ceil(found.length/size),start=Math.max(0,Math.min(v.page,pages-1))*size;
+ if(!found.length)return '<div class="cr-empty" role="status"><strong>No requests match</strong><p>'+(v.from&&v.to&&v.from>v.to?'Choose an end date after the start date.':'Try a different search or clear the filters.')+'</p>'+historyButton('Clear filters','reset')+'</div>';
+ const count=key=>found.filter(x=>x.fields['Delivery Status']===key).length,unmatched=found.filter(x=>!x.creator_id).length;
+ const stats=compact?'':'<div class="cr-meta"><div class="cr-totals"><span class="cr-ok"><i></i><b>'+count('Delivered')+'</b> delivered</span><span class="cr-late"><i></i><b>'+count('Overdue')+'</b> overdue</span>'+(unmatched&&!v.profile&&v.scope!=='unmatched'?crCmd('unmatched','','Show unmatched creators',unmatched+' need matching'+crIcon('next'),'cr-link'):'')+'</div><div class="cr-pages"><span role="status">'+(start+1)+'–'+Math.min(found.length,start+size)+' of '+found.length+'</span>'+crCmd('page',String(start/size-1),'Previous page',crIcon('prev'),'cr-arrow',start?'':'disabled')+crCmd('page',String(start/size+1),'Next page',crIcon('next'),'cr-arrow',start+size<found.length?'':'disabled')+'</div></div>';
+ const header=(key,label,cls)=>'<th class="cr-'+cls+'" scope="col"'+(v.sort===key?' aria-sort="'+(v.direction==='asc'?'ascending':'descending')+'"':'')+'>'+(compact||!key?label:crCmd('order',key,'Sort by '+key,label+(v.sort===key?crIcon(v.direction==='asc'?'up':'down'):''),'cr-order'))+'</th>';
+ const columns=(v.profile?'':header('Creator','Creator','creator'))+header(v.tab==='social'?'Request Type':v.tab==='of'?'Event / Campaign':'','Request','brief')+header('CCM','CCM','manager')+header('Request Date','Requested','requested')+header('Due Date','Due','deadline')+header('Delivery Status','Delivery','delivery')+header('Impact Status','Impact','impact')+'<th class="cr-more" aria-label="Details"></th>';
+ const grid=found.slice(start,start+size).map(r=>{
   const f=r.fields,title=f['Event / Campaign']||f['Request Type']||'View request',brief=f['OF Content Requested']||f['Requested Content / Brief']||'';
-  const snippet=brief.length>86?brief.slice(0,85)+'…':brief;
-  return '<tr><td>'+esc(f['Request Date'])+'<br><small>'+esc(requestValue(r,'Tracker'))+' · '+esc(f.Week)+'</small></td>'+(v.profile?'':'<td><strong>'+esc(f.Creator)+'</strong>'+(r.creator_id?'':'<br><small style="color:var(--warn)">Needs matching</small>')+'</td>')+'<td style="min-width:190px;max-width:330px;white-space:normal;overflow-wrap:anywhere">'+btn(esc(title),'data-archive-act="detail" data-val="'+esc(requestKey(r))+'"','ticket-title')+'<br><small>'+esc(f.Platform)+' · '+esc(snippet||'Open details')+'</small></td><td>'+esc(f.CCM)+'</td><td>'+esc(f['Due Date']||'—')+'</td><td>'+esc(f['Delivery Status']||'—')+'<br><small>'+esc(f['Qty Delivered']||'—')+' / '+esc(f['Qty Requested']||'—')+' units</small></td><td>'+esc(f['Impact Status']||'—')+'</td></tr>';
- }));const counts=v.profile?'':'<div class="kpis">'+kpi('OF requests',found.filter(r=>r.source_tab==='of').length,'Current selection')+kpi('Social requests',found.filter(r=>r.source_tab==='social').length,'Current selection')+kpi('Delivered',delivered,'Fully delivered')+kpi('Overdue',found.filter(r=>r.fields['Delivery Status']==='Overdue').length,'At time of import')+'</div>';
- return counts+counter+grid;
+  const platform=f.Platform||requestValue(r,'Tracker'),desc=platform+(brief?' · '+brief:''),name=f.Creator||'Unknown',initials=name.trim().split(/\s+/).slice(0,2).map(p=>p[0]).join('').toUpperCase();
+  const qty=[f['Qty Delivered']||'—',f['Qty Requested']||'—'].join(' / ');
+  const creator=v.profile?'':'<td class="cr-creator"><div class="cr-person"><span class="cr-avatar" aria-hidden="true">'+esc(initials)+'</span><div><b>'+esc(name)+'</b>'+(!r.creator_id?'<small>Needs matching</small>':'')+'</div></div></td>';
+  return '<tr data-archive-act="detail" data-val="'+esc(requestKey(r))+'">'+creator+'<td class="cr-brief">'+crCmd('detail',requestKey(r),'View '+name+' · '+title,esc(title),'cr-title')+'<small title="'+esc(desc)+'">'+esc(desc)+'</small></td><td class="cr-manager">'+esc(f.CCM||'—')+'</td><td class="cr-requested" title="'+esc(requestValue(r,'Tracker')+' · '+f.Week)+'">'+esc(crDate(f['Request Date']))+'</td><td class="cr-deadline">'+esc(crDate(f['Due Date']))+'</td><td class="cr-delivery" title="'+esc(qty)+' units">'+crBadge(f['Delivery Status'])+'</td><td class="cr-impact">'+esc(f['Impact Status']||'—')+'</td><td class="cr-more">'+crIcon('next')+'</td></tr>';
+ }).join('');
+ return stats+'<div class="cr-table"><table aria-label="Tracker requests"><thead><tr>'+columns+'</tr></thead><tbody>'+grid+'</tbody></table></div>';
 }
 function requestDetail(r){
  if(!r||!canReadArchive())return;
@@ -314,19 +337,19 @@ function combinedContent(id=''){
  const v=archiveView,cache=ensureArchive(),s=liveTicketing.getState(),tpl=s.templates.find(x=>x.code==='content_request'&&x.enabled);
  const live=s.tickets.filter(r=>(!id||r.creator_id===id)&&((tpl&&r.template_id===tpl.id)||r.request_type?.toLowerCase()==='content request')).length;
  const rows=(cache.rows||[]).filter(r=>!id||r.creator_id===id);
- const mode='<div class="inline" style="flex-wrap:wrap;margin:8px 0">'+historyButton('Tracker history'+(cache.rows?' ('+rows.length+')':''),'mode','history',v.mode==='history')+historyButton('Hub requests'+(s.loaded&&!s.error?' ('+live+')':''),'mode','live',v.mode==='live')+'</div>';
- if(v.mode==='live')return '<div id="request-archive">'+mode+hubContent(id)+'</div>';
- const add=canCreateContent()&&tpl&&s.loaded&&!s.loading&&!s.error&&(!id||s.creators.some(c=>c.id===id&&c.status==='active'&&!c.archived_at))?btn('New content request','data-hub="content" data-for-creator="'+esc(id)+'"','primary'):'';
- const title=id?'<div class="header"><h2>Content Requests</h2><div class="actions">'+add+'</div></div>':head('Content Requests','CCM Model Tracker history · New requests are saved in the Hub.',add+historyButton('Refresh','reload'));
+ const tab=(key,label,n)=>crCmd('mode',key,label,label+(n===null?'':' <span>'+n+'</span>'),'cr-tab','aria-pressed="'+(v.mode===key)+'"');
+ const mode='<div class="cr-tabs" role="group" aria-label="Request source">'+tab('history','Tracker history',cache.rows?rows.length:null)+tab('live','Hub requests',s.loaded&&!s.error?live:null)+'</div>';
+ const add=canCreateContent()&&tpl&&s.loaded&&!s.loading&&!s.error&&(!id||s.creators.some(c=>c.id===id&&c.status==='active'&&!c.archived_at))?btn(crIcon('plus')+'New request','data-hub="content" data-for-creator="'+esc(id)+'" aria-label="New content request"','primary cr-add'):'';
+ const title='<div class="cr-heading">'+(id?'<h2>Content Requests</h2>':'<h1>Content Requests</h1>')+'<div class="actions">'+crCmd('reload','','Refresh requests',crIcon('refresh'),'cr-refresh','title="Refresh requests"')+add+'</div></div>';
  let body=title+mode;
- if(cache.error)body+='<div role="alert">Request history could not be loaded. '+historyButton('Retry','reload')+'</div>';
+ if(v.mode==='live')body+=hubContent(id,true);
+ else if(cache.error)body+='<div role="alert">Request history could not be loaded. '+historyButton('Retry','reload')+'</div>';
  else if(cache.loading)body+='<p role="status">Loading request history…</p>';
  else if(!rows.length)body+='<p class="muted">No tracker entries are linked here.</p>';
  else if(id&&!v.expanded)body+=historyResults(rows,{...archiveDefaults(id),direction:'desc'},true)+historyButton('Search and filter history','expand');
- else body+='<section class="panel" style="margin-top:10px"><div data-history-controls>'+historyControls(rows,v)+'</div><div data-history-results>'+historyResults(rows,v)+'</div></section>';
- return '<div id="request-archive" class="'+(id?'panel':'')+'">'+body+'</div>';
+ else body+='<section class="cr-surface"><div data-history-controls>'+historyControls(rows,v)+'</div><div data-history-results>'+historyResults(rows,v)+'</div></section>';
+ return '<div id="request-archive" class="'+(id?'panel cr-profile':'cr-index')+'">'+body+'</div>';
 }
-
 function historyEvent(e){
  const root=e.target.closest?.('#request-archive');if(!root||!canReadArchive()||archiveCache?.user!==hubUid())return;
  const v=archiveView,rows=archiveCache.rows||[],el=e.target.closest('[data-archive-act]'),input=e.target;
@@ -338,25 +361,29 @@ function historyEvent(e){
  }
  if(e.type==='change'){
   if(input.hasAttribute('data-archive-quick')){const k=input.dataset.archiveQuick;if(input.value)v.filters[k]=[input.value];else delete v.filters[k];v.page=0;all();return}
-  const k=input.dataset.archiveField;if(!['tab','scope','date','from','to','sort','direction','column','query'].includes(k))return;
+  const k=input.dataset.archiveField;if(!['tab','scope','date','from','to','sort','direction','column'].includes(k))return;
   v[k]=input.value;v.page=0;
   if(k==='tab'){
    const cols=archiveColumns(v.tab);for(const name of Object.keys(v.filters))if(!cols.includes(name))delete v.filters[name];
    if(!cols.includes(v.column))v.column='Creator';if(!cols.includes(v.date))v.date='Request Date';if(!cols.includes(v.sort))v.sort='Request Date';all();
   }else if(k==='column'){all();root.querySelector('[data-history-filters]').open=true}
-  else redraw();return;
+  else if(['from','to','scope','date'].includes(k))all();else redraw();return;
  }
- if(!el)return;const act=el.dataset.archiveAct,value=el.dataset.val;
+ if(!el||el.disabled)return;const act=el.dataset.archiveAct,value=el.dataset.val;
+ if(act==='pane'){const focus=value||v.pane||'filters';v.pane=v.pane===value?'':value;all();root.querySelector('[data-archive-act="pane"][data-val="'+focus+'"]')?.focus({preventScroll:true});return}
+ if(act==='tracker'){v.tab=value;v.page=0;const cols=archiveColumns(value);for(const key of Object.keys(v.filters))if(!cols.includes(key))delete v.filters[key];if(!cols.includes(v.sort))v.sort='Request Date';if(!cols.includes(v.column))v.column='Creator';if(!cols.includes(v.date))v.date='Request Date';all();return}
+ if(act==='unmatched'){v.scope='unmatched';v.page=0;all();return}
  if(act==='mode'){v.mode=value;render();return}
  if(act==='reload'){archiveCache=null;render();liveTicketing.retry();return}
  if(act==='detail'){requestDetail(rows.find(r=>requestKey(r)===value&&(!v.profile||v.profile===r.creator_id)));return}
  if(act==='reset'){archiveView=archiveDefaults(v.profile);archiveView.expanded=true;render();return}
  if(act==='expand'){v.expanded=true;render();return}
- if(act==='page'){v.page=Number(value);redraw();root.querySelector('[data-history-results]')?.scrollIntoView({block:'nearest'});return}
+ if(act==='page'){v.page=Number(value);redraw();root.querySelector('[data-history-results]')?.scrollIntoView({block:'start'});return}
  v.page=0;
  if(act==='order'){v.direction=v.sort===value&&v.direction==='asc'?'desc':'asc';v.sort=value;v.expanded=true}
- if(act==='remove')delete v.filters[value];
+ if(act==='remove'){if(value==='_date'){v.from='';v.to=''}else if(value==='_scope')v.scope='all';else delete v.filters[value]}
  if(act==='apply'){
+  v.pane='';
   const vals=[...new Set(rows.filter(r=>(v.tab==='all'||r.source_tab===v.tab)&&(!v.profile||v.profile===r.creator_id)).map(r=>requestValue(r,v.column)))].sort((a,b)=>a.localeCompare(b,'en',{numeric:true}));
   const picked=[...root.querySelectorAll('[data-history-check]:checked')].map(el=>vals[Number(el.dataset.historyCheck)]);
   if(picked.length)v.filters[v.column]=picked;else delete v.filters[v.column];
@@ -364,6 +391,7 @@ function historyEvent(e){
  all();
 }
 for(const type of ['click','input','change'])document.addEventListener(type,historyEvent);
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&archiveView.pane&&e.target.closest?.('#request-archive')&&!modal.open){e.preventDefault();document.querySelector('#request-archive [data-archive-act="pane"][aria-expanded="true"]')?.click()}});
 
 document.addEventListener('click',async e=>{const el=e.target.closest('[data-hub]');if(!el)return;const act=el.dataset.hub;
  if(act==='retry'){hubLoad();return}if(act==='retry-week'){hubWeekLoad(page);return}
