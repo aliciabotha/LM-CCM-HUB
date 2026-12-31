@@ -67,7 +67,7 @@ export function createCreatorMaster({render:hostRender,head,button,kpi,table,toa
   return namePart;
  };
  function filterCreators(){
-  const q=creatorFilter.q.toLowerCase();
+  const q=creatorFilter.q.trim().toLowerCase();
   return creators.filter(c=>{
    if(creatorFilter.status&&c.status!==creatorFilter.status)return false;
    const archived=Boolean(c.archived_at);
@@ -117,9 +117,9 @@ export function createCreatorMaster({render:hostRender,head,button,kpi,table,toa
  }
  function creatorCards(rows){
   return '<div class="cr-cards">'+rows.map(c=>{
-   const id=esc(c.id),manager=nameRoster.find(n=>n.id===c.ccm_name_id)?.name||activeMembershipsFor(c.id).map(m=>staffName(m.user_id)).join(', ')||(c.ccm_name_id?'Assigned':'Unassigned');
+   const id=esc(c.id),manager=nameRoster.find(n=>n.id===c.ccm_name_id)?.name||activeMembershipsFor(c.id).map(m=>staffName(m.user_id)).join(', ')||(c.ccm_name_id?(loading?'Loading…':'Assigned'):'Unassigned');
    const count=(v,txt)=>'<div><b>'+esc(v)+'</b><span class="cr-sub">'+txt+'</span></div>';
-   return '<article class="cr-card" data-cm-expand="'+id+'" aria-label="'+esc(c.display_name)+'"><div class="cr-top">'+creatorPhoto(c.id,c.display_name,68)+'<div><h3>'+esc(c.display_name)+'</h3><div class="cr-sub">CCM · '+esc(manager)+'</div>'+(c.archived_at?'<span class="badge gray">Archived</span>':statusPill(c.status))+'</div></div><div class="cr-counts">'+count(iwAccountsError?'—':iwFor(c.id).filter(a=>!a.archived_at).length,'Active Infloww')+count(accountsFor(c.id).filter(a=>!a.archived_at).length,'Active social')+'</div>'+creatorDaySummary(c.display_name)+'<button class="cr-open" type="button" data-cm-open="'+id+'" aria-label="Open profile for '+esc(c.display_name)+'">Open profile</button></article>';
+   return '<article class="cr-card" data-cm-expand="'+id+'" aria-label="'+esc(c.display_name)+'"><div class="cr-top">'+creatorPhoto(c.id,c.display_name,68)+'<div><h3>'+esc(c.display_name)+'</h3><div class="cr-sub">CCM · '+esc(manager)+'</div>'+(c.archived_at?'<span class="badge gray">Archived</span>':statusPill(c.status))+'</div></div><div class="cr-counts">'+count(loading&&!iwAccounts.length?'…':iwAccountsError?'—':iwFor(c.id).filter(a=>!a.archived_at).length,'Active Infloww')+count(accountsFor(c.id).filter(a=>!a.archived_at).length,'Active social')+'</div>'+creatorDaySummary(c.display_name)+'<button class="cr-open" type="button" data-cm-open="'+id+'" aria-label="Open profile for '+esc(c.display_name)+'">Open profile</button></article>';
   }).join('')+'</div>';
  }
  function creatorsView(){
@@ -702,7 +702,7 @@ export function createCreatorMaster({render:hostRender,head,button,kpi,table,toa
   if(d.cmTab){tab=d.cmTab;expandedCreator=null;histAccountId=null;profilePpv.resetFor(null);render();return}
   if(d.cmSelect!==undefined){d.cmSelect?selected.add(d.cmSelect):selected.delete(d.cmSelect);const counter=document.querySelector(".actions span");if(counter&&document.querySelector("[data-cm-select]")){const q=queuesFor()[mappingFilter.queue]||[];counter.textContent=selected.size+" selected · "+q.length+" in queue · page "+(mappingPage+1)}return}
   if(d.cmOpen||d.cmExpand){const id=d.cmOpen||d.cmExpand;tab="Creators";histAccountId=null;if(expandedCreator!==id||String(profilePpv.state.creatorId)!==String(id))profilePpv.resetFor(id);expandedCreator=id;render();profilePpv.mount(id);return}
-  if(d.cmCfilter!==undefined){creatorFilter[d.cmCfilter]=el.value;render();return}
+  if(d.cmCfilter!==undefined)return;
   if(d.cmMfilter!==undefined){mappingFilter[d.cmMfilter]=el.value;render();return}
   if(d.cmAction==="signout"){const b=el;b.disabled=true;logout().finally(()=>{disconnect();mode=null;booted=false;loading=false;refreshing=false;creators=[];accounts=[];memberships=[];staff=[];audit=[];iwAccounts=[];iwAccountsError="";nameRoster=[];rosterError="";rejections=[];rejectionsError="";selected.clear();mappingPage=0;expandedCreator=null;profilePpv.resetFor(null);results=null;confirmState=null;staffDir=[];staffError="";document.dispatchEvent(new Event("ccm-signedout"));render()});return}
   if(d.cmAction==="reload"){refreshData();return}
@@ -735,6 +735,14 @@ export function createCreatorMaster({render:hostRender,head,button,kpi,table,toa
   if(d.cmAction==="approve-suggestions"){approveSuggestions();return}
   if(d.cmAction==="confirm-suggestions"){applySuggested();return}
  });
- document.addEventListener("change",e=>{});
+ document.addEventListener('input',e=>{
+  const field=e.target;if(field.dataset.cmCfilter!=='q'||e.isComposing)return;
+  const start=field.selectionStart,end=field.selectionEnd;creatorFilter.q=field.value;render();
+  const replacement=document.querySelector('[data-cm-cfilter="q"]');if(replacement){replacement.focus({preventScroll:true});replacement.setSelectionRange(start,end)}
+ });
+ document.addEventListener('change',e=>{
+  const key=e.target.dataset.cmCfilter;if(!['q','status','archive'].includes(key)||creatorFilter[key]===e.target.value)return;
+  creatorFilter[key]=e.target.value;render();
+ });
  return {view,isDemo:()=>mode==="demo",exitDemo(){mode=null;render()},profilePpv};
 }
