@@ -79,9 +79,9 @@ export function createCreatorMaster({render:hostRender,head,button,kpi,table,toa
  function accPill(s){const cls={active:"green",unverified:"amber",restricted:"amber",not_working:"red",deleted:"gray"}[s]||"gray";return '<span class="badge '+cls+'">'+esc(accountStatusLabels[s]||s)+'</span>'}
  function gate(){
   if(invite?.status==="working")return '<div class="gate"><div class="gate-card"><div class="logo">LM</div><h1>Staff invitation</h1><p class="muted">Validating your invitation link…</p></div></div>';
-  if(invite?.status==="ready")return '<div class="gate"><div class="gate-card"><div class="logo">LM</div><h1>Set your password</h1><p class="muted">Welcome to the team. Choose a password for your staff account — there is no default password.</p><form id="gate-invite"><label>New password<input type="password" name="password" required minlength="8" autocomplete="new-password"></label><label>Confirm password<input type="password" name="confirm" required minlength="8" autocomplete="new-password"></label><div class="actions"><button class="primary" type="submit">Save and continue</button></div><p class="gate-error" data-gate-error></p></form></div></div>';
+  if(invite?.status==="ready")return '<div class="gate"><div class="gate-card"><div class="logo">LM</div><h1>Set your password</h1><p class="muted">Choose a new personal password of at least 12 characters. You must save it before entering the Hub.</p><form id="gate-invite"><label>New password<input type="password" name="password" required minlength="12" maxlength="128" autocomplete="new-password"></label><label>Confirm password<input type="password" name="confirm" required minlength="12" maxlength="128" autocomplete="new-password"></label><div class="actions"><button class="primary" type="submit">Save and continue</button></div><p class="gate-error" data-gate-error></p></form></div></div>';
   const notice=invite?.status==="error"?invite.message:directoryError;
-  return '<div class="gate"><div class="gate-card"><div class="logo">LM</div><h1>CCM Operations Hub</h1><p class="muted">Sign in with your approved staff account to use the live Creator Master Database. Fictional demo data is never shown or mixed with live records.</p>'+(notice?'<div class="note warning">'+esc(notice)+'</div>':"")+'<details style="margin:12px 0"><summary style="cursor:pointer">Use setup link</summary><form id="paste-setup"><label>Private setup link<input type="password" autocomplete="off" name="link" required></label><button type="submit" class="primary">Set up account</button><p role="alert"></p></form></details><form id="gate-login"><label>Email<input type="email" name="email" required autocomplete="username"></label><label>Password<input type="password" name="password" required autocomplete="current-password"></label><div class="actions"><button class="primary" type="submit">Sign in</button></div><p class="gate-error" data-gate-error></p></form>'+(production?"":'<button class="ghost" data-gate-demo>Continue in Demo Mode (fictional data)</button>')+'</div></div>';
+  return '<div class="gate"><div class="gate-card"><div class="logo">LM</div><h1>CCM Operations Hub</h1><p class="muted">Sign in with your staff email and password. On your first visit, use the temporary password from your administrator.</p>'+(notice?'<div class="note warning">'+esc(notice)+'</div>':"")+'<details style="margin:12px 0"><summary style="cursor:pointer">Already have a setup link?</summary><form id="paste-setup"><label>Private setup link<input type="password" autocomplete="off" name="link" required></label><button type="submit" class="primary">Set up account</button><p role="alert"></p></form></details><form id="gate-login"><label>Email<input type="email" name="email" required autocomplete="username"></label><label>Password<input type="password" name="password" required autocomplete="current-password"></label><div class="actions"><button class="primary" type="submit">Sign in</button></div><p class="gate-error" data-gate-error></p></form>'+(production?"":'<button class="ghost" data-gate-demo>Continue in Demo Mode (fictional data)</button>')+'</div></div>';
  }
  function view(){
   if(!booted&&signedIn())boot();
@@ -227,13 +227,13 @@ export function createCreatorMaster({render:hostRender,head,button,kpi,table,toa
   if(!staffDir.length&&!staffError&&!staffBusy)loadStaffDir();
   if(!nameRoster.length&&!rosterError)loadRoster();
   let h='<div class="pane"><div class="actions">'+button("Add staff member",'data-cm-action="invite"',"primary")+button("Add CCM name",'data-cm-action="rosteradd"')+button("Refresh",'data-cm-action="staffreload"')+'</div></div>';
-  h+='<div class="kpis">'+kpi("Staff members",staffDir.length,staffDir.filter(s=>s.enabled).length+" enabled")+kpi("Pending setup",staffDir.filter(s=>s.enabled&&s.invite_status==="pending").length,"Awaiting password setup")+kpi("Revoked access",staffDir.filter(s=>!s.enabled).length,"Disabled accounts")+kpi("CCM names",nameRoster.length,nameRoster.filter(n=>n.user_id).length+" linked to a login")+'</div>';
+  h+='<div class="kpis">'+kpi("Staff members",staffDir.length,staffDir.filter(s=>s.enabled).length+" enabled")+kpi("Pending setup",staffDir.filter(s=>s.enabled&&["temporary","pending"].includes(s.invite_status)).length,"Awaiting password setup")+kpi("Revoked access",staffDir.filter(s=>!s.enabled).length,"Disabled accounts")+kpi("CCM names",nameRoster.length,nameRoster.filter(n=>n.user_id).length+" linked to a login")+'</div>';
   h+=rosterPanel();
   if(staffBusy&&!staffDir.length)return h+'<div class="pane">Loading staff directory…</div>';
   if(staffError)return h+'<div class="note warning"><strong>Staff directory could not be loaded.</strong><p>'+esc(staffError)+'</p></div><button data-cm-action="staffreload">Retry</button>';
   if(!staffDir.length)return h+'<div class="pane">No staff members yet. Invite the first team member.</div>';
   return h+table(["Name","Email","Role","Status",""],staffDir.map(s=>{
-   const status=s.enabled?(s.invite_status==="pending"?'<span class="badge amber">Setup pending</span>':'<span class="badge green">Active</span>'):'<span class="badge gray">Revoked</span>';
+   const status=s.enabled?(s.invite_status==="temporary"?'<span class="badge amber">Password change required</span>':s.invite_status==="pending"?'<span class="badge amber">Setup pending</span>':'<span class="badge green">Active</span>'):'<span class="badge gray">Revoked</span>';
    const actions=s.enabled
     ?button("Change role",'data-cm-staffrole="'+s.user_id+'"',"small")+(s.invite_status==="pending"?button("New setup link",'data-cm-staffresend="'+esc(s.email||"")+'"',"small"):"")+(s.user_id!==currentUserId()?button("Revoke",'data-cm-staffrevoke="'+s.user_id+'"',"small"):"")
     :button("Reinstate",'data-cm-staffreinstate="'+s.user_id+'"',"small");
@@ -327,14 +327,16 @@ export function createCreatorMaster({render:hostRender,head,button,kpi,table,toa
   try{const data=await staffAdmin(payload);displaySetup(data,payload.email);await loadStaffDir()}finally{if(b)b.disabled=false}
  }
  function inviteForm(){
-  openForm("Add staff member",'<p style="grid-column:1/-1;margin:0" data-invite-help role="status">Create a private link for the staff member to set their password. No email will be sent.</p>'+label("Email *",input("email","","email","required"))+label("Display name",input("display_name","","text"))+label("Role",select("role",["ccm","management","admin"],"ccm")),async d=>{
-   const email=d.email.trim(),help=document.querySelector('#cm-form [data-invite-help]');
-   if(/^test@gmail\.com$/i.test(email)||/@(?:example\.(?:com|net|org)|[^@]+\.(?:invalid|test))$/i.test(email)){
-    help.textContent='This test address cannot receive staff invitations. Enter a real email address you control.';
-    document.querySelector('#cm-form [name=email]').focus();return;
-   }
-   try{await issueSetup({action:'create_link',email,display_name:d.display_name.trim(),role:d.role})}catch(e){help.textContent=e.message||'Could not create link.'}
+  openForm('Add staff member',label('Full name *',input('display_name','','text','required maxlength="80"'))+label('Email *',input('email','','email','required maxlength="254"'))+label('Role',select('role',['ccm','management','admin'],'ccm'))+label('Temporary password *','<input type="password" name="password" required minlength="12" maxlength="128" autocomplete="new-password">')+'<div style="grid-column:1/-1"><p>Use 12–128 characters with uppercase, lowercase, a number and a symbol. Avoid the email name. Share the temporary password privately. The user must change it before entering the Hub.</p><p role="alert" id="add-staff-status"></p></div>',async d=>{
+   const form=document.querySelector('#cm-form'),help=form.querySelector('#add-staff-status'),submit=document.querySelector('button[form="cm-form"]');
+   if(submit.disabled)return;submit.disabled=true;help.textContent='Creating account…';
+   try{
+    await staffAdmin({action:'add_staff',email:d.email.trim(),display_name:d.display_name.trim(),role:d.role,password:d.password});
+    form.reset();if(form.isConnected)showModal('Staff member added','<p><strong>'+esc(d.display_name.trim())+'</strong> can sign in with '+esc(d.email.trim())+' and the temporary password. No email was sent.</p><p>Share the Hub sign-in instructions separately from the password. In the unpublished sandbox, staff need their own access to the preview.</p>',button('Done','data-act="close"','primary'));
+    await loadStaffDir();
+   }catch(e){help.textContent=e.message||'Staff member could not be added.'}finally{submit.disabled=false}
   });
+  const field=document.querySelector('#cm-form [name=password]');field.closest('dialog')?.addEventListener('close',()=>{field.value=''}, {once:true});
  }
  function staffRoleForm(userId){
   const s=staffDir.find(x=>x.user_id===userId);if(!s)return;
@@ -665,7 +667,7 @@ export function createCreatorMaster({render:hostRender,head,button,kpi,table,toa
   e.preventDefault();
   const d=new FormData(e.target),err=e.target.querySelector("[data-gate-error]");
   err.textContent="Signing in…";
-  login(d.get("email"),d.get("password")).then(async()=>{await refreshData();render()}).catch(ex=>{err.textContent=ex.message});
+  login(d.get("email"),d.get("password")).then(async result=>{if(result==="change-password"){invite={status:"ready",temporary:true};render();return}await refreshData();render()}).catch(ex=>{err.textContent=ex.message});
  });
  document.addEventListener("click",e=>{
   const demo=e.target.closest("[data-gate-demo]");
