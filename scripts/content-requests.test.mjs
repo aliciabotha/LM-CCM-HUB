@@ -28,7 +28,7 @@ for(const role of ['admin','ccm']){
  can=false;modal.close();api.newTicketForm({template_id:'T'});assert.equal(modal.open,false);
  const view=Function('liveTicketing','signedIn','currentRole','hubLevel','esc','head','btn','kpi','table','ticketJump','ticketReady',app.slice(app.indexOf('function canCreateContent('),app.indexOf('function filterContentRequests('))+';return hubContent')(api,()=>true,()=>role,()=>can?2:1,String,(a,b,c)=>a+c,(a,b)=>a+b,()=>'',(h,r)=>r.join(''),r=>r.title,()=> 'Load error');
  assert.match(view(),/No content requests yet/);assert.doesNotMatch(view(),/New content request/);can=true;
- assert.match(view('A'),/data-for-creator="A"/);s.error='offline';assert.equal(view(),'Load error');s.error=null;
+ assert.match(view('A'),/data-for-creator="A"/);s.error='offline';assert.match(view(),/Load error/);assert.doesNotMatch(view(),/No content requests yet/);s.error=null;
  s.tickets=['A','B'].map(id=>({creator_id:id,template_id:'T',title:'Brief-'+id,status:'New',priority:'Normal'}));
  assert.match(view(),/Brief-B/);assert.match(view('A'),/Brief-A/);assert.doesNotMatch(view('A'),/Brief-B/);
  console.log(role+' request form, payload, validation, permissions and creator scope passed');
