@@ -16,7 +16,7 @@ const accountStatusLabels={unverified:"Unverified",active:"Active",restricted:"R
 const mappingKey=v=>String(v||"").toLowerCase().replace(/@/g," ").replace(/[^a-z0-9]+/g," ").trim();
 const mappingActionValue=(...parts)=>parts.map(v=>encodeURIComponent(String(v??""))).join("|");
 const parseMappingAction=value=>value.split("|").map(v=>decodeURIComponent(v));
-export function createCreatorMaster({render:hostRender,head,button,kpi,table,toast,showModal,modal,label,input,area,select,btn}){
+export function createCreatorMaster({contentPanel=()=>'',render:hostRender,head,button,kpi,table,toast,showModal,modal,label,input,area,select,btn}){
  let booted=false,mode=null,staff=[],creators=[],memberships=[],accounts=[],audit=[],directoryError="",loading=false,refreshing=false;
  let iwAccounts=[],iwAccountsError="";
  let tab="Creators",creatorFilter={q:"",status:"",archive:"active"},mappingFilter={q:"",platform:"",status:"",queue:"suggested"},selected=new Set(),confirmState=null,results=null,expandedCreator=null,histAccountId=null;
@@ -143,6 +143,7 @@ export function createCreatorMaster({render:hostRender,head,button,kpi,table,toa
   let h=mainProfileHeader(c,button("Back to creators",'data-cm-action="back"'));
   h='<div class="creator360"><style>.creator360{min-width:0;max-width:100%;container-type:inline-size}.creator360 :is(.panel,.split>*,.header>*,.inline>*,.kpis>*){min-width:0;max-width:100%}.creator360 .split{grid-template-columns:repeat(2,minmax(0,1fr))}.creator360 .header{flex-wrap:wrap}.creator360 .header p,.creator360 .audit-detail{overflow-wrap:anywhere;white-space:normal}.creator360 .tablewrap{max-width:100%;overflow:auto}.creator360 .panel{margin-bottom:14px}.creator360 .admin360>summary{cursor:pointer;padding:12px 0;font-weight:650}.creator360 .admin360{margin-block:10px;border-top:1px solid #8295ab44}.creator360 .actions{flex-wrap:wrap}@container(max-width:900px){.creator360 .split{grid-template-columns:minmax(0,1fr)}.creator360 .kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}</style>'+h;
   h+=profileCalendar(c);
+  h+=contentPanel(id);
   h+=ppvMonthly(id);
   h+=revenuePanel(id);
   h+='<div class="kpis">'+kpi("Infloww accounts",iws.length,iws.filter(a=>!a.archived_at).length+" active · "+iws.filter(a=>a.archived_at).length+" archived")+kpi("Social accounts",acs.length,acs.filter(a=>a.mapping_role==="primary").length+" primary · "+acs.filter(a=>a.mapping_role==="secondary").length+" secondary")+kpi("Assigned CCMs",ccmsActive.length,currentNamedCcm(id)?currentNamedCcm(id)+(rosterLinked(creator(id).ccm_name_id)?" · linked":" · awaiting login"):primaryPrimary+" primary")+'</div>';
