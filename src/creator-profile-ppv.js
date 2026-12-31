@@ -7,7 +7,7 @@
 import * as t from './supabase-historical.js';
 
 const esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const int=v=>{const n=Number(v);return Number.isFinite(n)?n.toLocaleString('en-US'):'—'};
+const int=v=>{if(v===null||v===undefined||v==='')return '—';const n=Number(v);return Number.isFinite(n)?n.toLocaleString('en-US'):'—'};
 function money(v){const n=Number(v);return Number.isFinite(n)?(n/100).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}):'—'}
 function moneyMaybe(v){return v===null||v===undefined||v===''?'—':money(v)}
 const PRO_NOTE='Waiting for PRO';
@@ -16,7 +16,7 @@ function sleep(ms){return new Promise(r=>setTimeout(r,ms))}
 
 export function createCreatorProfilePpv({render,toast,showModal,openForm,label,input,area,btn}){
  const state={
-  creatorId:null,accounts:[],
+  creatorId:null,accounts:[],generation:0,
   scripts:null,scriptsState:'idle',scriptsError:null,
   ppvMonths:[],ppvState:'idle',ppvError:null,ppvLoadingMonth:null,ppvComplete:false,
   tech:null,techState:'idle',techError:null,
@@ -37,8 +37,9 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
   const now=new Date();
   for(let i=1;i<=MONTHS_BACK;i++){
    const d=new Date(Date.UTC(now.getUTCFullYear(),now.getUTCMonth()-i,1));
-   const startMs=Date.UTC(d.getUTCFullYear(),d.getUTCMonth(),1);
+   const startMs=Math.max(Date.UTC(d.getUTCFullYear(),d.getUTCMonth(),1),Date.UTC(now.getUTCFullYear(),now.getUTCMonth(),now.getUTCDate())-366*86400000);
    const endMs=Date.UTC(d.getUTCFullYear(),d.getUTCMonth()+1,1)-1;
+   if(startMs>=endMs)continue;
    out.push({key:d.getUTCFullYear()+'-'+String(d.getUTCMonth()+1).padStart(2,'0'),
     label:d.toLocaleDateString('en-GB',{month:'long',year:'numeric',timeZone:'UTC'}),
     startMs,endMs});
@@ -47,94 +48,67 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
  }
 
  // ---------- paged fetch with retry (same contract as the PPV page) ----------
- function paceMs(){return Math.max(0,Number(globalThis.CCM_CPP_PACE_MS)||160)}
- async function paged(call,maxPages){
-  const out=[];const seen=new Set();let cursor=null,pages=0,complete=true,note=null;
-  while(pages<maxPages){
-   let body=null,attempts=0,lastErr=null;
-   while(attempts<=2){
-    try{await sleep(attempts===0?(cursor?paceMs():0):1500*attempts);body=await call(cursor);lastErr=null;break}
-    catch(err){
-     lastErr=err;
-     const msg=String(err&&err.message||'');
-     if(!((err&&err.kind==='rate_limited')||(err&&err.kind==='unavailable')||/rate limit|temporarily unavailable/i.test(msg)))break;
-     attempts++;
-    }
-   }
-   if(lastErr)throw lastErr;
-   if(!body||typeof body!=='object')throw new Error('The provider response could not be read.');
-   const rows=Array.isArray(body.rows)?body.rows:[];
-   for(const r of rows){
-    const ref=String(r.transactionId||r.automatedMessageId||r.priorityMassMessageId||'');
-    if(ref){if(seen.has(ref))continue;seen.add(ref)}
-    out.push(r);
-   }
-   pages++;
-   if(body.pagination_state==='indeterminate'||body.has_more!==true){
-    if(body.pagination_state==='indeterminate'){complete=false;note=body.pagination_reason||'Pagination could not be verified; results may be partial.'}
-    else if(body.errors&&body.errors.length){note=body.errors.length+' record(s) were refused by the provider.'}
-    break;
-   }
-   if(typeof body.next_cursor!=='string'||!body.next_cursor){complete=false;note='More pages were reported without a cursor to continue.';break}
-   cursor=body.next_cursor;
+ function paceMs(){return globalThis.CCM_CPP_PACE_MS===0?0:Math.max(250,Number(globalThis.CCM_CPP_PACE_MS)||350)}
+ let nextRequest=0;
+ async function request(call,generation){
+  for(let attempt=0;attempt<3;attempt++){
+   if(state.generation!==generation)throw Error('Profile changed.');
+   const at=Math.max(nextRequest,Date.now());nextRequest=at+paceMs();await sleep(Math.max(0,at-Date.now())+(attempt?1200*attempt:0));
+   if(state.generation!==generation)throw Error('Profile changed.');
+   try{return await call()}catch(err){if(attempt===2||!(/rate limit|temporarily unavailable/i.test(String(err?.message||''))||['rate_limited','unavailable'].includes(err?.kind)))throw err;}
   }
-  if(pages>=maxPages&&out.length){complete=false;note='Page guard reached; results may be partial.'}
+ }
+ async function paged(call,maxPages,generation=state.generation){
+  const out=[],seen=new Set(),cursors=new Set();let cursor=null,pages=0,complete=false,note=null;
+  while(pages<maxPages){
+   let body;try{body=await request(()=>call(cursor),generation)}catch(err){if(!pages)throw err;note=err.message;break}
+   if(!body||!Array.isArray(body.rows)){note='The provider response did not contain a row list.';break}
+   for(const r of body.rows){const ref=String(r.transactionId||r.automatedMessageId||r.priorityMassMessageId||r.id||'');if(ref){if(seen.has(ref))continue;seen.add(ref)}out.push(r)}
+   pages++;
+   if(body.pagination_state==='indeterminate'||typeof body.has_more!=='boolean'){note='Pagination could not be verified; results may be partial.';break;}
+   if(body.errors?.length){note=body.errors.length+' records refused by provider.';break;}
+   if(body.has_more===false){complete=true;break}
+   if(typeof body.next_cursor!=='string'||!body.next_cursor.trim()||cursors.has(body.next_cursor)){note='Missing or repeated continuation cursor.';break}
+   cursor=body.next_cursor;cursors.add(cursor);
+  }
+  if(!complete&&!note)note='Page guard reached; results may be partial.';
   return {rows:out,complete,note};
  }
 
  // ---------- Scripts: snapshot-first, live fallback ----------
  async function loadScripts(){
-  state.scriptsState='loading';state.scriptsError=null;renderScriptsBody();
-  const accounts=state.accounts;
-  try{
-   // 1. today's snapshots per linked account
-   const lists=[],stats=[];
-   for(const acc of accounts){
-    const cid=String(acc.external_account_id);
-    const [l,s]=await Promise.all([
-     t.ppvScriptsSnapshots('lists',cid,null),
-     t.ppvScriptsSnapshots('stats',cid,null),
-    ]);
-    if(l&&Array.isArray(l.rows))for(const r of l.rows)lists.push({...r,__account:acc});
-    if(s&&Array.isArray(s.rows))for(const r of s.rows)stats.push({...r,__account:acc});
-   }
-   if(lists.length){
-    state.scripts={groups:groupsFrom(lists,stats),source:'snapshot'};
-    state.scriptsState='ok';renderScriptsBody();return;
-   }
-   // 2. live per-account fallback
-   const groups=new Map();
-   for(const acc of accounts){
-    const cid=String(acc.external_account_id);
-    const tags=await paged(c=>t.ppvScriptsTags(cid,100,c),5);
+  const generation=state.generation,accounts=state.accounts;const groups=[],issues=[];const liveCache=new Map();let source='snapshot';
+  state.scriptsState='loading';state.scriptsError=null;state.scripts={groups,source};renderScriptsBody();
+  const active=()=>state.generation===generation;
+  const update=()=>{if(active()){state.scripts={groups,source};state.scriptsError=issues.length?issues.length+' incomplete request(s). '+issues[0]:null;renderScriptsBody()}};
+  for(const acc of accounts){
+   if(!active())return;
+   const cid=String(acc.external_account_id),accountName=acc.source_name||acc.account_type||'Linked account';
+   try{
+    let l=null,s=null;
+    try{[l,s]=await Promise.all([request(()=>t.ppvScriptsSnapshots('lists',cid,null),generation),request(()=>t.ppvScriptsSnapshots('stats',cid,null),generation)])}catch(err){issues.push(accountName+' snapshot: '+err.message)}
+    if(!active())return;
+    const lists=(l?.rows||[]).filter(row=>row.filter_type==='TAG'&&row.complete!==false),stats=s?.rows||[];
+    const hasMetrics=stats.some(row=>['send_count','pay_used_count','purchase_count','revenue_cents'].some(k=>row[k]!=null));
+    const statsFor=(kind,id)=>stats.some(row=>row.kind===kind&&String(row.ref_id)===String(id)&&['send_count','pay_used_count','purchase_count','revenue_cents'].some(k=>row[k]!=null));
+    const completeSnapshot=lists.length&&hasMetrics&&lists.every(row=>statsFor('tag',row.filter_id)&&(row.items||[]).every(item=>statsFor('script',item.id)));
+    if(completeSnapshot){for(const g of groupsFrom(lists,stats)){g.accountName=accountName;groups.push(g)}update();continue}
+    source=groups.length?'mixed':'live';
+    const tags=await paged(c=>t.ppvScriptsTags(cid,100,c),5,generation);
+    if(!active())return;if(!tags.complete)issues.push(accountName+' tags: '+tags.note);
     for(const tag of tags.rows){
-     const tagId=String(tag.id);
-     const g=groups.get(tagId)||{id:tagId,name:tag.tagName||tag.name||('Tag '+tagId),description:tag.description||tag.tagDescription||'',scripts:new Map(),totals:null,spentSeen:false};
-     const list=await paged(c=>t.ppvScriptsList(cid,'TAG',tagId,100,c),3);
-     for(const s of list.rows){
-      const sid=String(s.id);
-      if(!g.scripts.has(sid))g.scripts.set(sid,{id:sid,name:s.name||('Script '+sid),stats:null,spent:null});
-     }
-     const st=await t.ppvScriptsStats(cid,'tag',tagId).catch(()=>null);
-     const d=st&&st.data?st.data:{};
-     g.totals={send_count:d.sendCount,pay_used_count:d.payUsedCount,purchase_count:d.purchaseCount,revenue_cents:d.revenueAmount};
-     if(d.spentAmount!==undefined||d.spent!==undefined){g.spentSeen=true;g.totals.spent_cents=d.spentAmount!==undefined?d.spentAmount:d.spent}
-     for(const sid of g.scripts.keys()){
-      const ss=await t.ppvScriptsStats(cid,'script',sid).catch(()=>null);
-      const sd=ss&&ss.data?ss.data:{};
-      const row=g.scripts.get(sid);
-      row.stats={send_count:sd.sendCount,pay_used_count:sd.payUsedCount,purchase_count:sd.purchaseCount,revenue_cents:sd.revenueAmount};
-      if(sd.spentAmount!==undefined||sd.spent!==undefined){g.spentSeen=true;row.spent=sd.spentAmount!==undefined?sd.spentAmount:sd.spent}
-     }
-     groups.set(tagId,g);
+     if(!active())return;const tagId=String(tag.id),g={id:tagId,name:tag.tagName||tag.name||('Tag '+tagId),accountName,description:tag.description||tag.tagDescription||'',scripts:new Map(),totals:null,spentSeen:false};
+     groups.push(g);update();
+     try{const list=await paged(c=>t.ppvScriptsList(cid,'TAG',tagId,100,c),3,generation);if(!list.complete)issues.push(accountName+' scripts: '+list.note);for(const item of list.rows){const sid=String(item.id);if(!g.scripts.has(sid))g.scripts.set(sid,{id:sid,name:item.name||('Script '+sid),stats:null,spent:null})}}catch(err){issues.push(accountName+' list: '+err.message)}
+     const metrics=d=>({send_count:d.sendCount,pay_used_count:d.payUsedCount,purchase_count:d.purchaseCount,revenue_cents:d.revenueAmount,spent_cents:d.spentAmount??d.spent});
+     try{const st=await request(()=>t.ppvScriptsStats(cid,'tag',tagId),generation);if(!st?.data)throw Error('Statistics unavailable');g.totals=metrics(st.data);g.spentSeen=g.totals.spent_cents!=null}catch(err){issues.push(accountName+' tag metrics: '+err.message)}
+     update();
+     for(const [sid,row] of g.scripts){if(!active())return;try{const key=cid+'|'+sid;let ss=liveCache.get(key);if(!ss){ss=await request(()=>t.ppvScriptsStats(cid,'script',sid),generation);if(!ss?.data)throw Error('Statistics unavailable');liveCache.set(key,ss)}row.stats=metrics(ss.data);row.spent=row.stats.spent_cents;if(row.spent!=null)g.spentSeen=true}catch(err){issues.push(accountName+' script metrics: '+err.message)}}
+     update();
     }
-   }
-   state.scripts={groups:[...groups.values()],source:groups.size?'live':'empty'};
-   state.scriptsState=groups.size?'ok':'empty';
-  }catch(err){
-   state.scriptsState='error';state.scriptsError=err.message||'Scripts data could not be loaded.';
+   }catch(err){if(!active())return;issues.push(accountName+': '+err.message);update()}
   }
-  renderScriptsBody();
+  if(!active())return;state.scriptsState=groups.length?'ok':issues.length?'error':'empty';update();
  }
  function statCell(v,kind){return kind==='money'?moneyMaybe(v):int(v)}
  function groupsFrom(lists,stats){
@@ -163,13 +137,13 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
  }
  function renderScriptsBody(){
   const node=bodySel();if(!node)return;
-  if(state.scriptsState==='loading'){node.innerHTML='<p class="muted">Loading scripts by tag…</p>';return}
+  if(state.scriptsState==='loading'&&!state.scripts?.groups.length){node.innerHTML='<p class="muted">Loading scripts by tag…</p>';return}
   if(state.scriptsState==='error'){node.innerHTML='<div class="note warning"><strong>Scripts could not be loaded.</strong><p>'+esc(state.scriptsError)+'</p></div>'+btn('Retry','data-cpp-retry-scripts="1"','small');return}
-  if(state.scriptsState!=='ok'||!state.scripts||!state.scripts.groups.length){node.innerHTML='<p class="muted">No scripts found for this creator yet. Data appears here after the first Scripts snapshot (nightly at 00:00 UK) or the first live read.</p>';return}
+  if(!state.scripts||!state.scripts.groups.length){node.innerHTML='<p class="muted">No scripts found for this creator yet. Data appears here after the first Scripts snapshot (nightly at 00:00 UK) or the first live read.</p>';return}
   const spentAvailable=state.scripts.groups.some(g=>g.spentSeen);
-  node.innerHTML=state.scripts.groups.map(g=>{
+  node.innerHTML=(state.scriptsState==='loading'?'<p class="muted">Loading remaining script metrics…</p>':'')+(state.scriptsError?'<div class="note warning"><strong>Partial script data — unavailable metrics are not zero.</strong><p>'+esc(state.scriptsError)+'</p></div>'+(state.scriptsState!=='loading'?btn('Retry','data-cpp-retry-scripts="1"','small'):''):'')+state.scripts.groups.map(g=>{
    const t=g.totals||{};
-   let h='<h3 style="margin-top:14px">'+esc(g.name)+'</h3><p class="muted">'+esc(g.description||'No description provided')+'</p>';
+   let h='<h3 style="margin-top:14px">'+esc(g.name)+(g.accountName?' · '+esc(g.accountName):'')+'</h3><p class="muted">'+esc(g.description||'No description provided')+'</p>';
    h+='<div class="kpis">'+kpiCard('Sends',statCell(t.send_count))+kpiCard('Paid sends',statCell(t.pay_used_count))+kpiCard('Purchases',statCell(t.purchase_count))+kpiCard('Revenue',statCell(t.revenue_cents,'money'))+(spentAvailable?kpiCard('Spent',statCell(t.spent_cents,'money')):'')+'</div>';
    const rows=[...g.scripts.values()].map(s=>{
     const st=s.stats||{};
@@ -177,41 +151,32 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
    });
    h+=table(['Script','Sends','Paid sends','Purchases','Revenue'].concat(spentAvailable?['Spent']:[]),rows);
    return h;
-  }).join('')+'<p class="muted" style="margin-top:8px">Source: '+(state.scripts.source==='snapshot'?'latest daily snapshot':'live Infloww read')+'. A reserved “PPV Tech” panel sits below.</p>';
+  }).join('')+'<p class="muted" style="margin-top:8px">Source: '+(state.scripts.source==='snapshot'?'latest daily snapshot':state.scripts.source==='mixed'?'snapshot and live Infloww reads':'live Infloww read')+'. A reserved “PPV Tech” panel sits below.</p>';
  }
 
  // ---------- PPV: monthly progressive loads ----------
  async function loadPpv(){
+  const generation=state.generation,accounts=state.accounts,issues=[],unavailable=new Set();
   state.ppvState='loading';state.ppvError=null;state.ppvMonths=[];state.ppvComplete=false;renderPpvBody();
-  const accounts=state.accounts;
-  const myCreator=state.creatorId;
-  const wins=monthWindows();
-  try{
-   for(let i=wins.length-1;i>=0;i--){
-    if(state.creatorId!==myCreator)return; // profile switched mid-load
-    const w=wins[i];
-    state.ppvLoadingMonth=w.label;
-    const rows=[];
-    for(const acc of accounts){
-     const pid=String(acc.external_account_id);
-     const tx=await paged(c=>t.ppvTransactions(pid,w.startMs,w.endMs,100,c),MAX_PAGES_TX);
-     for(const r of tx.rows)if(String(r.type||'').toLowerCase()==='messages')rows.push({...r,__kind:'unlock',__account:acc,__month:w});
-     for(const [mode,kind] of [[t.ppvTriggered,'triggered'],[t.ppvPriorityMass,'mass']]){
-      const res=await paged(c=>mode(pid,w.startMs,w.endMs,100,c,null),MAX_PAGES_MASS);
-      for(const r of res.rows)rows.push({...r,__kind:'mass',__sub:kind,__account:acc,__month:w});
-     }
+  const active=()=>state.generation===generation;
+  for(const w of monthWindows().reverse()){
+   if(!active())return;state.ppvLoadingMonth=w.label;const rows=[];const month={win:w,rows,loadedAt:new Date().toISOString()};state.ppvMonths.push(month);renderPpvBody();
+   for(const acc of accounts){
+    if(!active())return;const pid=String(acc.external_account_id);
+    for(const [method,kind] of [[t.ppvTransactions,'unlock'],[t.ppvTriggered,'triggered'],[t.ppvPriorityMass,'mass']]){
+     if(!active())return;const key=pid+'|'+kind;if(unavailable.has(key)){issues.push(w.label+' '+kind+': endpoint previously refused');continue}
+     try{
+      const res=await paged(c=>method(pid,w.startMs,w.endMs,100,c,null),kind==='unlock'?MAX_PAGES_TX:MAX_PAGES_MASS,generation);
+      if(!active())return;
+      for(const r of res.rows){if(kind==='unlock'&&String(r.type||'').toLowerCase()!=='messages')continue;rows.push({...r,__kind:kind==='unlock'?'unlock':'mass',__sub:kind,__account:acc,__month:w})}
+      if(!res.complete)issues.push(w.label+' '+kind+': '+res.note);
+     }catch(err){if(!active())return;issues.push(w.label+' '+kind+': '+err.message);if(/rejected the request parameters|refused this creator|permission/i.test(err.message))unavailable.add(key)}
+     if(active())renderPpvBody();
     }
-    state.ppvMonths.push({win:w,rows,loadedAt:new Date().toISOString()});
-    renderPpvBody();
    }
-   state.ppvComplete=true;state.ppvLoadingMonth=null;
-   if(state.ppvMonths.every(m=>!m.rows.length))state.ppvState='empty';else state.ppvState='ok';
-  }catch(err){
-   state.ppvState=state.ppvMonths.some(m=>m.rows.length)?'ok':'error';
-   state.ppvError=err.message||'PPV data could not be loaded.';
   }
-  state.ppvLoadingMonth=null;
-  renderPpvBody();
+  if(!active())return;state.ppvComplete=issues.length===0;state.ppvLoadingMonth=null;state.ppvError=issues.length?issues.length+' incomplete endpoint/month request(s). '+issues[0]:null;
+  state.ppvState=state.ppvMonths.some(m=>m.rows.length)?'ok':issues.length?'error':'empty';renderPpvBody();
  }
  function ppvAllRows(){return state.ppvMonths.flatMap(m=>m.rows.map(r=>({...r,__monthKey:m.win.key,__monthLabel:m.win.label})))}
  function hasMedia(r){for(const k of ['mediaCount','media_count','numberOfMedia','mediaFiles','media']){const v=r[k];if(v===true||Number(v)>0||(Array.isArray(v)&&v.length))return true}return false}
@@ -252,13 +217,13 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
   const unlocks=rows.filter(r=>r.__kind==='unlock');
   const mass=rows.filter(r=>r.__kind==='mass');
   let revenue=0,revMissing=0,purchases=unlocks.length,sent=0,messages=mass.length;
-  for(const r of unlocks){const amt=Number(r.amount);if(Number.isFinite(amt))revenue+=amt;else revMissing++}
+  for(const r of unlocks){const amt=Number(r.amount);if(r.amount!=null&&r.amount!==''&&Number.isFinite(amt))revenue+=amt;else revMissing++}
   for(const r of mass)sent+=Number(r.numberOfTimesSent)||0;
   return {count:rows.length,revenue,revMissing,purchases,sent,messages};
  }
  function renderPpvBody(){
   const node=ppvBody();if(!node)return;
-  if(state.ppvState==='loading'&&!state.ppvMonths.length){
+  if(state.ppvState==='loading'&&!state.ppvMonths.some(m=>m.rows.length)){
    node.innerHTML='<p class="muted">Loading PPV data for the last 12 months'+(state.ppvLoadingMonth?' — '+esc(state.ppvLoadingMonth):'')+'…</p>';return}
   const monthBar='<div class="filters">'+
    '<label>Month<select data-cpp-month>'+monthOptions().join('')+'</select></label>'+
@@ -269,12 +234,12 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
    '<label>From<input type="date" data-cpp-from value="'+esc(state.from)+'"></label>'+
    '<label>To<input type="date" data-cpp-to value="'+esc(state.to)+'"></label>'+
    '</div>';
-  if(state.ppvState==='error'&&!state.ppvMonths.length){
+  if(state.ppvState==='error'&&!state.ppvMonths.some(m=>m.rows.length)){
    node.innerHTML='<div class="note warning"><strong>PPV data could not be loaded.</strong><p>'+esc(state.ppvError||'')+'</p></div>'+btn('Retry','data-cpp-retry-ppv="1"','small');return}
   const k=ppvKpis();
   let h=monthBar;
-  if(state.ppvLoadingMonth)h+='<p class="muted">Loading '+esc(state.ppvLoadingMonth)+'…</p>';
-  if(state.ppvError&&state.ppvMonths.length)h+='<div class="note warning"><strong>Some months failed to load.</strong><p>'+esc(state.ppvError)+'</p></div>'+btn('Retry remaining','data-cpp-retry-ppv="1"','small');
+  if(state.ppvLoadingMonth)h+='<p class="muted">Loading '+esc(state.ppvLoadingMonth)+' ('+state.ppvMonths.length+'/12 months) — totals are provisional.</p>';
+  if(state.ppvError&&state.ppvMonths.length)h+='<div class="note warning"><strong>Partial PPV coverage — totals reflect retrieved records only.</strong><p>'+esc(state.ppvError)+'</p></div>'+btn('Retry PPV','data-cpp-retry-ppv="1"','small');
   h+='<div class="kpis">'
    +kpiCard('Revenue (unlock events)',money(k.revenue),k.revMissing?'+'+k.revMissing+' without amount':'from transactions · type=messages','◈')
    +kpiCard('Purchases',int(k.purchases),'unlock events in range','◈')
@@ -369,7 +334,7 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
  // re-renders the whole profile) without refetching anything.
  function renderAll(){renderScriptsBody();renderTechBody();renderPpvBody()}
  function resetFor(creatorId){
-  state.creatorId=creatorId;state.accounts=[];
+  state.generation++;state.creatorId=creatorId;state.accounts=[];
   state.scripts=null;state.scriptsState='idle';state.scriptsError=null;
   state.ppvMonths=[];state.ppvState='idle';state.ppvError=null;state.ppvLoadingMonth=null;state.ppvComplete=false;
   state.month='all';state.search='';state.employee='';state.purchase='';state.priceMin='';state.priceMax='';state.from='';state.to='';
@@ -379,9 +344,9 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
  // ---------- delegated events ----------
  document.addEventListener('click',e=>{
   const retryS=e.target.closest('[data-cpp-retry-scripts]');
-  if(retryS){state.scriptsState='idle';loadScripts();return}
+  if(retryS){if(state.scriptsState!=='loading')loadScripts();return}
   const retryP=e.target.closest('[data-cpp-retry-ppv]');
-  if(retryP){state.ppvState='idle';loadPpv();return}
+  if(retryP){if(state.ppvState!=='loading')loadPpv();return}
   const retryT=e.target.closest('[data-cpp-retry-tech]');
   if(retryT){state.techState='idle';loadTech();return}
   if(e.target.closest('[data-cpp-tech-edit]')){techEditForm();return}
