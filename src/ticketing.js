@@ -1,6 +1,6 @@
 import {profileCalendar} from './model-calendar-live.js';
 import {revenuePanel} from './revenue-performance.js';
-import {creatorPhoto} from './creator-photos.js';
+import {creatorPhoto,mainProfileHeader} from './creator-photos.js';
 // Live CCM ticketing on top of authenticated RPCs and RLS views.
 // Never writes ticket tables directly; department memberships are deactivated (enabled=false), never deleted.
 import * as t from './supabase-historical.js';
@@ -308,7 +308,7 @@ function notificationsView(){
 function creatorProfile(cid){
  let ts=state.tickets.filter(x=>x.creator_id===cid);
  let c=state.creators.find(x=>x.id===cid);
- let h='<div class="inline" style="align-items:center">'+creatorPhoto(cid,c?.display_name||'Creator',68)+'<div style="flex:1;min-width:0">'+head(c?(c.display_name||"Creator"):"Creator 360","Live ticket history for this creator.",btn("Back to Creators",'data-tk-back',""))+'</div></div>'+profileCalendar(c)+
+ let h=mainProfileHeader(c,btn("Back to Creators",'data-tk-back',""))+profileCalendar(c)+
   '<div class="kpis">'+kpi("Open requests",ts.filter(x=>x.status!=="Completed").length,"Portfolio")+kpi("Overdue",ts.filter(isOverdue).length,"Needs attention")+kpi("Completed",ts.filter(x=>x.status==="Completed").length,"Verified")+kpi("Recurring patterns",state.recurring.filter(r=>r.creator_id===cid).length,"Detected")+'</div>'+ticketTable(ts,"Creator ticket history");
  h+=revenuePanel(cid);
  const ppv=hooks.profilePpv;
