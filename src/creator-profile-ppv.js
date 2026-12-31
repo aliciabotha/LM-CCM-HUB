@@ -92,14 +92,14 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
     const hasMetrics=stats.some(row=>['send_count','pay_used_count','purchase_count','revenue_cents'].some(k=>row[k]!=null));
     const statsFor=(kind,id)=>stats.some(row=>row.kind===kind&&String(row.ref_id)===String(id)&&['send_count','pay_used_count','purchase_count','revenue_cents'].some(k=>row[k]!=null));
     const completeSnapshot=lists.length&&hasMetrics&&lists.every(row=>statsFor('tag',row.filter_id)&&(row.items||[]).every(item=>statsFor('script',item.id)));
-    if(completeSnapshot){for(const g of groupsFrom(lists,stats)){g.accountName=accountName;groups.push(g)}update();continue}
+    if(completeSnapshot){for(const g of groupsFrom(lists,stats)){g.accountName=accountName;g.accountId=cid;groups.push(g)}update();continue}
     source=groups.length?'mixed':'live';
     const tags=await paged(c=>t.ppvScriptsTags(cid,100,c),5,generation);
     if(!active())return;if(!tags.complete)issues.push(accountName+' tags: '+tags.note);
     for(const tag of tags.rows){
-     if(!active())return;const tagId=String(tag.id),g={id:tagId,name:tag.tagName||tag.name||('Tag '+tagId),accountName,description:tag.description||tag.tagDescription||'',scripts:new Map(),totals:null,spentSeen:false};
+     if(!active())return;const tagId=String(tag.id),g={accountId:cid,incomplete:true,id:tagId,name:tag.tagName||tag.name||('Tag '+tagId),accountName,description:tag.description||tag.tagDescription||'',scripts:new Map(),totals:null,spentSeen:false};
      groups.push(g);update();
-     try{const list=await paged(c=>t.ppvScriptsList(cid,'TAG',tagId,100,c),3,generation);if(!list.complete)issues.push(accountName+' scripts: '+list.note);for(const item of list.rows){const sid=String(item.id);if(!g.scripts.has(sid))g.scripts.set(sid,{id:sid,name:item.name||('Script '+sid),stats:null,spent:null})}}catch(err){issues.push(accountName+' list: '+err.message)}
+     try{const list=await paged(c=>t.ppvScriptsList(cid,'TAG',tagId,100,c),3,generation);g.incomplete=!list.complete;if(!list.complete)issues.push(accountName+' scripts: '+list.note);for(const item of list.rows){const sid=String(item.id);if(!g.scripts.has(sid))g.scripts.set(sid,{id:sid,name:item.name||('Script '+sid),stats:null,spent:null})}}catch(err){issues.push(accountName+' list: '+err.message)}
      const metrics=d=>({send_count:d.sendCount,pay_used_count:d.payUsedCount,purchase_count:d.purchaseCount,revenue_cents:d.revenueAmount,spent_cents:d.spentAmount??d.spent});
      try{const st=await request(()=>t.ppvScriptsStats(cid,'tag',tagId),generation);if(!st?.data)throw Error('Statistics unavailable');g.totals=metrics(st.data);g.spentSeen=g.totals.spent_cents!=null}catch(err){issues.push(accountName+' tag metrics: '+err.message)}
      update();
@@ -140,18 +140,7 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
   if(state.scriptsState==='loading'&&!state.scripts?.groups.length){node.innerHTML='<p class="muted">Loading scripts by tag…</p>';return}
   if(state.scriptsState==='error'){node.innerHTML='<div class="note warning"><strong>Scripts could not be loaded.</strong><p>'+esc(state.scriptsError)+'</p></div>'+btn('Retry','data-cpp-retry-scripts="1"','small');return}
   if(!state.scripts||!state.scripts.groups.length){node.innerHTML='<p class="muted">No scripts found for this creator yet. Data appears here after the first Scripts snapshot (nightly at 00:00 UK) or the first live read.</p>';return}
-  const spentAvailable=state.scripts.groups.some(g=>g.spentSeen);
-  node.innerHTML=(state.scriptsState==='loading'?'<p class="muted">Loading remaining script metrics…</p>':'')+(state.scriptsError?'<div class="note warning"><strong>Partial script data — unavailable metrics are not zero.</strong><p>'+esc(state.scriptsError)+'</p></div>'+(state.scriptsState!=='loading'?btn('Retry','data-cpp-retry-scripts="1"','small'):''):'')+state.scripts.groups.map(g=>{
-   const t=g.totals||{};
-   let h='<h3 style="margin-top:14px">'+esc(g.name)+(g.accountName?' · '+esc(g.accountName):'')+'</h3><p class="muted">'+esc(g.description||'No description provided')+'</p>';
-   h+='<div class="kpis">'+kpiCard('Sends',statCell(t.send_count))+kpiCard('Paid sends',statCell(t.pay_used_count))+kpiCard('Purchases',statCell(t.purchase_count))+kpiCard('Revenue',statCell(t.revenue_cents,'money'))+(spentAvailable?kpiCard('Spent',statCell(t.spent_cents,'money')):'')+'</div>';
-   const rows=[...g.scripts.values()].map(s=>{
-    const st=s.stats||{};
-    return '<tr><td><strong>'+esc(s.name)+'</strong></td><td>'+statCell(st.send_count)+'</td><td>'+statCell(st.pay_used_count)+'</td><td>'+statCell(st.purchase_count)+'</td><td>'+statCell(st.revenue_cents,'money')+'</td>'+(spentAvailable?'<td>'+statCell(s.spent,'money')+'</td>':'')+'</tr>';
-   });
-   h+=table(['Script','Sends','Paid sends','Purchases','Revenue'].concat(spentAvailable?['Spent']:[]),rows);
-   return h;
-  }).join('')+'<p class="muted" style="margin-top:8px">Source: '+(state.scripts.source==='snapshot'?'latest daily snapshot':state.scripts.source==='mixed'?'snapshot and live Infloww reads':'live Infloww read')+'. A reserved “PPV Tech” panel sits below.</p>';
+  node.innerHTML=(state.scriptsState==='loading'?'<p class="muted">Loading remaining script metrics…</p>':'')+(state.scriptsError?'<div class="note warning"><strong>Partial script data — unavailable metrics are not zero.</strong><p>'+esc(state.scriptsError)+'</p></div>'+(state.scriptsState!=='loading'?btn('Retry','data-cpp-retry-scripts="1"','small'):''):'')+compactScripts('profile-'+state.creatorId,state.scripts.groups,state.accounts)+'<p class="muted" style="margin-top:8px">Source: '+(state.scripts.source==='snapshot'?'latest daily snapshot':state.scripts.source==='mixed'?'snapshot and live Infloww reads':'live Infloww read')+'.</p>';
  }
 
  // ---------- PPV: monthly progressive loads ----------
@@ -328,7 +317,7 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
  // ---------- public surface ----------
  function panels(creatorId,accounts){
   state.creatorId=creatorId;state.accounts=(accounts||[]).filter(a=>a.external_account_id);
-  let h='<section class="panel"><h2>Scripts (by tag)</h2><p class="muted">Sends, paid sends, purchases and revenue per tag and per script. Snapshot-first: the latest daily snapshot is shown, with a live read as fallback.</p><div data-cpp-scripts-body><p class="muted">Loading scripts by tag…</p></div></section>';
+  let h='<section class="panel"><h2>Scripts (by tag)</h2><div data-cpp-scripts-body><p class="muted">Loading scripts by tag…</p></div></section>';
   h+='<section class="panel"><h2>PPV Tech</h2><div data-cpp-tech-body><p class="muted">Loading PPV Tech…</p></div></section>';
   h+='<section class="panel"><h2>PPV (paid messages · last 12 months)</h2><p class="muted">Mass and triggered paid messages plus purchase events from transactions (type = Messages). Fully searchable and filterable. Month-by-month loading keeps requests small.</p><div data-cpp-ppv-body><p class="muted">Loading PPV data…</p></div></section>';
   return h;
@@ -343,7 +332,7 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
  // re-renders the whole profile) without refetching anything.
  function renderAll(){renderScriptsBody();renderTechBody();renderPpvBody()}
  function resetFor(creatorId){
-  state.generation++;state.creatorId=creatorId;state.accounts=[];
+  scriptViews.delete('profile-'+state.creatorId);state.generation++;state.creatorId=creatorId;state.accounts=[];
   state.scripts=null;state.scriptsState='idle';state.scriptsError=null;
   state.ppvMonths=[];state.ppvState='idle';state.ppvError=null;state.ppvLoadingMonth=null;state.ppvComplete=false;state.ppvPage={mass:0,unlock:0};
   state.month='all';state.search='';state.employee='';state.purchase='';state.priceMin='';state.priceMax='';state.from='';state.to='';
@@ -383,4 +372,48 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
  function setHelpers({kpi:kk,table:tt}){kpi=kk;table=tt}
 
  return {panels,mount,resetFor,renderAll,setHelpers,state};
+}
+// Shared by profile and creator analytics. Only UI preferences survive a redraw.
+const scriptViews=new Map();
+export function scriptConversion(stats){
+ const p=stats?.purchase_count,n=stats?.pay_used_count;
+ return p!=null&&p!==''&&Number.isFinite(+p)&&Number.isFinite(+n)&&+n>0?(100*p/n).toFixed(1)+'%':'—';
+}
+export function compactScripts(scope,groups,accounts=[]){
+ const v=scriptViews.get(scope)||{q:'',account:'',sort:'revenue_cents',empty:false,open:new Set(),closed:new Set()};
+ scriptViews.set(scope,v);v.groups=groups;v.accounts=accounts;
+ const names=new Map(accounts.map(a=>[String(a.external_account_id),a.source_name||a.account_type||'Linked account']));
+ const rows=groups.map(g=>{const aid=String(g.accountId||g.accountName),kind=g.kind||'TAG';names.set(aid,g.accountName||names.get(aid));return {...g,aid,kind,key:JSON.stringify([aid,kind,g.id]),items:[...g.scripts.values()]}});
+ const query=v.q.toLowerCase().trim(),hasSpent=groups.some(g=>g.spentSeen),width=7+Number(hasSpent);
+ const subset=rows.filter(g=>!v.account||g.aid===v.account);
+ const isEmpty=g=>!g.items.length&&!g.incomplete&&!Object.values(g.totals||{}).some(x=>Number(x)>0);
+ const visible=subset.filter(g=>{g.matches=query&&!g.name.toLowerCase().includes(query);g.children=g.matches?g.items.filter(r=>r.name.toLowerCase().includes(query)):g.items;return query?!g.matches||g.children.length:v.empty||!isEmpty(g)});
+ visible.sort((a,b)=>v.sort==='name'?a.name.localeCompare(b.name,undefined,{numeric:true}):((b.totals?.[v.sort]??-1)-(a.totals?.[v.sort]??-1))||a.name.localeCompare(b.name));
+ v.visible=visible.map(g=>g.key);
+ const opt=(k,label,selected)=>'<option value="'+esc(k)+'" '+(selected===k?'selected':'')+'>'+esc(label)+'</option>';
+ const amount=x=>moneyMaybe(x)==='—'?'—':'$'+moneyMaybe(x);
+ const cells=(s={},spent)=>[int(s?.send_count),int(s?.pay_used_count),int(s?.purchase_count),scriptConversion(s),amount(s?.revenue_cents),...(hasSpent?[amount(spent)]:[])].map((x,i)=>'<td data-label="'+['Sends','Paid sends','Purchases','Conversion','Revenue','Spent'][i]+'">'+x+'</td>').join('');
+ const count=new Set(subset.flatMap(g=>g.items.map(r=>JSON.stringify([g.aid,r.id])))).size;
+ let h='<div data-sg="'+esc(scope)+'" class="sg"><style>.sg{min-width:0;white-space:normal;container-type:inline-size}.sg .sgtools{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0}.sg .sgtools :is(input,select,button){font-size:13px;min-height:32px;padding:5px 8px;max-width:100%;width:auto}.sg .sgtools label{display:flex;align-items:center;gap:4px;margin:0}.sg .sgscroll{overflow:auto;max-height: min(55vh,550px);overscroll-behavior:contain}.sg .sgscroll table{min-width:0;width:100%;border-collapse:separate;border-spacing:0;font-variant-numeric:tabular-nums}.sg .sgscroll :is(td,th){text-align:right;padding:8px 7px;font-size:13px;white-space:nowrap}.sg .sgscroll :is(td,th):first-child{text-align:left;white-space:normal;overflow-wrap:anywhere;max-width:300px}.sg .sgscroll th{position:sticky;top:0;z-index:1;background:#eef2f6;color:#39465a}.dark .sg .sgscroll th{background:#253044;color:#eef2ff}.sg .sgtoggle{border:none;background:transparent;color:inherit;padding:2px;box-shadow:none;text-align:left;overflow-wrap:anywhere;white-space:normal;font-weight:650}.sg .sgchild td,.sg .sgmeta td{background:rgba(100,130,170,.07)}.sg .sgchild td:first-child,.sg .sgmeta td:first-child{padding-left:26px;max-width:none}.sg .sgparent td:nth-child(7){font-weight:700}.sg button:focus-visible{outline:2px solid #5689ed}.sg .sgtools input[type=checkbox]{min-height:0}.sg small{font-size:11px}@container(max-width:680px){.sg .sgscroll table,.sg .sgscroll tbody{display:block}.sg .sgscroll thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}.sg .sgscroll tr{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border-bottom:1px solid #8797ac55}.sg .sgscroll td{padding:4px;text-align:left;border:0;white-space:normal;overflow-wrap:anywhere}.sg .sgscroll td:first-child{max-width:none;grid-column:1/-1}.sg .sgscroll td[data-label]:before{content:attr(data-label);display:block;font-size:11px;opacity:.75}.sg .sgscroll td:nth-child(2):empty{display:none}}</style>';
+ h+='<div class="sgtools"><strong>'+subset.filter(g=>g.kind==='TAG').length+' tags'+(subset.some(g=>g.kind==='SEQUENCE')?' · '+subset.filter(g=>g.kind==='SEQUENCE').length+' sequences':'')+' · '+count+' scripts</strong><input type="search" aria-label="Search tags or scripts" placeholder="Search tags or scripts" data-sg-field="q" value="'+esc(v.q)+'"><select aria-label="Filter script account" data-sg-field="account">'+opt('','All accounts',v.account)+[...names].map(([id,n])=>opt(id,n,v.account)).join('')+'</select><select aria-label="Sort script groups" data-sg-field="sort">'+Object.entries({revenue_cents:'Revenue ↓',purchase_count:'Purchases ↓',send_count:'Sends ↓',name:'Name A–Z'}).map(([k,n])=>opt(k,n,v.sort)).join('')+'</select><label><input type="checkbox" data-sg-field="empty" '+(v.empty?'checked':'')+'>Show empty ('+subset.filter(isEmpty).length+')</label><button type="button" data-sg-action="all">Expand all</button><button type="button" data-sg-action="none">Collapse all</button></div>';
+ if(!visible.length)return h+'<p class="muted">'+(query?'No matching tags or scripts.':subset.length?'Use Show empty to view groups without scripts.':'No groups for this account.')+'</p></div>';
+ h+='<div class="sgscroll"><table aria-label="Script performance by group"><thead><tr><th>Tag / Script</th><th>Scripts</th><th>Sends</th><th>Paid sends</th><th>Purchases</th><th title="Purchases divided by paid sends">Conversion</th><th>Revenue</th>'+(hasSpent?'<th>Spent</th>':'')+'</tr></thead><tbody>';
+ for(const [i,g] of visible.entries()){
+ const open=v.open.has(g.key)||(g.matches&&!v.closed.has(g.key));
+ h+='<tr class="sgparent"><td><button class="sgtoggle" type="button" data-sg-action="'+i+'" aria-expanded="'+!!open+'">'+(open?'▾ ':'▸ ')+esc(g.name)+'</button>'+(g.kind==='SEQUENCE'?' <small>Sequence</small>':'')+(names.size>1&&!v.account?' <small class="muted">'+esc(names.get(g.aid))+'</small>':'')+'</td><td data-label="Scripts">'+(g.incomplete?'—':g.items.length)+'</td>'+cells(g.totals,g.totals?.spent_cents)+'</tr>';
+ if(!open)continue;
+ const desc=String(g.description||'').trim();h+='<tr class="sgmeta"><td colspan="'+width+'" class="muted">'+esc(names.get(g.aid))+(desc&&desc!=='No description provided'?' · '+esc(desc):'')+(g.incomplete?' · Script list incomplete':!g.items.length?' · No scripts':g.matches?' · Matching scripts shown. Totals cover the full group.':'')+'</td></tr>';
+ for(const r of g.children)h+='<tr class="sgchild"><td>'+esc(r.name)+'</td><td></td>'+cells(r.stats,r.spent??r.stats?.spent_cents)+'</tr>';
+ }
+ return h+'</tbody></table></div></div>';
+}
+if(typeof document!=='undefined'&&document.addEventListener){
+ document.addEventListener('ccm-signedout',()=>scriptViews.clear());
+ function sgEvent(e){const el=e.target.closest?.('[data-sg-field],[data-sg-action]');if(!el)return;const root=el.closest('[data-sg]');if(!root)return;const scope=root.dataset.sg,v=scriptViews.get(scope);if(!v)return;
+ const field=el.dataset.sgField,action=el.dataset.sgAction;
+ if(field){if(e.type!==(field==='q'?'input':'change')||e.isComposing)return;v[field]=field==='empty'?el.checked:el.value;v.closed.clear()}
+ else{if(e.type!=='click')return;for(const k of (/^\d+$/.test(action)?[v.visible[+action]]:v.visible)){const open=action==='all'||(action!=='none'&&el.getAttribute('aria-expanded')!=='true');if(open){v.open.add(k);v.closed.delete(k)}else{v.open.delete(k);v.closed.add(k)}}}
+ const y=root.querySelector('.sgscroll')?.scrollTop||0,pos=el.selectionStart;const next=document.createElement('div');next.innerHTML=compactScripts(scope,v.groups,v.accounts);const box=next.firstElementChild;root.replaceWith(box);const target=box.querySelector(field?'[data-sg-field="'+field+'"]':'[data-sg-action="'+action+'"]');target?.focus({preventScroll:true});if(field==='q')target?.setSelectionRange(pos,pos);if(!field&&box.querySelector('.sgscroll'))box.querySelector('.sgscroll').scrollTop=y;
+ }
+ for(const type of ['click','input','change'])document.addEventListener(type,sgEvent);
 }
