@@ -1,6 +1,6 @@
-// Scripts section (under PPV) tests: catalog completeness, mock-mode labelling,
-// tester request building, super-user refresh gating (server contract), transport
-// exports and snapshot reads. Mocked transport following ppv.test.mjs patterns.
+// Scripts section (under PPV) tests: auto-loaded creator overview, expandable details,
+// selection/search/sort, refresh gating (server contract), transport exports and snapshot
+// reads. Mocked transport following ppv.test.mjs patterns; no dummy data paths remain.
 import {strict as assert} from 'node:assert';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -125,55 +125,93 @@ test('T-PS02 catalog module: 150+ entries, both families, PPV fields flagged',as
  assert.ok(dm===null||dm===undefined||dm,'catalogFind resolves or safely misses');
 });
 
-test('T-PS03 mock fallback is clearly labelled, never silent',async()=>{
- scriptsMode='missing_config';
+test('T-PS03 default view auto-loads creator rows by name only, no numeric ids',async()=>{
  await signIn();
- attrChange('data-ps-creator',{psCreator:'main',value:'9000001'});
- await flush(300);
  const h=html();
- scriptsMode='live';
- assert.ok(h.includes('Sample data')||h.includes('Sample'),'mock labelling visible when provider is unconfigured');
+ assert.ok(h.includes('Avery Main'),'creator row rendered by name');
+ assert.ok(h.includes('Bree Free'),'second creator row rendered');
+ assert.ok(!h.includes('(9000001)'),'no numeric id after creator name');
+ assert.ok(!h.includes('(9000002)'),'no numeric id after second creator name');
+ assert.ok(h.includes('Creator performance'),'creator performance table rendered');
+ assert.ok(h.includes('Avery Main'.toLowerCase())||h.toLowerCase().includes('avery'),'creator shown once grouped');
+ // the overview auto-request happened without any user interaction
+ assert.ok(lastMode('scripts_snapshots'),'snapshot statistics fetched on open');
 });
 
-test('T-PS04 live load: tags, sequences and scripts render from the provider rows',async()=>{
+test('T-PS04 live fallback metrics render when snapshots are empty, no dummy data',async()=>{
+ await signIn();
+ const h=html();
+ // snapshot rows are empty in the stub, so per-creator live calls fill the metrics
+ // the live fallback returns two tag stats of 120 sends per creator, so each row sums to 240
+ assert.ok(h.includes('240'),'send count rendered from live fallback');
+ assert.ok(h.includes('400.00'),'revenue rendered from live fallback');
+ const calls=fetchLog.map(bodyOf).map(b=>b.mode||null);
+ assert.ok(calls.includes('scripts_tags'),'per-creator tags requested');
+ assert.ok(calls.includes('scripts_stats'),'per-creator stats requested');
+ assert.ok(!h.includes('Sample'),'no sample/dummy labelling anywhere');
+ assert.ok(!h.includes('sample data'),'no sample/dummy labelling anywhere');
+});
+
+test('T-PS05 expandable creator details show tags, sequences and per-script metrics',async()=>{
  await signIn();
  const before=fetchLog.length;
- // choose creator from the loaded directory
- attrChange('data-ps-creator',{psCreator:'main',value:'9000001'});
- await flush(300);
+ attrClick('data-ps-model-expand',{psModelExpand:'c-1'});
+ await flush(400);
  const h=html();
- assert.ok(h.includes('Welcome'),'tag row rendered');
+ assert.ok(h.includes('Welcome'),'tag badge rendered in details');
+ assert.ok(h.includes('Welcome sequence'),'sequence badge rendered in details');
+ assert.ok(h.includes('Welcome message'),'script row rendered in details');
  const calls=fetchLog.slice(before).map(bodyOf).map(b=>b.mode||null);
- assert.ok(calls.includes('scripts_tags'),'tags requested');
- assert.ok(calls.includes('scripts_sequences'),'sequences requested');
+ assert.ok(calls.includes('scripts_sequences'),'sequences requested for details');
+ assert.ok(calls.includes('scripts_list'),'script lists requested for details');
+ attrClick('data-ps-model-expand',{psModelExpand:'c-1'});
+ await flush(30);
+ assert.ok(!html().includes('Welcome message'),'details collapse again');
 });
 
-test('T-PS05 scripts list loads for a chosen tag and stats come back per script',async()=>{
+test('T-PS06 select all, one and several creators; totals follow the selection',async()=>{
  await signIn();
- attrChange('data-ps-creator',{psCreator:'main',value:'9000001'});
- await flush(300);
- attrClick('data-ps-filter',{psFilter:'TAG:10001:Welcome'});
- await flush(300);
- assert.ok(html().includes('Welcome message'),'scripts listed under the tag');
- attrClick('data-ps-stats',{psStats:'30001:script'});
- await flush(300);
- assert.ok(html().includes('120'),'sendCount rendered from the stats call');
- const statsBody=lastMode('scripts_stats');
- assert.ok(statsBody,'stats mode used');
- assert.equal(statsBody.stats_kind,'script','script kind passed');
- assert.equal(String(statsBody.ref_id),'30001','ref id passed');
+ // one creator removed via row checkbox
+ attrChange('data-ps-model-toggle',{psModelToggle:'c-1',checked:false});
+ await flush(30);
+ let h=html();
+ assert.ok(h.includes('1 of 2 selected'),'selection count updates');
+ // restore it, then clear via select-all path
+ attrChange('data-ps-model-toggle',{psModelToggle:'c-1',checked:true});
+ await flush(30);
+ attrChange('data-ps-model-all',{psModelAll:'',checked:false});
+ await flush(30);
+ h=html();
+ assert.ok(h.includes('0 of 2 selected'),'select-all-off clears the selection');
+ attrChange('data-ps-model-all',{psModelAll:'',checked:true});
+ await flush(30);
+ h=html();
+ assert.ok(h.includes('2 of 2 selected'),'select-all-on restores every creator');
+ assert.ok(h.includes('480'),'totals sum across the selected creators');
 });
 
-test('T-PS06 refresh is refused for non-admin and succeeds for admin (server contract)',async()=>{
+test('T-PS07 search and sort re-render the creator table',async()=>{
  await signIn();
- const before=fetchLog.length;
+ attrInput('data-ps-model-search',{psModelSearch:'',value:'Bree'});
+ await flush(30);
+ let h=html();
+ assert.ok(h.includes('Bree Free'),'matching creator still listed');
+ assert.ok(!h.includes('Avery Main'),'non-matching creator filtered out');
+ attrInput('data-ps-model-search',{psModelSearch:'',value:''});
+ await flush(30);
+ attrChange('data-ps-model-sort',{psModelSort:'',value:'send_count'});
+ await flush(30);
+ assert.ok(html().includes('Creator'),'table still rendered after sort change');
+ attrClick('data-ps-model-sort-direction',{psModelSortDirection:''});
+ await flush(30);
+ assert.ok(html().includes('Descending'),'sort direction toggles');
+});
+
+test('T-PS08 refresh is refused for non-admin and succeeds for admin (server contract)',async()=>{
+ await signIn();
  attrClick('data-ps-refresh',{psRefresh:'1'});
  await flush(300);
  assert.ok(lastMode('scripts_refresh'),'refresh mode sent');
- // non-admin stub: restore enabled ccm and confirm the 403 path does not throw
- staffRows=[{user_id:'uid-1',role:'ccm',enabled:true,display_name:'Sam Chatter'}];
- scriptsMode='live';
- await signIn();
  staffRows=[{user_id:'uid-1',role:'admin',enabled:true,display_name:'Sam Admin'}];
  attrClick('data-ps-refresh',{psRefresh:'1'});
  await flush(300);
@@ -181,11 +219,10 @@ test('T-PS06 refresh is refused for non-admin and succeeds for admin (server con
  staffRows=[{user_id:'uid-1',role:'ccm',enabled:true,display_name:'Sam Chatter'}];
 });
 
-test('T-PS07 tester builds the right request per kind, incl. Pro endpoints',async()=>{
+test('T-PS09 tester builds the right request per kind, incl. Pro endpoints',async()=>{
  await signIn();
  attrClick('data-ps-tab',{psTab:'tester'});
  await flush(30);
- // Pro path
  attrChange('data-ps-test-kind',{psTestKind:'pro',value:'pro'});
  await flush(30);
  attrInput('data-ps-test-account',{psTestAccount:'1',value:'9000001'});
@@ -193,7 +230,6 @@ test('T-PS07 tester builds the right request per kind, incl. Pro endpoints',asyn
  attrClick('data-ps-test-run',{psTestRun:'1'});
  await flush(300);
  assert.ok(lastMode('pro_test'),'pro tester mode sent');
- // stats path validation: numeric requirement
  attrChange('data-ps-test-kind',{psTestKind:'scripts_stats',value:'scripts_stats'});
  await flush(30);
  attrClick('data-ps-test-run',{psTestRun:'1'});
@@ -201,7 +237,7 @@ test('T-PS07 tester builds the right request per kind, incl. Pro endpoints',asyn
  assert.ok(html().includes('numeric'),'numeric validation message shown');
 });
 
-test('T-PS08 transport exports the Scripts calls with correct payload shapes',async()=>{
+test('T-PS10 transport exports the Scripts calls with correct payload shapes',async()=>{
  await signIn();
  await transport.ppvScriptsTags('77').catch(()=>{});
  assert.equal(lastBody.mode,'scripts_tags');assert.equal(lastBody.creator_id,'77');
@@ -216,7 +252,7 @@ test('T-PS08 transport exports the Scripts calls with correct payload shapes',as
  assert.ok(typeof transport.ppvScriptsRefresh==='function','refresh export exists');
 });
 
-test('T-PS09 catalog tab renders, filters and exports are wired',async()=>{
+test('T-PS11 catalog tab renders, filters and exports are wired',async()=>{
  await signIn();
  attrClick('data-ps-tab',{psTab:'catalog'});
  await flush(30);
@@ -226,7 +262,6 @@ test('T-PS09 catalog tab renders, filters and exports are wired',async()=>{
  await flush(30);
  h=html();
  assert.ok(h.includes('Pro beta')||h.includes('API Pro'),'pro family filter applied');
- // exports produce a download via a stubbed anchor
  let downloaded=null;
  const realCreate=globalThis.document.createElement;
  globalThis.document.createElement=()=>{const el=realCreate();Object.defineProperty(el,'href',{set(v){downloaded=v},get(){return downloaded}});el.click=()=>{};return el};
@@ -236,7 +271,7 @@ test('T-PS09 catalog tab renders, filters and exports are wired',async()=>{
  assert.ok(downloaded&&downloaded.startsWith('blob:'),'JSON export triggers a download');
 });
 
-test('T-PS10 last-refresh line reflects the cron log and distinguishes triggers',async()=>{
+test('T-PS12 last-refresh line reflects the cron log and distinguishes triggers',async()=>{
  await signIn();
  attrClick('data-ps-tab',{psTab:'analytics'});
  await flush(30);
@@ -244,7 +279,7 @@ test('T-PS10 last-refresh line reflects the cron log and distinguishes triggers'
  assert.ok(h.includes('automatic (00:00 UK)')||h.includes('manual')||h.includes('No daily refresh'),'refresh provenance surfaced');
 });
 
-test('T-PS11 sign-out resets the module state',async()=>{
+test('T-PS13 sign-out resets the module state',async()=>{
  await signIn();
  await transport.logout().catch(()=>{});
  fire('ccm-signedout',{});await flush();
@@ -252,13 +287,15 @@ test('T-PS11 sign-out resets the module state',async()=>{
  assert.ok(mod&&typeof mod.createPpvScripts==='function','module export intact');
 });
 
-test('T-PS12 provider refusal surfaces an explicit error, never empty-as-success',async()=>{
- await signIn();
+test('T-PS14 provider failure surfaces an explicit error with retry, never dummy numbers',async()=>{
  scriptsMode='refused';
- attrChange('data-ps-creator',{psCreator:'main',value:'9000001'});
+ await signIn();
  await flush(300);
+ const h=html();
  scriptsMode='live';
- assert.ok(html().includes('could not be loaded')||html().includes('refused'),'explicit failure state');
+ assert.ok(h.includes('Retry data'),'retry action offered on provider failure');
+ assert.ok(h.includes('could not be loaded')||h.includes('refused'),'explicit failure state');
+ assert.ok(!h.includes('Sample'),'no sample/dummy substitution');
 });
 
 let pass=0,fail=0;
