@@ -11,7 +11,16 @@ export const currentDisplayName=()=>staffName;
 export async function login(email,password){
  if(!configured())throw Error('Configure a Supabase publishable key or anon key before connecting.');
  const r=await fetch(config.url+'/auth/v1/token?grant_type=password',{method:'POST',headers:{apikey:config.key,'Content-Type':'application/json'},body:JSON.stringify({email,password})});
- if(!r.ok)throw Error('Sign-in failed. Confirm your staging account and credentials.');const d=await r.json();token=d.access_token;
+ if(!r.ok)throw Error('Sign-in failed. Check your email and password.');const d=await r.json();setupSession=null;
+ if(!d.access_token||!d.user?.id)throw Error('No authenticated session returned.');
+ const check=await fetch(config.url+'/rest/v1/ccm_staff?select=must_change_password,setup_suspended&user_id=eq.'+encodeURIComponent(d.user.id),{headers:{apikey:config.key,Authorization:'Bearer '+d.access_token}});
+ if(!check.ok)throw Error('Cannot verify staff status. Please try again.');
+ const row=(await check.json())[0];
+ if(row?.must_change_password){
+  if(row.setup_suspended)throw Error('Account disabled. Contact your administrator.');
+  setupSession={access:d.access_token,id:d.user.id,email:d.user.email,temporary:true};return 'change-password';
+ }
+ token=d.access_token;
  if(!token)throw Error('No authenticated session returned.');
  staffEmail=email||null;
  const payload=JSON.parse(atob(d.access_token.split('.')[1].replace(/-/g,'+').replace(/_/g,'/')));
@@ -37,8 +46,8 @@ export async function acceptInvite(code){
 export async function setPassword(password){
  const s=setupSession;if(!s)throw Error('Open your setup link again.');
  const h={apikey:config.key,Authorization:'Bearer '+s.access,'Content-Type':'application/json'};
- const check=await fetch(config.url+'/rest/v1/ccm_staff?select=enabled&user_id=eq.'+encodeURIComponent(s.id),{headers:h});
- if(!check.ok||!(await check.json()).some(row=>row.enabled))throw Error('Staff access is unavailable. Contact your administrator.');
+ const check=await fetch(config.url+'/rest/v1/ccm_staff?select=enabled,must_change_password,setup_suspended&user_id=eq.'+encodeURIComponent(s.id),{headers:h});
+ if(!check.ok||!(await check.json()).some(row=>row.enabled||(s.temporary&&row.must_change_password&&!row.setup_suspended)))throw Error('Staff access is unavailable. Contact your administrator.');
  const r=await fetch(config.url+'/auth/v1/user',{method:'PUT',headers:h,body:JSON.stringify({password})});
  if(!r.ok)throw Error('Password was not saved. Try a stronger password or contact your administrator.');
  setupSession=null;token=s.access;uid=s.id;staffEmail=s.email;
