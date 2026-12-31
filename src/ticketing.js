@@ -59,12 +59,12 @@ async function refresh(){
  const serial=++loadNo,uid=t.currentUserId(),valid=()=>serial===loadNo&&uid===t.currentUserId()&&t.signedIn();
  state.loading=true;state.error=null;
  try{
-  const [tickets,templates,departments,slaRules,staff,creators,notifications,portfolio,workload,recurring,iwAccounts,members,coverage,calendar]=await Promise.all([
-   t.loadTicketMetrics(),t.loadTicketTemplates(),t.loadDepartments(),t.loadSlaRules(),t.loadStaffDirectory(),t.loadMasterCreators(),t.loadTicketNotifications(),t.loadTicketPortfolio(),t.loadTicketWorkload(),t.loadTicketRecurring(),t.loadInflowwAccounts().catch(()=>null),t.loadDepartmentMembers().catch(()=>null),t.mcAll('ccm_ticket_handovers','id,ticket_id,to_user_id,starts_at,ends_at','id',{to_user_id:'eq.'+uid}).catch(()=>null),calendarSummary().catch(()=>null)
+  const [tickets,templates,departments,slaRules,staff,creators,notifications,portfolio,workload,recurring,iwAccounts,members,coverage,calendar,delegates]=await Promise.all([
+   t.loadTicketMetrics(),t.loadTicketTemplates(),t.loadDepartments(),t.loadSlaRules(),t.loadStaffDirectory(),t.loadMasterCreators(),t.loadTicketNotifications(),t.loadTicketPortfolio(),t.loadTicketWorkload(),t.loadTicketRecurring(),t.loadInflowwAccounts().catch(()=>null),t.loadDepartmentMembers().catch(()=>null),t.mcAll('ccm_ticket_handovers','id,ticket_id,to_user_id,starts_at,ends_at','id',{to_user_id:'eq.'+uid}).catch(()=>null),calendarSummary().catch(()=>null),t.currentRole()==='admin'?t.mcAll('ccm_creator_memberships','id,creator_id,user_id,role,coverage_start,coverage_until','id',{ended_at:'is.null'}).catch(()=>[]):[]
   ]);
   if(!valid())return;
   if(![tickets,templates,departments,creators,staff].every(Array.isArray))throw Error('Invalid ticket response');
-  Object.assign(state,{tickets,templates:templates.filter(x=>x.enabled),departments,slaRules,staff,creators,notifications,portfolio,workload,recurring,iwAccounts:iwAccounts||[],iwUnavailable:!iwAccounts,members:members||[],membersError:!members,coverage:coverage||[],coverageError:!coverage,calendar,loaded:true,refreshedAt:Date.now()});
+  Object.assign(state,{tickets,templates:templates.filter(x=>x.enabled),departments,slaRules,staff,creators,notifications,portfolio,workload,recurring,iwAccounts:iwAccounts||[],iwUnavailable:!iwAccounts,members:members||[],membersError:!members,coverage:coverage||[],coverageError:!coverage,calendar,delegates,loaded:true,refreshedAt:Date.now()});
  }catch(err){if(valid()){state.error=genericError(err);state.loaded=false;state.tickets=[]}}
  finally{if(serial===loadNo)state.loading=false}
 }
@@ -118,11 +118,11 @@ function table(headers,rows){return '<div class="tablewrap"><table><thead><tr>'+
 function ticketTable(ts,title){
  return '<div class="panel" style="padding:0;overflow:hidden"><div class="tablehead"><h2>'+esc(title)+'</h2><span class="muted">'+ts.length+' live records</span></div>'+table(
   ["Ticket","Creator","Requested by","Department / owner","Priority","Status","Due / follow-up"],
-  ts.map(tk=>'<tr data-tk="'+esc(tk.id)+'"><td><strong>'+esc(tk.title)+'</strong><small>#'+esc(tk.ticket_no)+' · '+esc(tk.request_type)+'</small></td><td><span class="inline">'+creatorPhoto(tk.creator_id,tk.creator_name||creatorName(tk.creator_id))+esc(tk.creator_name||creatorName(tk.creator_id))+'</span></td><td>'+esc(staffName(tk.requester_id))+'</td><td>'+esc(departmentName(tk.department_id))+'<br><small>'+esc(staffName(tk.owner_id))+'</small></td><td>'+priorityBadge(tk.priority)+'</td><td>'+statusBadge(tk.status)+(isOverdue(tk)?" "+badge("Overdue","red"):"")+'</td><td class="'+(isOverdue(tk)?"danger":"")+'">'+fmt(tk.due_at)+'<br><small>Follow-up '+fmt(tk.follow_up_at)+'</small></td></tr>')
+  ts.map(tk=>'<tr data-tk="'+esc(tk.id)+'"><td>'+btn(esc(tk.title),'data-tk="'+esc(tk.id)+'"','ticket-title')+'<small>#'+esc(tk.ticket_no)+' · '+esc(tk.request_type)+'</small></td><td><span class="inline">'+creatorPhoto(tk.creator_id,tk.creator_name||creatorName(tk.creator_id))+esc(tk.creator_name||creatorName(tk.creator_id))+'</span></td><td>'+esc(staffName(tk.requester_id))+'</td><td>'+esc(departmentName(tk.department_id))+'<br><small>'+esc(staffName(tk.owner_id))+'</small></td><td>'+priorityBadge(tk.priority)+'</td><td>'+statusBadge(tk.status)+(isOverdue(tk)?" "+badge("Overdue","red"):"")+'</td><td class="'+(isOverdue(tk)?"danger":"")+'">'+fmt(tk.due_at)+'<br><small>Follow-up '+fmt(tk.follow_up_at)+'</small></td></tr>')
  )+'</div>';
 }
 function boardCard(tk){
- return '<article class="kanban-card '+(isOverdue(tk)?"late":"")+'"><div class="kan-card-top"><small>#'+esc(tk.ticket_no)+'</small>'+priorityBadge(tk.priority)+overdueBadge(tk)+'</div><button class="kan-title" data-tk="'+esc(tk.id)+'">'+esc(tk.title)+'</button><div class="kan-creator">'+creatorPhoto(tk.creator_id,tk.creator_name||creatorName(tk.creator_id))+'<strong>'+esc(tk.creator_name||creatorName(tk.creator_id))+'</strong></div><div class="kan-team">'+esc(departmentName(tk.department_id))+' · '+esc(tk.request_type)+'</div><div class="kan-owners"><div><span>CCM</span><b>'+esc(staffName(tk.requester_id))+'</b></div><div><span>Owner</span><b>'+esc(staffName(tk.owner_id))+'</b></div></div><div class="kan-dates"><div><span>Due</span><b class="'+(isOverdue(tk)?"danger":"")+'">'+fmt(tk.due_at)+'</b></div><div><span>Follow-up</span><b>'+fmt(tk.follow_up_at)+'</b></div></div><div class="kan-card-actions">'+btn("Open ticket",'data-tk="'+esc(tk.id)+'"',"small")+'</div></article>';
+ return '<article class="kanban-card '+(isOverdue(tk)?"late":"")+'"><div class="kan-card-top"><small>#'+esc(tk.ticket_no)+'</small>'+priorityBadge(tk.priority)+overdueBadge(tk)+'</div><button class="kan-title" data-tk="'+esc(tk.id)+'">'+esc(tk.title)+'</button><div class="kan-creator">'+creatorPhoto(tk.creator_id,tk.creator_name||creatorName(tk.creator_id))+'<strong>'+esc(tk.creator_name||creatorName(tk.creator_id))+'</strong></div><div class="kan-team">'+esc(departmentName(tk.department_id))+' · '+esc(tk.request_type)+'</div><div class="kan-owners"><div><span>Requested by</span><b>'+esc(staffName(tk.requester_id))+'</b></div><div><span>Owner</span><b>'+esc(staffName(tk.owner_id))+'</b></div></div><div class="kan-dates"><div><span>Due</span><b class="'+(isOverdue(tk)?"danger":"")+'">'+fmt(tk.due_at)+'</b></div><div><span>Follow-up</span><b>'+fmt(tk.follow_up_at)+'</b></div></div><div class="kan-card-actions">'+btn("Open ticket",'data-tk="'+esc(tk.id)+'"',"small")+'</div></article>';
 }
 function boardLanes(rows){
  return '<div class="kanban-scroll" tabindex="0" role="region" aria-label="Live kanban board"><div class="kanban-lanes">'+STATUS_LANES.map(status=>{
@@ -440,7 +440,7 @@ function newTicketForm(prefill={}){
  if(!deptOptions.length){toastMsg('No request departments available. Ask a Super User to check your access.');return}
  modal.innerHTML='<div class="modalhead"><h2>'+(dedicated?'New content request':'New ticket')+'</h2><button data-act="close" aria-label="Close">×</button></div><div class="modalbody"><form id="tk-new-form" class="fieldgrid">'+
   '<label>Creator / model *<select name="creator_id" required><option value="">Choose an active creator</option>'+creators.map(c=>'<option value="'+esc(c.id)+'">'+esc(c.display_name)+'</option>').join("")+'</select></label>'+
-  (isAdmin&&!dedicated?'<label>On behalf of an assigned CCM (optional)<select name="requester_id"><option value="">Myself</option>'+state.staff.filter(s=>s.enabled&&s.role==="ccm").map(s=>'<option value="'+esc(s.user_id)+'">'+esc(s.display_name||s.user_id)+'</option>').join("")+'</select></label>':"")+
+  (isAdmin&&!dedicated&&state.delegates?.length?'<label>On behalf of an assigned CCM (optional)<select name="requester_id"><option value="">Myself</option>'+state.staff.filter(s=>s.enabled&&s.role==="ccm").map(s=>'<option value="'+esc(s.user_id)+'">'+esc(s.display_name||s.user_id)+'</option>').join("")+'</select></label>':"")+
   '<label>Department *<select name="department_id" id="tk-new-dept" required>'+deptOptions.map(d=>'<option value="'+esc(d.id)+'">'+esc(d.name)+'</option>').join("")+'</select></label>'+
   '<label>Request type *<select name="template_id" id="tk-new-template" required></select></label>'+
   '<label>Priority *<select name="priority" id="tk-new-priority" required></select><small id="tk-priority-help">'+esc(PRIORITY_INFO.Normal)+'</small></label>'+
@@ -460,12 +460,18 @@ function newTicketForm(prefill={}){
  const syncPriority=()=>{
   document.querySelector("#tk-new-priority").innerHTML=PRIORITIES.map(p=>'<option value="'+p+'">'+p+'</option>').join("");
  };
- const syncFields=()=>{
+ const syncFields=(preserve=false)=>{
   const tpl=state.templates.find(x=>x.id===f.elements.template_id.value);
-  document.querySelector("#tk-template-fields").innerHTML=templateFieldInputs(tpl);
+  if(preserve!==true)document.querySelector("#tk-template-fields").innerHTML=templateFieldInputs(tpl);
   f.elements.approval_required.checked=!!tpl?.approval_required;
   f.elements.approval_required.disabled=!!tpl?.approval_required;
-  if(f.elements.requester_id){const self=tpl?.code==='content_request';f.elements.requester_id.disabled=self;f.elements.requester_id.closest('label').hidden=self;if(self)f.elements.requester_id.value=''} 
+  if(f.elements.requester_id){
+   const select=f.elements.requester_id,now=Date.now();
+   const eligible=new Set(state.delegates.filter(m=>m.creator_id===f.elements.creator_id.value&&(m.role==='ccm'||m.role==='covering'&&Date.parse(m.coverage_start)<=now&&Date.parse(m.coverage_until)>now)).map(m=>m.user_id));
+   for(const opt of select.options)if(opt.value)opt.disabled=opt.hidden=!eligible.has(opt.value);
+   select.disabled=tpl?.code==='content_request'||!eligible.size;select.closest('label').hidden=select.disabled;
+   if(select.disabled||!eligible.has(select.value))select.value='';
+  }
  };
  const syncTemplates=()=>{
   const dept=f.elements.department_id.value;
@@ -473,12 +479,13 @@ function newTicketForm(prefill={}){
   f.elements.template_id.innerHTML=list.map(x=>'<option value="'+esc(x.id)+'">'+esc(x.name)+'</option>').join("");
   syncFields();
  };
+ f.elements.creator_id.onchange=()=>syncFields(true);
  f.elements.department_id.onchange=syncTemplates;
  f.elements.template_id.onchange=syncFields;
  f.elements.priority.onchange=()=>{document.querySelector("#tk-priority-help").textContent=PRIORITY_INFO[f.elements.priority.value]||""};
  syncPriority();f.elements.priority.value='Normal';syncTemplates();
  if(prefill){
-  if(prefill.creator_id)f.elements.creator_id.value=prefill.creator_id;
+  if(prefill.creator_id){f.elements.creator_id.value=prefill.creator_id;syncFields(true)}
   if(prefill.template_id){
    const tpl=state.templates.find(x=>x.id===prefill.template_id);
    if(tpl){f.elements.department_id.value=tpl.department_id;syncTemplates();f.elements.template_id.value=tpl.id;syncFields()}
@@ -643,7 +650,7 @@ export function createLiveTicketing(ctx){
   handleCommand,
   attachments:()=>att(),
   reset(){
-   loadNo++;detailNo++;Object.assign(state,{history:[],calendar:null,coverage:[],coverageError:false,membersError:false,iwAccounts:[],myDayScope:'My work',refreshedAt:0});
+   loadNo++;detailNo++;Object.assign(state,{history:[],calendar:null,delegates:[],coverage:[],coverageError:false,membersError:false,iwAccounts:[],myDayScope:'My work',refreshedAt:0});
    state.loaded=false;state.loading=false;state.error=null;
    state.tickets=[];state.templates=[];state.departments=[];state.slaRules=[];state.members=[];state.staff=[];state.creators=[];
    state.notifications=[];state.portfolio=[];state.workload=[];state.recurring=[];
