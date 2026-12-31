@@ -18,6 +18,11 @@ function dateKey(d){return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2
 const calendarAliases=new Map([['danielle denicola','danielle'],['helena graves','helena'],['holly w','holly'],['joanie jobro','joanie'],['miss fluffy','ms fluffy'],['sue','sue lien'],['vera banks','vera']]);
 function calendarName(name){const key=String(name||'').trim().toLowerCase().replace(/\s+/g,' ').replace(/ main(?: of)?$/,'');return calendarAliases.get(key)||key}
 export function profileCalendar(creator){return creator&&t.signedIn()&&hooks.day?hooks.day(creator):''}
+export function creatorDaySummary(name){
+ if(!t.signedIn()||!hooks.summary)return '';
+ return '<div class="cr-day" data-cr-day="'+esc(name)+'">'+hooks.summary(name)+'</div>';
+}
+function paintDirectory(){if(!t.signedIn())return;document.querySelectorAll('[data-cr-day]').forEach(el=>{el.innerHTML=hooks.summary(el.dataset.crDay)})}
 let state=freshState();
 function freshState(){
  return {
@@ -83,7 +88,7 @@ export function createModelCalendarLive({render,toast:toastFn}){
    state.loadState=err&&err.kind==='auth'?'expired':'error';
    state.loadError=err&&err.kind==='denied'?'Calendar records are restricted to signed-in staff.':(err.message||'The model calendar could not be loaded.');
   }
-  if(silent)repaintDay();else R();
+  if(silent){repaintDay();paintDirectory()}else R();
  }
 
  // ---------- refresh ----------
@@ -275,6 +280,25 @@ export function createModelCalendarLive({render,toast:toastFn}){
   else if(stale()||state.sync?.status==='error')h+='<small class="muted">Calendar sync may be out of date. Last sync '+esc(lastSyncLabel())+'.</small>';
   return h+'</section>';
  }
+ hooks.summary=name=>{
+  if(state.loadState==='error'||state.loadState==='expired')return '<span>Calendar unavailable</span>';
+  if((!state.loadState||state.loadState==='ok'&&Date.now()-lastLoaded>60000)&&!state.queued){
+   const owner=state;owner.queued=true;queueMicrotask(()=>{owner.queued=false;if(owner===state&&state.loadState!=='loading'&&t.signedIn())run(true)});
+  }
+  if(!state.loaded)return '<span>Loading calendar…</span>';
+  const day=dateKey(new Date()),key=calendarName(name),tags=[];let next='';
+  for(const [kind,label,tone] of [['complaints','complaint','red'],['events','event','violet'],['notes','note','green']]){
+   let n=0;
+   for(const item of state[kind]){
+    if(!key||calendarName(item.model_name)!==key)continue;
+    const d=dayKeyOf(item,kind);if(d===day)n++;
+    if(kind==='events'&&d>day&&(!next||d<next))next=d;
+   }
+   if(n)tags.push('<span class="cr-tag cr-'+tone+'">'+n+' '+label+(n>1?'s':'')+'</span>');
+  }
+  const upcoming=next?'Next event · '+new Date(next+'T12:00:00').toLocaleDateString('en-GB',{day:'numeric',month:'short'}):'No entries today';
+  return (tags.length?'<span>Today</span>'+tags.join('')+(next?'<span>'+esc(upcoming)+'</span>':''):'<span>'+esc(upcoming)+'</span>')+(stale()||state.sync?.status==='error'?'<span title="Calendar sync may be out of date"> · Check sync</span>':'');
+ };
  hooks.day=dayPanel;
  document.addEventListener('change',e=>{if(e.target.matches('[data-profile-date]')&&e.target.value){selectedDay=e.target.value;repaintDay()}});
  document.addEventListener('click',e=>{
