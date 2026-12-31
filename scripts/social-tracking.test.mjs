@@ -16,3 +16,21 @@ const search=value=>root.oninput({target:{dataset:{stField:'q'},value}});
 assert.ok(panel.panel(id));await tick();assert.ok(root.innerHTML.includes('Socials'));assert.ok(target.innerHTML.includes('$240.00'));assert.ok(target.innerHTML.includes('Up 100.0%'));assert.ok(target.innerHTML.includes('MAIN'));assert.ok(target.innerHTML.includes('FREE'));
 click('network','Twitch');assert.ok(target.innerHTML.includes('2 of 4'));click('network','Instagram');assert.ok(target.innerHTML.includes('3 of 4'));search('@name0');assert.ok(target.innerHTML.includes('$60.00'));search('nothing');assert.ok(target.innerHTML.includes('No links match'));click('clear');search('twitter');assert.ok(target.innerHTML.includes('1 of 4'));search('test/c3');assert.ok(target.innerHTML.includes('Label 3'));click('sort','2');assert.ok(target.innerHTML.includes('aria-sort="descending"'));
 panel.reset();empty=true;panel.panel(id);await tick();assert.ok(root.innerHTML.includes('No verified'));panel.reset();fail=true;panel.panel(id);await tick();assert.ok(root.innerHTML.includes('Retry'));signed=false;assert.equal(panel.panel(id),'');console.log('Social tracking panel checks passed');
+// Test weekly social history with isolated sessions and synthetic data.
+{
+ const source=readFileSync('src/app.js','utf8'),fragment=source.slice(source.indexOf('const ssHeadings='));
+ let Week,active=true,who='staff',allow=false;const calls=[];
+ const weeks=['28','21','14','07'].map((d,i)=>({week_start:'2026-12-'+d,kpi_week:'Week '+(52-i),posts:i+1,impressions:null,engagements:0,missing_impressions:1}));weeks.push({week_start:'2026-11-30',kpi_week:'Week 48'});
+ const data={weeks,options:{platform:['Instagram','X'],last:'2026-12-31'},posts:[],count:0};
+ class Element{constructor(creator){this.id=creator;this.isConnected=true;this.classList={add(){}}}getAttribute(){return this.id}querySelector(){return null}}
+ const deps={HTMLElement:Element,document:{addEventListener(){}},customElements:{get:()=>null,define:(key,C)=>{Week=C}},signedIn:()=>active,hubUid:()=>who,routeAllowed:()=>allow,hubRpc:async(name,params)=>{calls.push([name,params]);return data}};
+ const ss=new Function(...Object.keys(deps),code.split(String.fromCharCode(10)).find(l=>l.startsWith('const esc='))+';'+fragment+';return {ssDetails,ssView,ssWeeks}')(...Object.values(deps));
+ const view=ss.ssView({data,filters:{},all:false,open:false});assert.match(view,/Week 52 · Partial/);assert.match(view,/Week 49/);assert.doesNotMatch(view,/Week 48/);assert.match(view,/All 5 weeks/);assert.match(view,/—/);assert.match(ss.ssWeeks(data,{},true),/Week 48/);
+ const fields=Array(27).fill('');fields[3]='javascript:alert(1)';fields[14]='<img onerror=bad>';fields[15]='https://example.org/post';const detail=ss.ssDetails({cells:fields,source_row:5});assert.doesNotMatch(detail,/href="javascript:|<img/);assert.ok(detail.includes('href="https://example.org/post'));assert.match(detail,/Row 5/);
+ const globalPanel=new Week(null);globalPanel.connectedCallback();assert.equal(calls.length,0);
+ const profilePanel=new Week(id);profilePanel.connectedCallback();await tick();assert.equal(calls[0][0],'ccm_tracking_history');assert.equal(calls[0][1].p_creator,id);assert.match(profilePanel.innerHTML,/Weekly social history/);
+ const other=new Week('22222222-2222-2222-2222-222222222222');other.connectedCallback();await tick();assert.equal(profilePanel.valid(),false);assert.equal(calls[1][1].p_creator,other.id);who='different';assert.equal(other.valid(),false);
+ allow=true;globalPanel.connectedCallback();await tick();assert.equal(calls.at(-1)[1].p_creator,null);active=false;assert.equal(globalPanel.valid(),false);
+ assert.match(code,/ccm-social-weeks data-creator/);assert.match(readFileSync('src/link-health-live.js','utf8'),/<ccm-social-weeks>/);
+ console.log('Weekly social history, labels, detail safety and creator isolation passed');
+}
