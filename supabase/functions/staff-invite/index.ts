@@ -11,7 +11,7 @@ const CORS = {
 const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), {
     status,
-    headers: { ...CORS, 'Content-Type': 'application/json' },
+    headers: { ...CORS, 'Cache-Control':'no-store', 'Content-Type': 'application/json' },
   });
 
 Deno.serve(async (req: Request) => {
@@ -52,8 +52,6 @@ Deno.serve(async (req: Request) => {
     }
 
     const action = String(payload.action ?? '');
-    const appUrl = String(payload.app_url ?? '').replace(/\/+$/, '');
-    const redirectTo = appUrl ? appUrl + '/#invite=1' : undefined;
 
     const emailOf = (v: unknown) => {
       const s = String(v ?? '').trim().toLowerCase();
@@ -86,43 +84,40 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    if (action === 'invite') {
+    if (action === 'create_link' || action === 'replace_link') {
       const email = emailOf(payload.email);
       const role = roleOf(payload.role);
-      if (!email) return json(400, { error: 'A valid email address is required.' });
-      if (!role) return json(400, { error: 'Choose a valid role.' });
-      const displayName = String(payload.display_name ?? '').trim().slice(0, 120) || null;
-
-      // Invite first; only persist the staff row when the invite succeeds.
-      const { data: invited, error: inviteError } = await admin.auth.admin.inviteUserByEmail(email, {
-        redirectTo,
-        data: displayName ? { display_name: displayName } : undefined,
-      });
-      if (inviteError) {
-        const already = /already|exist/i.test(inviteError.message ?? '');
-        return json(already ? 409 : 400, {
-          error: already
-            ? 'An account with this email already exists.'
-            : 'The invitation could not be sent.',
-        });
+      if (!email || /^(test@gmail\.com)$|@(?:example\.(com|org|net)|.+\.(test|invalid))$/i.test(email)) return json(400,{error:'Use a real staff email address.'});
+      const replacing = action === 'replace_link';
+      if (!replacing && !role) return json(400,{error:'Choose a valid role.'});
+      const displayName = String(payload.display_name ?? '').trim().slice(0,120) || null;
+      const id = String(payload.user_id ?? '');
+      if (replacing) {
+        if (!/^[a-f0-9-]{36}$/i.test(id)) return json(400,{error:'Select a pending staff member.'});
+        const {data: staff,error} = await admin.from('ccm_staff').select('enabled').eq('user_id',id).maybeSingle();
+        if (error || !staff?.enabled) return json(409,{error:'Only enabled pending users can receive a link.'});
+        const {data: account,error:err} = await admin.auth.admin.getUserById(id);
+        const u=account?.user;
+        if (err || !u?.invited_at || u.last_sign_in_at || u.email_confirmed_at || u.email?.toLowerCase()!==email)
+          return json(409,{error:'This account is not awaiting activation. Refresh Staff.'});
       }
-
-      const userId = invited?.user?.id;
-      if (userId) {
-        const { error: insertError } = await admin
-          .from('ccm_staff')
-          .upsert({ user_id: userId, role, enabled: true, display_name: displayName }, { onConflict: 'user_id' });
-        if (insertError) return json(500, { error: 'Invitation sent, but the staff entry could not be saved.' });
+      // Invite only. Never issue a recovery or login token for an existing active user.
+      const {data,error} = await admin.auth.admin.generateLink({type:'invite',email,
+        options: !replacing && displayName ? {data:{display_name:displayName}} : {} });
+      if(error) {
+        if(error.code==='email_address_invalid')return json(400,{error:'This email address was rejected. Use a real staff address.'});
+        if(error.status===429)return json(429,{error:'Too many requests. Wait a minute and try again.'});
+        if(/already|exist|registered/i.test(error.message))return json(409,{error:'Account already exists. Check Staff for a pending setup link.'});
+        return json(400,{error:'Setup link could not be generated. Check the address and try again.'});
       }
-      return json(200, { ok: true });
-    }
-
-    if (action === 'resend') {
-      const email = emailOf(payload.email);
-      if (!email) return json(400, { error: 'A valid email address is required.' });
-      const { error } = await admin.auth.admin.inviteUserByEmail(email, { redirectTo });
-      if (error) return json(400, { error: 'The invitation could not be resent.' });
-      return json(200, { ok: true });
+      const u=data?.user, hash=data?.properties?.hashed_token;
+      if (!u?.id || !hash || u.email?.toLowerCase()!==email || u.last_sign_in_at || u.email_confirmed_at || (replacing && u.id!==id))
+        return json(409,{error:'Cannot issue a setup link for this account.'});
+      if(!replacing){
+        const {error:saveError}=await admin.from('ccm_staff').insert({user_id:u.id,role,enabled:true,display_name:displayName});
+        if(saveError)return json(409,{error:'Staff record not added. Refresh Staff and check for an existing account.'});
+      }
+      return json(200,{setup_hash:hash});
     }
 
     if (action === 'revoke') {
