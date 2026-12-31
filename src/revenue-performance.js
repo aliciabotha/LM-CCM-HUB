@@ -48,3 +48,31 @@ if(typeof document!=='undefined'){
  document.addEventListener('click',e=>{const el=e.target.closest?.('button'),root=el?.closest('[data-rp-root]');if(!root)return;const id=root.dataset.rpRoot,p=settings(id);if(el.hasAttribute('data-rp-refresh'))load(root,true);if(el.hasAttribute('data-rp-apply')){const from=root.querySelector('[data-rp-from]').value,through=root.querySelector('[data-rp-through]').value;if(!from||!through||through>=nowDay()||span(from,through)<0||span(from,through)>30){alert('Select 1–31 completed days, ending no later than yesterday (UTC).');return}p.from=from;p.to=move(through,1);load(root)}});
  document.addEventListener('ccm-signedout',()=>{generation++;cache.clear();preferences.clear()});setInterval(()=>{if(roles())for(const root of document.querySelectorAll('[data-rp-root]'))load(root)},60000);
 }
+
+// Paid-message amounts already synced from Infloww. Never add send totals to purchases.
+const ppvSummaryCache=new Map();let ppvVersion=0;
+if(typeof document!=='undefined'&&document.addEventListener)document.addEventListener('ccm-signedout',()=>ppvSummaryCache.clear());
+export function ppvSalesSummary(creator=null,selected=null,from=move(nowDay(),-7),to=nowDay()){
+ if(!roles()||(!creator&&!selected?.length))return '';
+ if(!from||!to||!(span(from,to)>0&&span(from,to)<=31)||to>nowDay())return '<p class="muted">Select 1–31 completed UTC days for PPV sales.</p>';
+ const id='ppv-summary-'+(++ppvVersion),user=currentUserId();
+ queueMicrotask(async()=>{
+  const root=document.getElementById(id);if(!root||user!==currentUserId()||!roles())return;
+  const key=JSON.stringify([user,creator,from,to]);let hit=ppvSummaryCache.get(key);
+  if(!hit||Date.now()-hit.time>45000){hit={time:Date.now(),promise:rpc('ccm_performance_read',{p_from:from,p_to:to,p_creator:creator})};ppvSummaryCache.set(key,hit)}
+  try{const d=await hit.promise;if(!root.isConnected||user!==currentUserId()||!roles())return;
+   const ids=creator?[creator]:selected,accounts=d.accounts.filter(a=>ids.includes(a.creator_id));
+   if(!accounts.length){root.textContent='No linked accounts available for this selection.';return}
+   const visible=new Set(accounts.map(a=>a.id));const data={...d,days:d.days.filter(r=>visible.has(r.account_id)&&r.day>=from&&r.endpoint==='transactions')};
+   const currencies=currencyList(data);let html='';
+   for(const c of currencies){const sum=list=>aggregate(data,list.map(a=>a.id),c,from,to);
+    const show=x=>x.tx?metric(x.messages,c,true,!x.full):'Awaiting sync';
+    const total=sum(accounts);html+='<div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><strong style="font-size:1.35rem">'+show(total)+'</strong>'+coverage(total)+'</div>';
+    const row=(label,list)=>{const x=sum(list);return '<tr><td>'+esc(label)+'</td><td>'+show(x)+'</td><td>'+coverage(x)+'</td></tr>'};
+    html+='<div class="tablewrap"><table><thead><tr><th>'+(creator?'Account':'Creator')+'</th><th>Gross PPV sales</th><th>Coverage</th></tr></thead><tbody>'+(creator?accounts.map(a=>row(a.source_name||a.account_type,[a])):ids.map(cid=>row(d.creators.find(z=>z.id===cid)?.display_name||'Unavailable',accounts.filter(a=>a.creator_id===cid)))).join('')+'</tbody></table></div>';
+    if(!total.full)html+='<small class="muted">* Partial sales. Some account days or amounts are missing.</small>';
+   }root.innerHTML=html;
+  }catch{ppvSummaryCache.delete(key);root.textContent='PPV sales summary unavailable. See transaction details below.'}
+ });
+ return '<section class="panel"><h2>PPV sales</h2><p class="muted">'+esc(from)+' through '+move(to,-1)+' UTC · Paid message purchases, including pending settlement, before refunds. All employees.</p><div id="'+id+'" aria-live="polite">Loading booked sales…</div></section>';
+}
