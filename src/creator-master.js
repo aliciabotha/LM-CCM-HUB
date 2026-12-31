@@ -25,14 +25,14 @@ export function createCreatorMaster({render:hostRender,head,button,kpi,table,toa
  let invite=null,staffDir=[],staffError="",staffBusy=false;
  let nameRoster=[],rosterError="";
  const production=Boolean(config.production);
- const inviteToken=inviteRefFromHash();
+ let inviteToken=inviteRefFromHash();
  const profilePpv=createCreatorProfilePpv({render,toast,showModal,openForm,label,input,area,btn});
  profilePpv.setHelpers({kpi,table});
  // The creator profile lives inside the Creators tab of the central render. Every
  // internal render() re-renders it (keeping the profile stable across background
  // refreshes) and repaints the Scripts/PPV bodies without refetching.
  function render(){hostRender();if(expandedCreator&&tab==="Creators")profilePpv.renderAll()}
- if(inviteToken){clearInviteRef();invite={status:"working"};acceptInvite(inviteToken).then(()=>{invite={status:"ready"};render()}).catch(e=>{invite={status:"error",message:e.message};render()})}
+ if(inviteToken){clearInviteRef();invite={status:"ready"}}
  const isAdmin=()=>currentRole()==="admin";
  const roleLabel=()=>({admin:"Administrator",management:"Management",ccm:"CCM"})[currentRole()]||"Staff";
  const creator=id=>creators.find(c=>c.id===id);
@@ -81,7 +81,7 @@ export function createCreatorMaster({render:hostRender,head,button,kpi,table,toa
   if(invite?.status==="working")return '<div class="gate"><div class="gate-card"><div class="logo">LM</div><h1>Staff invitation</h1><p class="muted">Validating your invitation link…</p></div></div>';
   if(invite?.status==="ready")return '<div class="gate"><div class="gate-card"><div class="logo">LM</div><h1>Set your password</h1><p class="muted">Welcome to the team. Choose a password for your staff account — there is no default password.</p><form id="gate-invite"><label>New password<input type="password" name="password" required minlength="8" autocomplete="new-password"></label><label>Confirm password<input type="password" name="confirm" required minlength="8" autocomplete="new-password"></label><div class="actions"><button class="primary" type="submit">Save and continue</button></div><p class="gate-error" data-gate-error></p></form></div></div>';
   const notice=invite?.status==="error"?invite.message:directoryError;
-  return '<div class="gate"><div class="gate-card"><div class="logo">LM</div><h1>CCM Operations Hub</h1><p class="muted">Sign in with your approved staff account to use the live Creator Master Database. Fictional demo data is never shown or mixed with live records.</p>'+(notice?'<div class="note warning">'+esc(notice)+'</div>':"")+'<form id="gate-login"><label>Email<input type="email" name="email" required autocomplete="username"></label><label>Password<input type="password" name="password" required autocomplete="current-password"></label><div class="actions"><button class="primary" type="submit">Sign in</button></div><p class="gate-error" data-gate-error></p></form>'+(production?"":'<button class="ghost" data-gate-demo>Continue in Demo Mode (fictional data)</button>')+'</div></div>';
+  return '<div class="gate"><div class="gate-card"><div class="logo">LM</div><h1>CCM Operations Hub</h1><p class="muted">Sign in with your approved staff account to use the live Creator Master Database. Fictional demo data is never shown or mixed with live records.</p>'+(notice?'<div class="note warning">'+esc(notice)+'</div>':"")+'<details style="margin:12px 0"><summary style="cursor:pointer">Use setup link</summary><form id="paste-setup"><label>Private setup link<input type="password" autocomplete="off" name="link" required></label><button type="submit" class="primary">Set up account</button><p role="alert"></p></form></details><form id="gate-login"><label>Email<input type="email" name="email" required autocomplete="username"></label><label>Password<input type="password" name="password" required autocomplete="current-password"></label><div class="actions"><button class="primary" type="submit">Sign in</button></div><p class="gate-error" data-gate-error></p></form>'+(production?"":'<button class="ghost" data-gate-demo>Continue in Demo Mode (fictional data)</button>')+'</div></div>';
  }
  function view(){
   if(!booted&&signedIn())boot();
@@ -131,7 +131,7 @@ export function createCreatorMaster({render:hostRender,head,button,kpi,table,toa
   h+=profilePpv.panels(id,profilePpv.state.accounts,true);
   h+='<details class="admin360"><summary>Creator settings, CCM assignments &amp; linked accounts</summary><p class="muted" style="overflow-wrap:anywhere">FIN '+esc(c.fin_creator_id||'—')+' · Infloww '+esc(c.infloww_creator_id||'—')+'</p>';
   if(isAdmin())h+='<div class="actions">'+button("Edit creator",'data-cm-edit="'+c.id+'"')+button(c.archived_at?"Restore":"Archive",'data-cm-archive="'+c.id+'"')+(c.archived_at?"":button("Assign CCM",'data-cm-assign="'+c.id+'"')+button("Assign named CCM",'data-cm-nameassign="'+c.id+'"',"primary")+button("Transfer primary",'data-cm-transfer="'+c.id+'"')+button("Map accounts",'data-cm-map="'+c.id+'"'))+'</div>';
-  if(currentNamedCcm(id))h+='<div class="note">Named CCM: <strong>'+esc(currentNamedCcm(id))+'</strong>'+(rosterLinked(creator(id).ccm_name_id)?' <span class="badge green">linked to '+esc(rosterLinked(creator(id).ccm_name_id).email||rosterLinked(creator(id).ccm_name_id).displayName||"a staff login")+'</span>':' <span class="badge amber">no account yet</span>')+(creator(id).ccm_name_assigned_at?' · assigned '+dayOnly(creator(id).ccm_name_assigned_at):"")+'. When this person accepts their staff invitation, link their account from the Staff tab and every model assigned to them converts to a real login automatically.</div>';
+  if(currentNamedCcm(id))h+='<div class="note">Named CCM: <strong>'+esc(currentNamedCcm(id))+'</strong>'+(rosterLinked(creator(id).ccm_name_id)?' <span class="badge green">linked to '+esc(rosterLinked(creator(id).ccm_name_id).email||rosterLinked(creator(id).ccm_name_id).displayName||"a staff login")+'</span>':' <span class="badge amber">no account yet</span>')+(creator(id).ccm_name_assigned_at?' · assigned '+dayOnly(creator(id).ccm_name_assigned_at):"")+'. When this person sets their password, link their account from the Staff tab and every model assigned to them converts to a real login automatically.</div>';
   const namedRow=currentNamedCcm(id)?'<tr><td><strong>'+esc(currentNamedCcm(id))+'</strong>'+(rosterLinked(creator(id).ccm_name_id)?'<br><small class="muted">'+esc(rosterLinked(creator(id).ccm_name_id).email||rosterLinked(creator(id).ccm_name_id).displayName||"Linked staff account")+'</small>':' <span class="badge amber">no account yet</span>')+'</td><td>named</td><td>—</td><td>'+dayOnly(creator(id).ccm_name_assigned_at||creator(id).created_at)+'</td><td>—</td><td>Active</td><td>'+esc("Assigned as the named CCM for this model")+'</td><td></td></tr>':'';
   h+='<div class="split"><section class="panel"><h2>CCM assignments</h2>'+(ms.length||namedRow?table(["CCM","Role","Primary","Assigned","Coverage","Ended","Reason",""],[namedRow,...ms.map(m=>'<tr><td>'+esc(staffName(m.user_id))+'</td><td>'+esc(m.role)+'</td><td>'+(m.is_primary?"Yes":"")+'</td><td>'+dayOnly(m.assigned_at)+'</td><td>'+(m.role==='covering'?dayOnly(m.coverage_start)+" – "+dayOnly(m.coverage_until):"—")+'</td><td>'+(m.ended_at?dayOnly(m.ended_at):"Active")+'</td><td>'+esc(m.ended_reason||(m.handover_note?"Note: "+m.handover_note:"—"))+'</td><td class="si-actions">'+(isAdmin()&&!m.ended_at?button("End",'data-cm-end="'+m.id+'" data-cm-creator="'+c.id+'"',"small"):"")+'</td></tr>')]):'<p class="muted">No CCM assignments.</p>')+'</section>';
   h+='<section class="panel"><h2>Mapped social accounts</h2>'+(acs.length?table(["Platform","Handle (current)","Class","Status","Verified","History",""],acs.map(a=>{const u=safe(a.profile_url);return '<tr><td>'+esc(a.platform)+'</td><td>'+(u?'<a href="'+esc(u)+'" target="_blank" rel="noopener noreferrer">'+esc(a.current_handle||a.handle)+'</a>':esc(a.current_handle||a.handle))+'</td><td>'+(a.mapping_role?'<span class="badge '+(a.mapping_role==="primary"?"green":"gray")+'">'+esc(a.mapping_role)+'</span>':'—')+'</td><td>'+accPill(a.account_status)+'</td><td>'+dayOnly(a.mapping_verified_at)+'</td><td>'+histSummary(a.id)+'</td><td class="si-actions">'+(isAdmin()?button("History",'data-cm-hist="'+a.id+'"',"small"):"")+'</td></tr>'})):'<p class="muted">No accounts mapped.</p>')+'</section></div>';
@@ -226,16 +226,16 @@ export function createCreatorMaster({render:hostRender,head,button,kpi,table,toa
  function staffView(){
   if(!staffDir.length&&!staffError&&!staffBusy)loadStaffDir();
   if(!nameRoster.length&&!rosterError)loadRoster();
-  let h='<div class="pane"><div class="actions">'+button("Invite staff member",'data-cm-action="invite"',"primary")+button("Add CCM name",'data-cm-action="rosteradd"')+button("Refresh",'data-cm-action="staffreload"')+'</div></div>';
-  h+='<div class="kpis">'+kpi("Staff members",staffDir.length,staffDir.filter(s=>s.enabled).length+" enabled")+kpi("Pending invitations",staffDir.filter(s=>s.enabled&&s.invite_status==="pending").length,"Awaiting password setup")+kpi("Revoked access",staffDir.filter(s=>!s.enabled).length,"Disabled accounts")+kpi("CCM names",nameRoster.length,nameRoster.filter(n=>n.user_id).length+" linked to a login")+'</div>';
+  let h='<div class="pane"><div class="actions">'+button("Add staff member",'data-cm-action="invite"',"primary")+button("Add CCM name",'data-cm-action="rosteradd"')+button("Refresh",'data-cm-action="staffreload"')+'</div></div>';
+  h+='<div class="kpis">'+kpi("Staff members",staffDir.length,staffDir.filter(s=>s.enabled).length+" enabled")+kpi("Pending setup",staffDir.filter(s=>s.enabled&&s.invite_status==="pending").length,"Awaiting password setup")+kpi("Revoked access",staffDir.filter(s=>!s.enabled).length,"Disabled accounts")+kpi("CCM names",nameRoster.length,nameRoster.filter(n=>n.user_id).length+" linked to a login")+'</div>';
   h+=rosterPanel();
   if(staffBusy&&!staffDir.length)return h+'<div class="pane">Loading staff directory…</div>';
   if(staffError)return h+'<div class="note warning"><strong>Staff directory could not be loaded.</strong><p>'+esc(staffError)+'</p></div><button data-cm-action="staffreload">Retry</button>';
   if(!staffDir.length)return h+'<div class="pane">No staff members yet. Invite the first team member.</div>';
   return h+table(["Name","Email","Role","Status",""],staffDir.map(s=>{
-   const status=s.enabled?(s.invite_status==="pending"?'<span class="badge amber">Invite pending</span>':'<span class="badge green">Active</span>'):'<span class="badge gray">Revoked</span>';
+   const status=s.enabled?(s.invite_status==="pending"?'<span class="badge amber">Setup pending</span>':'<span class="badge green">Active</span>'):'<span class="badge gray">Revoked</span>';
    const actions=s.enabled
-    ?button("Change role",'data-cm-staffrole="'+s.user_id+'"',"small")+(s.invite_status==="pending"?button("Resend invite",'data-cm-staffresend="'+esc(s.email||"")+'"',"small"):"")+(s.user_id!==currentUserId()?button("Revoke",'data-cm-staffrevoke="'+s.user_id+'"',"small"):"")
+    ?button("Change role",'data-cm-staffrole="'+s.user_id+'"',"small")+(s.invite_status==="pending"?button("New setup link",'data-cm-staffresend="'+esc(s.email||"")+'"',"small"):"")+(s.user_id!==currentUserId()?button("Revoke",'data-cm-staffrevoke="'+s.user_id+'"',"small"):"")
     :button("Reinstate",'data-cm-staffreinstate="'+s.user_id+'"',"small");
    return '<tr><td><strong>'+esc(s.display_name||"—")+'</strong></td><td>'+esc(s.email||"—")+'</td><td>'+esc(s.role)+'</td><td>'+status+'</td><td class="si-actions">'+actions+'</td></tr>';
   }));
@@ -314,16 +314,26 @@ export function createCreatorMaster({render:hostRender,head,button,kpi,table,toa
    catch(e){toast(friendlyError(e))}
   });
  }
+ function displaySetup(data,email){
+  if(!data?.setup_hash)throw Error('No setup link returned. Refresh Staff.');
+  const link=new URL(location.pathname,location.origin);link.hash='staff_setup='+encodeURIComponent(data.setup_hash);
+  showModal('Private setup link','<p>Send this once to <strong>'+esc(email)+'</strong> through a private channel. Anyone with this link can set the password. No email was sent.</p><label>One-time setup link<input id="staff-link" type="text" readonly autocomplete="off" style="width:100%"></label><p class="muted">In the unpublished sandbox, open the Hub preview and choose “Use setup link” on the sign-in screen. Paste the entire link there. The preview address may only work in the original browser.</p><p role="status" id="link-status"></p>',button('Done','data-act="close"')+button('Copy setup link','id="copy-setup"','primary'));
+  const field=document.querySelector('#staff-link'),status=document.querySelector('#link-status');field.value=link.href;
+  field.closest('dialog')?.addEventListener('close',()=>{field.value=''}, {once:true});
+  document.querySelector('#copy-setup').onclick=async()=>{field.focus();field.select();try{await navigator.clipboard.writeText(field.value);status.textContent='Copied. Send it privately to the intended staff member.'}catch{status.textContent='Link selected. Use Copy on your device.'}};
+ }
+ async function issueSetup(payload){
+  const b=document.querySelector('button[form="cm-form"]');if(b?.disabled)return;if(b)b.disabled=true;
+  try{const data=await staffAdmin(payload);displaySetup(data,payload.email);await loadStaffDir()}finally{if(b)b.disabled=false}
+ }
  function inviteForm(){
-  openForm("Invite staff member",'<p style="grid-column:1/-1;margin:0" data-invite-help role="status">Use a mailbox the staff member controls. For testing, use a second inbox you own.</p>'+label("Email *",input("email","","email","required"))+label("Display name",input("display_name","","text"))+label("Role",select("role",["ccm","management","admin"],"ccm")),async d=>{
+  openForm("Add staff member",'<p style="grid-column:1/-1;margin:0" data-invite-help role="status">Create a private link for the staff member to set their password. No email will be sent.</p>'+label("Email *",input("email","","email","required"))+label("Display name",input("display_name","","text"))+label("Role",select("role",["ccm","management","admin"],"ccm")),async d=>{
    const email=d.email.trim(),help=document.querySelector('#cm-form [data-invite-help]');
    if(/^test@gmail\.com$/i.test(email)||/@(?:example\.(?:com|net|org)|[^@]+\.(?:invalid|test))$/i.test(email)){
     help.textContent='This test address cannot receive staff invitations. Enter a real email address you control.';
     document.querySelector('#cm-form [name=email]').focus();return;
    }
-   try{await staffAdmin({action:'invite',email,display_name:d.display_name.trim(),role:d.role,app_url:location.origin})}
-   catch(err){help.textContent=err.message==='The invitation could not be sent.'?'Email was not sent. Check the address and ask the administrator to check Supabase email delivery settings.':err.message||'Invitation failed.';return}
-   await loadStaffDir();toast("Invitation sent. The team member sets their own password from the email link.");
+   try{await issueSetup({action:'create_link',email,display_name:d.display_name.trim(),role:d.role})}catch(e){help.textContent=e.message||'Could not create link.'}
   });
  }
  function staffRoleForm(userId){
@@ -649,7 +659,8 @@ export function createCreatorMaster({render:hostRender,head,button,kpi,table,toa
   document.querySelector("#cm-form").onsubmit=e=>{e.preventDefault();const d=Object.fromEntries(new FormData(e.target));Promise.resolve(onSave(d)).catch(err=>toast(err.message||"Save failed."))};
  }
  document.addEventListener("submit",e=>{
-  if(e.target.id==="gate-invite"){e.preventDefault();const f=e.target,d=Object.fromEntries(new FormData(f)),err=f.querySelector("[data-gate-error]");if(d.password!==d.confirm){err.textContent="Passwords do not match.";return}err.textContent="Saving password…";setPassword(d.password).then(async()=>{invite={status:"done"};await refreshData();render()}).catch(ex=>{err.textContent=ex.message||"Password could not be saved."});return}
+  if(e.target.id==='paste-setup'){e.preventDefault();const f=e.target;inviteToken=inviteRefFromHash(f.elements.link.value);if(!inviteToken){f.querySelector('p').textContent='Paste the complete setup link from your administrator.';return}f.reset();invite={status:'ready'};render();return}
+  if(e.target.id==="gate-invite"){e.preventDefault();const f=e.target,d=Object.fromEntries(new FormData(f)),err=f.querySelector("[data-gate-error]");if(d.password!==d.confirm){err.textContent="Passwords do not match.";return}err.textContent="Saving password…";if(f.querySelector('button').disabled)return;f.querySelector('button').disabled=true;acceptInvite(inviteToken).then(()=>setPassword(d.password)).then(async()=>{inviteToken=null;invite={status:"done"};await refreshData();render()}).catch(ex=>{f.querySelector("button").disabled=false;err.textContent=ex.message||"Password could not be saved."});return}
   if(e.target.id!=="gate-login"||mode==="demo")return;
   e.preventDefault();
   const d=new FormData(e.target),err=e.target.querySelector("[data-gate-error]");
@@ -681,7 +692,7 @@ export function createCreatorMaster({render:hostRender,head,button,kpi,table,toa
   if(d.cmAction==="rosteradd"){rosterAddForm();return}
   if(d.cmAction==="invite"){inviteForm();return}
   if(d.cmStaffRole){staffRoleForm(d.cmStaffRole);return}
-  if(d.cmStaffResend){openForm("Resend invitation",'<div class="note">A new invitation email will be sent to <strong>'+esc(d.cmStaffResend)+'</strong>. The link lets them set their own password.</div>',async()=>{await staffAdmin({action:'resend',email:d.cmStaffResend,app_url:location.origin});await loadStaffDir();toast("Invitation resent.")});return}
+  if(d.cmStaffResend){const u=staffDir.find(s=>s.email===d.cmStaffResend);if(!u)return;openForm('New setup link','<p>Replace the previous setup link for '+esc(u.email)+'? Send the new link privately.</p>',()=>issueSetup({action:'replace_link',email:u.email,user_id:u.user_id}));return}
   if(d.cmStaffRevoke){const s=staffDir.find(x=>x.user_id===d.cmStaffRevoke);openForm("Revoke access",'<div class="note warning">Revoke access for <strong>'+esc(s?.display_name||s?.email||"this member")+'</strong>? They will immediately lose access to live data.</div>',async()=>{await staffAdmin({action:'revoke',user_id:d.cmStaffRevoke});await loadStaffDir();toast("Access revoked.")});return}
   if(d.cmStaffReinstate){openForm("Reinstate staff member",label("Role",select("role",["admin","management","ccm"],(staffDir.find(x=>x.user_id===d.cmStaffReinstate)?.role)||"ccm")),async d2=>{await staffAdmin({action:'update',user_id:d.cmStaffReinstate,role:d2.role,});await staffAdmin({action:'reinstate',user_id:d.cmStaffReinstate});await loadStaffDir();toast("Access reinstated.")});return}
   if(d.cmAction==="newcreator"){creatorForm();return}
