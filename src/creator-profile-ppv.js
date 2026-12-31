@@ -345,7 +345,7 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
   });
   let h='<section class="panel"><h2>Scripts (by tag)</h2><div data-cpp-scripts-body><p class="muted">Loading scripts by tag…</p></div></section>';
   h+='<section class="panel"><h2>PPV Tech</h2><div data-cpp-tech-body><p class="muted">Loading PPV Tech…</p></div></section>';
-  h=tracking.panel(creatorId)+h;
+  h=tracking.panel(creatorId)+'<ccm-social-weeks data-creator="'+esc(creatorId)+'"></ccm-social-weeks>'+h;
   if(!monthlyShown)h=ppvMonthly(creatorId)+h;
   h+='<section class="panel"><h2>PPV history</h2><div data-cpp-visible>'+historyCards(null)+'</div><details class="cpp-history"><summary style="font-size:14px;font-weight:650;cursor:pointer;padding:12px 0">Filters, purchases and sends</summary><div data-cpp-ppv-body></div></details></section>';
   return h;
