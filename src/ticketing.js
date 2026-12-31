@@ -1,3 +1,4 @@
+import {creatorPhoto} from './creator-photos.js';
 // Live CCM ticketing on top of authenticated RPCs and RLS views.
 // Never writes ticket tables directly; department memberships are deactivated (enabled=false), never deleted.
 import * as t from './supabase-historical.js';
@@ -91,11 +92,11 @@ function table(headers,rows){return '<div class="tablewrap"><table><thead><tr>'+
 function ticketTable(ts,title){
  return '<div class="panel" style="padding:0;overflow:hidden"><div class="tablehead"><h2>'+esc(title)+'</h2><span class="muted">'+ts.length+' live records</span></div>'+table(
   ["Ticket","Creator","Requesting CCM","Department / owner","Priority","Status","Due / follow-up"],
-  ts.map(tk=>'<tr data-tk="'+esc(tk.id)+'"><td><strong>'+esc(tk.title)+'</strong><small>#'+esc(tk.ticket_no)+' · '+esc(tk.request_type)+'</small></td><td>'+esc(tk.creator_name||creatorName(tk.creator_id))+'</td><td>'+esc(staffName(tk.requester_id))+'</td><td>'+esc(departmentName(tk.department_id))+'<br><small>'+esc(staffName(tk.owner_id))+'</small></td><td>'+priorityBadge(tk.priority)+'</td><td>'+statusBadge(tk.status)+(isOverdue(tk)?" "+badge("Overdue","red"):"")+'</td><td class="'+(isOverdue(tk)?"danger":"")+'">'+fmt(tk.due_at)+'<br><small>Follow-up '+fmt(tk.follow_up_at)+'</small></td></tr>')
+  ts.map(tk=>'<tr data-tk="'+esc(tk.id)+'"><td><strong>'+esc(tk.title)+'</strong><small>#'+esc(tk.ticket_no)+' · '+esc(tk.request_type)+'</small></td><td><span class="inline">'+creatorPhoto(tk.creator_id,tk.creator_name||creatorName(tk.creator_id))+esc(tk.creator_name||creatorName(tk.creator_id))+'</span></td><td>'+esc(staffName(tk.requester_id))+'</td><td>'+esc(departmentName(tk.department_id))+'<br><small>'+esc(staffName(tk.owner_id))+'</small></td><td>'+priorityBadge(tk.priority)+'</td><td>'+statusBadge(tk.status)+(isOverdue(tk)?" "+badge("Overdue","red"):"")+'</td><td class="'+(isOverdue(tk)?"danger":"")+'">'+fmt(tk.due_at)+'<br><small>Follow-up '+fmt(tk.follow_up_at)+'</small></td></tr>')
  )+'</div>';
 }
 function boardCard(tk){
- return '<article class="kanban-card '+(isOverdue(tk)?"late":"")+'"><div class="kan-card-top"><small>#'+esc(tk.ticket_no)+'</small>'+priorityBadge(tk.priority)+overdueBadge(tk)+'</div><button class="kan-title" data-tk="'+esc(tk.id)+'">'+esc(tk.title)+'</button><div class="kan-creator"><span class="kan-avatar">'+esc((tk.creator_name||creatorName(tk.creator_id)).split(" ").map(n=>n[0]).slice(0,2).join(""))+'</span><strong>'+esc(tk.creator_name||creatorName(tk.creator_id))+'</strong></div><div class="kan-team">'+esc(departmentName(tk.department_id))+' · '+esc(tk.request_type)+'</div><div class="kan-owners"><div><span>CCM</span><b>'+esc(staffName(tk.requester_id))+'</b></div><div><span>Owner</span><b>'+esc(staffName(tk.owner_id))+'</b></div></div><div class="kan-dates"><div><span>Due</span><b class="'+(isOverdue(tk)?"danger":"")+'">'+fmt(tk.due_at)+'</b></div><div><span>Follow-up</span><b>'+fmt(tk.follow_up_at)+'</b></div></div><div class="kan-card-actions">'+btn("Open ticket",'data-tk="'+esc(tk.id)+'"',"small")+'</div></article>';
+ return '<article class="kanban-card '+(isOverdue(tk)?"late":"")+'"><div class="kan-card-top"><small>#'+esc(tk.ticket_no)+'</small>'+priorityBadge(tk.priority)+overdueBadge(tk)+'</div><button class="kan-title" data-tk="'+esc(tk.id)+'">'+esc(tk.title)+'</button><div class="kan-creator">'+creatorPhoto(tk.creator_id,tk.creator_name||creatorName(tk.creator_id))+'<strong>'+esc(tk.creator_name||creatorName(tk.creator_id))+'</strong></div><div class="kan-team">'+esc(departmentName(tk.department_id))+' · '+esc(tk.request_type)+'</div><div class="kan-owners"><div><span>CCM</span><b>'+esc(staffName(tk.requester_id))+'</b></div><div><span>Owner</span><b>'+esc(staffName(tk.owner_id))+'</b></div></div><div class="kan-dates"><div><span>Due</span><b class="'+(isOverdue(tk)?"danger":"")+'">'+fmt(tk.due_at)+'</b></div><div><span>Follow-up</span><b>'+fmt(tk.follow_up_at)+'</b></div></div><div class="kan-card-actions">'+btn("Open ticket",'data-tk="'+esc(tk.id)+'"',"small")+'</div></article>';
 }
 function boardLanes(rows){
  return '<div class="kanban-scroll" tabindex="0" role="region" aria-label="Live kanban board"><div class="kanban-lanes">'+STATUS_LANES.map(status=>{
@@ -305,7 +306,7 @@ function notificationsView(){
 function creatorProfile(cid){
  let ts=state.tickets.filter(x=>x.creator_id===cid);
  let c=state.creators.find(x=>x.id===cid);
- let h=head(c?(c.display_name||"Creator"):"Creator 360","Live ticket history for this creator.",btn("Back to Creators",'data-tk-back',""))+
+ let h='<div class="inline" style="align-items:center">'+creatorPhoto(cid,c?.display_name||'Creator',68)+'<div style="flex:1;min-width:0">'+head(c?(c.display_name||"Creator"):"Creator 360","Live ticket history for this creator.",btn("Back to Creators",'data-tk-back',""))+'</div></div>'+
   '<div class="kpis">'+kpi("Open requests",ts.filter(x=>x.status!=="Completed").length,"Portfolio")+kpi("Overdue",ts.filter(isOverdue).length,"Needs attention")+kpi("Completed",ts.filter(x=>x.status==="Completed").length,"Verified")+kpi("Recurring patterns",state.recurring.filter(r=>r.creator_id===cid).length,"Detected")+'</div>'+ticketTable(ts,"Creator ticket history");
  const ppv=hooks.profilePpv;
  if(ppv){
