@@ -16,6 +16,7 @@ const PRO_NOTE='Waiting for PRO';
 function sleep(ms){return new Promise(r=>setTimeout(r,ms))}
 
 export function createCreatorProfilePpv({render,toast,showModal,openForm,label,input,area,btn}){
+ const tracking=createSocialTracking();
  const state={
   creatorId:null,accounts:[],generation:0,
   scripts:null,scriptsState:'idle',scriptsError:null,
@@ -344,6 +345,7 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
   });
   let h='<section class="panel"><h2>Scripts (by tag)</h2><div data-cpp-scripts-body><p class="muted">Loading scripts by tag…</p></div></section>';
   h+='<section class="panel"><h2>PPV Tech</h2><div data-cpp-tech-body><p class="muted">Loading PPV Tech…</p></div></section>';
+  h=tracking.panel(creatorId)+h;
   if(!monthlyShown)h=ppvMonthly(creatorId)+h;
   h+='<section class="panel"><h2>PPV history</h2><div data-cpp-visible>'+historyCards(null)+'</div><details class="cpp-history"><summary style="font-size:14px;font-weight:650;cursor:pointer;padding:12px 0">Filters, purchases and sends</summary><div data-cpp-ppv-body></div></details></section>';
   return h;
@@ -362,6 +364,7 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
   renderTechBody();if(state.ppvState==='waiting'&&state.accounts.length)loadPpv();else renderPpvBody()
  }
  function resetFor(creatorId){
+  tracking.reset();
   state.waitingForScriptAccounts=false;scriptViews.delete('profile-'+state.creatorId);state.generation++;state.creatorId=creatorId;state.accounts=[];
   state.scripts=null;state.scriptsState='idle';state.scriptsError=null;
   state.extendedHistory=false;state.ppvMonths=[];state.ppvState='idle';state.ppvError=null;state.ppvLoadingMonth=null;state.ppvComplete=false;state.ppvPage={mass:0,unlock:0};
@@ -447,4 +450,65 @@ if(typeof document!=='undefined'&&document.addEventListener){
  const y=root.querySelector('.sgscroll')?.scrollTop||0,pos=el.selectionStart;const next=document.createElement('div');next.innerHTML=compactScripts(scope,v.groups,v.accounts);const box=next.firstElementChild;root.replaceWith(box);const target=box.querySelector(field?'[data-sg-field="'+field+'"]':'[data-sg-action="'+action+'"]');target?.focus({preventScroll:true});if(field==='q')target?.setSelectionRange(pos,pos);if(!field&&box.querySelector('.sgscroll'))box.querySelector('.sgscroll').scrollTop=y;
  }
  for(const type of ['click','input','change'])document.addEventListener(type,sgEvent);
+}
+
+
+// Imported attribution uses currency units and daily observations, separate from PPV.
+function createSocialTracking(){
+ let view=null;
+ const metric=['daily_rev','daily_clicks','daily_subs'], labels=['Tracked revenue','Clicks','Subscribers'];
+ const fmt=(n,i)=>n==null?'—':i===0?n.toLocaleString('en-US',{style:'currency',currency:'USD'}):n.toLocaleString('en-US');
+ const text=x=>String(x??'').trim(), uniq=list=>[...new Set(list)].sort(), pad=n=>String(n).padStart(2,'0');
+ const pretty=m=>new Date(m+'-01T00:00:00Z').toLocaleDateString('en-GB',{month:'short',year:'numeric',timeZone:'UTC'});
+ const host=v=>typeof document==='undefined'?null:document.querySelector('[data-social-tracking="'+v.id+'"]');
+ function monthWindow(month,last){const [year,m]=month.split('-').map(Number), prev=m===1?(year-1)+'-12':year+'-'+pad(m-1), full=new Date(Date.UTC(year,m,0)).getUTCDate(),prior=new Date(Date.UTC(year,m-1,0)).getUTCDate(),end=last.startsWith(month)?Number(last.slice(-2)):full;return {prev,end,prevEnd:end===full?prior:Math.min(end,prior)}}
+ function total(rows,i){let sum=0,seen=false;for(const r of rows){const n=r[metric[i]];if(n!=null&&Number.isFinite(+n)){sum+=+n;seen=true}}return seen?sum:null}
+ function trend(now,then){if(now==null||then==null)return 'No comparison';if(now===then)return 'Unchanged';const up=now>then;return `<span style="color:var(--${up?'good':'danger'})">${up?'↑ Up':'↓ Down'} ${then>0?(Math.abs(now-then)*100/then).toFixed(1)+'%':'from '+then.toLocaleString('en-US')}</span>`}
+ function decorate(row){const raw=text(row.platform),social=row.ccm_sheet_socials?.[0]||{},network=({twitch:'Twitch',tiktok:'TikTok',youtube:'YouTube','instagram clips':'Instagram','oftv to main connversion':'OFTV to Main Conversion'})[raw.toLowerCase()]||raw||'Unspecified';const status=!row.account_status?'Unspecified':/^\d+$/.test(row.account_status)?'Needs review':row.account_status;const account=row.account_type.toUpperCase()+' · @'+row.url.split('/')[3];const service=row.service_type||'Unspecified';const hay=[row.label,row.url,network,raw,network==='X'?'Twitter':'',social.profile_url,social.handle,account,service,status].join(' ').toLowerCase();return {...row,network,account,status,service,social,hay}}
+ function clear(v){Object.assign(v,{q:'',platforms:new Set(),account:'',service:'',status:'',page:0,sort:0,dir:-1,metric:0})}
+ async function load(v,initial){const seq=++v.seq;v.error=false;v.loading=true;draw(v);try{
+ if(initial){const rows=await t.mcAll('ccm_sheet_links','id,account_type,url,platform,label,link_created_on,service_type,account_status,metadata_as_of,imported_at,ccm_sheet_socials(profile_url,handle)','id',{creator_id:'eq.'+v.id});if(v!==view||seq!==v.seq)return;v.links=rows.map(decorate);v.last=rows.map(r=>r.metadata_as_of).filter(Boolean).sort().pop();v.month=v.last?.slice(0,7);v.ready=true}
+ if(!v.links.length||!v.month)return;
+ const {prev,end,prevEnd}=monthWindow(v.month,v.last),chunks=[];for(let i=0;i<v.links.length;i+=25)chunks.push(v.links.slice(i,i+25).map(x=>x.id).join(','));
+ const sets=await Promise.all(chunks.map(ids=>t.mcAll('ccm_sheet_daily','link_id,observed_on,daily_rev,daily_subs,daily_clicks','observed_on,link_id',{link_id:'in.('+ids+')',and:'(observed_on.gte.'+prev+'-01,observed_on.lte.'+v.month+'-'+pad(end)+')'})));
+ if(v!==view||seq!==v.seq)return;
+ const by=new Map(v.links.map(x=>[x.id,{current:[],prior:[]}]));for(const r of sets.flat()){const bucket=by.get(r.link_id);if(!bucket)continue;if(r.observed_on.startsWith(v.month))bucket.current.push(r);else if(r.observed_on<=prev+'-'+pad(prevEnd))bucket.prior.push(r)}
+ for(const l of v.links){Object.assign(l,by.get(l.id));l.values=metric.map((_,i)=>total(l.current,i))}
+ }catch{if(seq===v.seq)v.error=true}finally{if(seq===v.seq){v.loading=false;draw(v)}}}
+ function draw(v){if(view!==v)return;const root=host(v);if(!root)return;
+ const top='<div class="st-flex"><h2>Socials &amp; Tracking</h2><small class="muted">'+(v.last?'Imported through '+esc(v.last)+' · '+v.links.length+' links':'Imported links')+'</small></div>';
+ if(v.error||v.loading||!v.links?.length){root.innerHTML=top+(v.error?'<p role="alert">Could not read tracking data. Check your staff access. <button type="button" data-st="retry">Retry</button></p>':v.loading?'<p role="status">Loading creator links and performance…</p>':'<p class="muted">No verified tracking links are available for this creator.</p>');root.onclick=e=>{if(e.target.closest('[data-st="retry"]'))load(v,!v.ready)};return}
+ const select=(key,title)=>`<label>${title}<select data-st-field="${key}"><option value="">All</option>${uniq(v.links.map(l=>l[key])).map(x=>`<option ${v[key]===x?'selected':''}>${esc(x)}</option>`).join('')}</select></label>`;
+ const platforms=uniq(v.links.map(l=>l.network));const campaigns=x=>/conversion|campaign|linkhost|paid ads|domain|all platforms/i.test(x);
+ const chips=group=>platforms.filter(x=>campaigns(x)===group).map(x=>`<button type="button" data-st="network" data-val="${esc(x)}" aria-pressed="${v.platforms.has(x)}">${esc(x)} <small>${v.links.filter(l=>l.network===x).length}</small></button>`).join('');
+ const networks=chips(false),campaign=chips(true);
+ root.innerHTML=top+`<div class="st-tools"><label>Search links<input data-st-field="q" type="search" value="${esc(v.q)}" placeholder="Name, @handle, platform or URL"></label><label>Month<input type="month" data-st-field="month" max="${v.last.slice(0,7)}" value="${v.month}"></label>${select('account','Account')}${select('service','Service')}${select('status','Status')}<button type="button" data-st="clear">Reset</button></div><div class="st-chips"><button type="button" data-st="all" aria-pressed="${!v.platforms.size}">All platforms</button>${networks}</div>${campaign?'<div class="st-chips"><small>Campaigns &amp; other</small>'+campaign+'</div>':''}<div data-st-results></div>`;
+ const results=()=>{const box=root.querySelector('[data-st-results]');if(!box)return;box.innerHTML=renderTrackingResults(v,{metric,labels,total,fmt,pretty,trend,monthWindow,uniq,pad})};results();
+ root.oninput=e=>{if(e.target.dataset.stField==='q'){v.q=e.target.value;v.page=0;results()}};
+ root.onchange=e=>{let el=e.target,k=el.dataset.stField;if(!['account','status','service','month','metric'].includes(k))return;if(k==='month'){if(!el.value||!el.validity.valid){el.value=v.month;return}v.month=el.value;v.page=0;load(v,false);return}v[k]=k==='metric'?Number(el.value):el.value;v.page=0;results();if(k==='metric')boxFocus('[data-st-field="metric"]')};
+ function boxFocus(selector){root.querySelector(selector)?.focus({preventScroll:true})}
+ root.onclick=e=>{const b=e.target.closest('[data-st]');if(!b)return;const {st:k,val:x}=b.dataset;
+ if(k==='clear'){const reload=v.month!==v.last.slice(0,7);clear(v);v.month=v.last.slice(0,7);if(reload)load(v,false);else{draw(v);boxFocus('[data-st-field="q"]')}return}
+ if(k==='network'||k==='all'){if(k==='all')v.platforms.clear();else if(v.platforms.has(x))v.platforms.delete(x);else v.platforms.add(x);v.page=0;for(const el of root.querySelectorAll('[data-st="network"],[data-st="all"]'))el.setAttribute('aria-pressed',el.dataset.st==='all'?!v.platforms.size:v.platforms.has(el.dataset.val))}
+ else if(k==='sort'){v.dir=v.sort===Number(x)?-v.dir:-1;v.sort=Number(x);v.page=0}
+ else if(k==='prev'||k==='next')v.page+=k==='prev'?-1:1;else return;results();if(k==='sort')boxFocus('[data-st="sort"][data-val="'+x+'"]');if(k==='prev'||k==='next')boxFocus('[data-st="'+k+'"]:not(:disabled),[data-st="'+(k==='next'?'prev':'next')+'"]:not(:disabled)')};
+ }
+ return {reset(){view=null},panel(id){if(!/^[a-f0-9-]{36}$/i.test(String(id))||!t.signedIn?.())return '';if(!view||view.id!==id){view={id,seq:0};clear(view)}const v=view;queueMicrotask(()=>{if(view!==v||!host(v))return;if(!v.seq)load(v,true);else draw(v)});return '<section class="panel st-profile" data-social-tracking="'+esc(id)+'"></section>'}};
+}
+function renderTrackingResults(v,{metric,labels,total,fmt,pretty,trend,monthWindow,uniq,pad}){
+ const terms=v.q.toLowerCase().trim().split(/\s+/).map(x=>x.replace(/^@/,''));
+ const list=v.links.filter(l=>(!v.platforms.size||v.platforms.has(l.network))&&['account','service','status'].every(k=>!v[k]||l[k]===v[k])&&terms.every(q=>l.hay.includes(q)));
+ const hint=`<div class="st-flex"><span role="status">${list.length} of ${v.links.length} tracking links · ${new Set(list.map(l=>l.social.profile_url).filter(Boolean)).size} profiles</span><small>Last import ${esc(v.links.map(l=>l.imported_at).sort().pop()?.slice(0,10))}</small></div>`;
+ if(!list.length)return hint+'<p>No links match these filters. <button type="button" data-st="clear">Reset filters</button></p>';
+ const {prev,end,prevEnd}=monthWindow(v.month,v.last),now=list.flatMap(l=>l.current),prior=list.flatMap(l=>l.prior);
+ const coverage=new Set(now.map(r=>r.observed_on)).size,comparison=new Set(prior.map(r=>r.observed_on)).size;
+ const cards=metric.map((_,i)=>{const value=total(now,i),last=total(prior,i);return `<div><small>${labels[i]}</small><strong>${fmt(value,i)}</strong><small>${coverage===end&&comparison===prevEnd?trend(value,last):'Incomplete period'} · ${fmt(last,i)} prior</small></div>`}).join('');
+ const accounts=uniq(list.map(l=>l.account)).map(a=>{const rows=list.filter(l=>l.account===a).flatMap(l=>l.current);return `<div class="st-account"><b>${esc(a)}</b>${metric.map((_,i)=>`<span>${fmt(total(rows,i),i)} ${['tracked','clicks','subs'][i]}</span>`).join('')}</div>`}).join('');
+ const points=Array.from({length:end},(_,j)=>{const day=v.month+'-'+pad(j+1),rows=now.filter(r=>r.observed_on===day);return {day,nums:metric.map((_,i)=>total(rows,i))}}),peak=Math.max(1,...points.map(p=>Math.abs(p.nums[v.metric]||0)));
+ const chart=now.length?`<div class="st-flex"><b>Daily performance</b><select aria-label="Chart measure" data-st-field="metric">${labels.map((l,i)=>`<option value="${i}" ${v.metric===i?'selected':''}>${l}</option>`).join('')}</select></div><div class="st-bars" role="img" aria-label="${labels[v.metric]} by day. Exact figures in daily table below.">${points.map(({day,nums})=>{const val=nums[v.metric];return `<span title="${day} · ${fmt(val,v.metric)}" style="height:${val==null?0:Math.max(3,100*Math.abs(val)/peak)}%;background:var(--${val<0?'danger':val===0?'line':'accent'})"></span>`}).join('')}</div><div class="st-flex"><small>1 ${pretty(v.month)}</small><small>${coverage} / ${end} days reported</small><small>${end} ${pretty(v.month)}</small></div><details><summary>Daily figures</summary><div class="st-scroll"><table><thead><tr><th>Date</th>${labels.map(x=>'<th>'+x+'</th>').join('')}</tr></thead><tbody>${points.map(p=>`<tr><td>${p.day}</td>${p.nums.map((n,i)=>'<td>'+fmt(n,i)+'</td>').join('')}</tr>`).join('')}</tbody></table></div></details>`:'<p class="muted">No daily figures for this selection. The links below remain available.</p>';
+ list.sort((a,b)=>{const x=a.values[v.sort],y=b.values[v.sort];return x==null?(y==null?0:1):y==null?-1:v.dir*(x-y)||a.url.localeCompare(b.url)});
+ const pageSize=10,pages=Math.ceil(list.length/pageSize);v.page=Math.max(0,Math.min(pages-1,v.page));
+ const anchor=(url,label)=>/^https:\/\/[a-z0-9.-]+\//i.test(url)?`<a href="${esc(url)}" target="_blank" rel="noopener noreferrer" title="${esc(url)}">${esc(label||url)} ↗</a>`:'—';
+ const rows=list.slice(v.page*pageSize,(v.page+1)*pageSize).map(l=>`<tr><td><b>${esc(l.network)}</b><br>${anchor(l.social.profile_url,l.social.handle||l.social.profile_url?.replace('https://',''))}</td><td>${anchor(l.url,l.label||l.url.split('/').pop())}<small>${esc(l.account)} · ${esc(l.service)} · ${esc(l.status)}</small><small>${esc(l.url.replace('https://onlyfans.com/',''))}${l.link_created_on?' · Created '+esc(l.link_created_on):''}</small></td>${l.values.map((n,i)=>`<td>${fmt(n,i)}</td>`).join('')}</tr>`).join('');
+ return hint+`<div class="st-range">1–${end} ${pretty(v.month)} compared with 1–${prevEnd} ${pretty(prev)}</div><div class="st-cards">${cards}</div>${accounts}${chart}<div class="st-scroll" tabindex="0" role="region" aria-label="Filtered tracking links"><table><thead><tr><th>Source / profile</th><th>Tracking link</th>${labels.map((x,i)=>`<th ${v.sort===i?'aria-sort="'+(v.dir<0?'descending':'ascending')+'"':''}><button type="button" data-st="sort" data-val="${i}">${x} ${v.sort===i?(v.dir<0?'↓':'↑'):'↕'}</button></th>`).join('')}</tr></thead><tbody>${rows}</tbody></table></div>${pages>1?`<div class="st-flex"><button type="button" data-st="prev" ${!v.page?'disabled':''}>Previous</button> Page ${v.page+1} of ${pages} <button type="button" data-st="next" ${v.page+1===pages?'disabled':''}>Next</button></div>`:''}<p class="muted">Daily link attribution only. Missing figures appear as —. Do not add these figures to Infloww sales.</p>`;
 }
