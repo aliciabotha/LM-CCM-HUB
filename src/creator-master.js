@@ -1,4 +1,4 @@
-import {profileCalendar} from './model-calendar-live.js';
+import {profileCalendar,creatorDaySummary} from './model-calendar-live.js';
 import {revenuePanel,ppvMonthly} from './revenue-performance.js';
 import {creatorPhoto} from './creator-photos.js';
 import {configured,signedIn,currentRole,currentUserId,login,logout,disconnect,acceptInvite,inviteRefFromHash,clearInviteRef,setPassword,staffAdmin,loadStaffDirectory,loadMasterCreators,loadMembershipRecords,loadMappingAccounts,loadMappingRejections,loadAuditEvents,restInsert,restUpdate,rpc,socialMappingCommand,reassignAccount,insertMappingRejection,restoreMappingRejection,loadInflowwAccounts,inflowwAccountCommand,loadAccountObservations,loadImportReports,loadCcmNameRoster,ccmNameCommand,loadPpvTech,ppvTechWrite} from './supabase-historical.js';
@@ -107,12 +107,28 @@ export function createCreatorMaster({render:hostRender,head,button,kpi,table,toa
   if(tab==="Staff")return h+staffView();
   return h+auditView();
  }
+ let viewOwner=null,layout='grid';
+ function creatorLayout(){
+  const user=currentUserId();if(user!==viewOwner){viewOwner=user;layout='grid';try{if(localStorage.getItem('ccm.creatorLayout.'+user)==='list')layout='list'}catch{}}
+  return layout;
+ }
+ function directorySwitch(){
+  return '<div class="cr-switch" role="group" aria-label="Creator view">'+['grid','list'].map(v=>'<button type="button" data-cm-action="layout" data-layout="'+v+'" aria-pressed="'+(creatorLayout()===v)+'"><svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true" fill="currentColor"><path d="'+(v==='grid'?'M1 1h6v6H1zM9 1h6v6H9zM1 9h6v6H1zM9 9h6v6H9z':'M1 2h2v2H1zM5 2h10v2H5zM1 7h2v2H1zM5 7h10v2H5zM1 12h2v2H1zM5 12h10v2H5z')+'"/></svg>'+(v==='grid'?'Grid':'List')+'</button>').join('')+'</div>';
+ }
+ function creatorCards(rows){
+  return '<div class="cr-cards">'+rows.map(c=>{
+   const id=esc(c.id),manager=nameRoster.find(n=>n.id===c.ccm_name_id)?.name||activeMembershipsFor(c.id).map(m=>staffName(m.user_id)).join(', ')||(c.ccm_name_id?'Assigned':'Unassigned');
+   const count=(v,txt)=>'<div><b>'+esc(v)+'</b><span class="cr-sub">'+txt+'</span></div>';
+   return '<article class="cr-card" data-cm-expand="'+id+'" aria-label="'+esc(c.display_name)+'"><div class="cr-top">'+creatorPhoto(c.id,c.display_name,68)+'<div><h3>'+esc(c.display_name)+'</h3><div class="cr-sub">CCM · '+esc(manager)+'</div>'+(c.archived_at?'<span class="badge gray">Archived</span>':statusPill(c.status))+'</div></div><div class="cr-counts">'+count(iwAccountsError?'—':iwFor(c.id).filter(a=>!a.archived_at).length,'Active Infloww')+count(accountsFor(c.id).filter(a=>!a.archived_at).length,'Active social')+'</div>'+creatorDaySummary(c.display_name)+'<button class="cr-open" type="button" data-cm-open="'+id+'" aria-label="Open profile for '+esc(c.display_name)+'">Open profile</button></article>';
+  }).join('')+'</div>';
+ }
  function creatorsView(){
   const rows=filterCreators();
-  let h='<div class="pane"><div class="filters"><label>Find<input data-cm-cfilter="q" value="'+esc(creatorFilter.q)+'" placeholder="Name or ID"></label><label>Status<select data-cm-cfilter="status">'+["","active","inactive","departed"].map(s=>'<option value="'+esc(s)+'" '+(creatorFilter.status===s?"selected":"")+'>'+esc(s||"All statuses")+'</option>').join("")+'</select></label><label>Archived<select data-cm-cfilter="archive"><option value="active" '+(creatorFilter.archive==="active"?"selected":"")+'>Not archived</option><option value="archived" '+(creatorFilter.archive==="archived"?"selected":"")+'>Archived only</option><option value="all" '+(creatorFilter.archive==="all"?"selected":"")+'>All</option></select></label>'+(isAdmin()?button("＋ New creator",'data-cm-action="newcreator"',"primary"):"")+'</div></div>';
+  let h='<div class="pane"><div class="cr-toolbar"><label>Find<input data-cm-cfilter="q" value="'+esc(creatorFilter.q)+'" placeholder="Name or ID"></label><label>Status<select data-cm-cfilter="status">'+["","active","inactive","departed"].map(s=>'<option value="'+esc(s)+'" '+(creatorFilter.status===s?"selected":"")+'>'+esc(s||"All statuses")+'</option>').join("")+'</select></label><label>Archived<select data-cm-cfilter="archive"><option value="active" '+(creatorFilter.archive==="active"?"selected":"")+'>Not archived</option><option value="archived" '+(creatorFilter.archive==="archived"?"selected":"")+'>Archived only</option><option value="all" '+(creatorFilter.archive==="all"?"selected":"")+'>All</option></select></label>'+directorySwitch()+(isAdmin()?button("＋ New creator",'data-cm-action="newcreator"',"primary"):"")+'</div></div>';
   if(isAdmin()&&unmapped().length)h+='<div class="pane"><div class="actions"><strong>'+unmapped().length+' source accounts still need a creator</strong>'+button("Review account mapping",'data-cm-tab="Account mapping"',"primary")+'</div><p class="muted">Open the mapping review to approve safe name-based suggestions. Accounts without a reliable match stay unmapped for manual review.</p></div>';
-  h+='<div class="kpis">'+kpi("Creators shown",rows.length,creators.length+" total in live database")+kpi("Mapped accounts",accounts.filter(a=>!a.archived_at&&a.creator_id).length,"of "+accounts.filter(a=>!a.archived_at).length+" active source accounts")+kpi("Unmapped",unmapped().length,"Awaiting review")+'</div>';
-  if(!rows.length)return h+'<div class="pane">No creators match. '+(creators.length?"Adjust the filters.":"Create the first creator record.")+'</div>';
+  h+='<div class="kpis">'+kpi("Creators shown",rows.length,creators.length+" available to you")+kpi("Mapped accounts",accounts.filter(a=>!a.archived_at&&a.creator_id).length,"of "+accounts.filter(a=>!a.archived_at).length+" active source accounts")+kpi("Unmapped",unmapped().length,"Awaiting review")+'</div>';
+  if(!rows.length)return h+'<div class="pane">No creators match. '+(creators.length?"Adjust the filters.":"No records available for this account.")+'</div>';
+  if(creatorLayout()==="grid")return h+creatorCards(rows);
   return h+table(["Creator","Status","FIN ID","Infloww ID","Infloww accounts","Social accounts","CCMs",""],rows.map(c=>{
    return '<tr data-cm-expand="'+c.id+'"><td><span class="inline">'+creatorPhoto(c.id,c.display_name)+'<strong>'+esc(c.display_name)+'</strong></span>'+(c.archived_at?' <span class="badge gray">Archived '+dayOnly(c.archived_at)+'</span>':"")+'</td><td>'+statusPill(c.status)+'</td><td>'+esc(c.fin_creator_id||"—")+'</td><td>'+esc(c.infloww_creator_id||"—")+'</td><td>'+iwFor(c.id).length+'</td><td>'+accountsFor(c.id).length+'</td><td>'+ccmCell(c)+'</td><td class="si-actions">'+button("Open profile",'data-cm-open="'+c.id+'"',"small")+'</td></tr>';
   }));
@@ -678,6 +694,7 @@ export function createCreatorMaster({render:hostRender,head,button,kpi,table,toa
   const el=e.target.closest("[data-cm-tab],[data-cm-action],[data-cm-cfilter],[data-cm-mfilter],[data-cm-select],[data-cm-open],[data-cm-edit],[data-cm-archive],[data-cm-assign],[data-cm-nameassign],[data-cm-roster],[data-cm-editmap],[data-cm-expand],[data-cm-map],[data-cm-end],[data-cm-transfer],[data-cm-staffresend],[data-cm-staffrevoke],[data-cm-staffreinstate],[data-cm-staffrole],[data-cm-iw],[data-cm-queue],[data-cm-mapact],[data-cm-restore],[data-cm-hist]");
   if(!el)return;
   const d=el.dataset;
+  if(d.cmAction==='layout'){layout=d.layout==='list'?'list':'grid';try{localStorage.setItem('ccm.creatorLayout.'+currentUserId(),layout)}catch{}render();document.querySelector('.cr-switch [aria-pressed="true"]')?.focus({preventScroll:true});return}
   if(d.cmQueue){mappingFilter.queue=d.cmQueue;mappingPage=0;selected.clear();render();return}
   if(d.cmMapact){const [action,id,ver,proposed]=parseMappingAction(d.cmMapact);mappingActionForm(action,id,Number(ver),proposed||null);return}
   if(d.cmRestore){const [rejectionId]=d.cmRestore.split("|");restoreForm(rejectionId);return}
