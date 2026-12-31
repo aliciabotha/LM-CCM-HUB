@@ -44,11 +44,11 @@ async function refresh(){
  state.loading=true;state.error=null;
  try{
   const [tickets,templates,departments,slaRules,staff,creators,notifications,portfolio,workload,recurring,iwAccounts]=await Promise.all([
-   t.loadTicketMetrics(),t.loadTicketTemplates(),t.loadDepartments(),t.loadSlaRules(),t.loadStaffDirectory(),t.loadMasterCreators(),t.loadTicketNotifications(),t.loadTicketPortfolio(),t.loadTicketWorkload(),t.loadTicketRecurring(),t.loadInflowwAccounts().catch(()=>[])
+   t.loadTicketMetrics(),t.loadTicketTemplates(),t.loadDepartments(),t.loadSlaRules(),t.loadStaffDirectory(),t.loadMasterCreators(),t.loadTicketNotifications(),t.loadTicketPortfolio(),t.loadTicketWorkload(),t.loadTicketRecurring(),t.loadInflowwAccounts().catch(()=>null)
   ]);
   if(!Array.isArray(tickets)||!Array.isArray(templates)||!Array.isArray(departments))throw Error("Unexpected database response.");
   state.tickets=tickets;state.templates=templates.filter(x=>x.enabled);state.departments=departments;state.slaRules=slaRules;state.staff=staff;state.creators=creators;
-  state.notifications=notifications;state.portfolio=portfolio;state.workload=workload;state.recurring=recurring;state.iwAccounts=Array.isArray(iwAccounts)?iwAccounts:[];
+  state.notifications=notifications;state.portfolio=portfolio;state.workload=workload;state.recurring=recurring;state.iwUnavailable=!Array.isArray(iwAccounts);state.iwAccounts=Array.isArray(iwAccounts)?iwAccounts:[];
   try{state.members=await t.loadDepartmentMembers()}catch{state.members=[]}
   state.loaded=true;
  }catch(err){state.error=genericError(err)}
@@ -189,7 +189,7 @@ function dashboards(){
   '<div class="kpis">'+kpi("Open tickets",a.length,"Across all departments")+kpi("Overdue",a.filter(isOverdue).length,"Requires follow-up")+kpi("Ready for review",a.filter(x=>x.status==="Ready for Review").length,"Awaiting CCM verification")+kpi("Completed",state.tickets.filter(x=>x.status==="Completed").length,"Verified outcomes")+'</div>'+
   '<div class="split"><section class="panel"><h2>Department workload</h2>'+(state.workload.length?state.workload.map(w=>'<div class="barrow"><span>'+esc(departmentName(w.department_id))+'</span><div class="bar"><i style="width:'+Math.min(100,(w.open_count||0)/maxOpen*100)+'%"></i></div><strong>'+(w.open_count||0)+'</strong></div>').join(""):'<p class="muted">No live workload rows yet.</p>')+'</section>'+
   '<section class="panel"><h2>My portfolio (CCM)</h2>'+(state.portfolio.length?state.portfolio.map(p=>'<div class="listitem"><span>'+(p.requester_id===t.currentUserId()?"<strong>You</strong>":esc(staffName(p.requester_id)))+'</span><span>'+esc(p.open_count||0)+' open · '+esc(p.overdue_count||0)+' overdue · '+esc(p.review_count||0)+' review</span></div>').join(""):'<p class="muted">No portfolio rows are visible to you yet.</p>')+'</section></div>'+
-  '<div class="split"><section class="panel"><h2>Recurring requests</h2>'+(state.recurring.length?state.recurring.map(r=>'<div class="listitem"><span>'+esc(r.creator_name||creatorName(r.creator_id))+' · '+esc(departmentName(r.department_id))+' · '+esc(r.request_type||"")+'</span>'+badge((r.times_seen||0)+'x',"amber")+'</div>').join(""):'<p class="muted">No recurring patterns detected.</p>')+'</section>'+
+  '<div class="split"><section class="panel"><h2>Recurring requests</h2>'+(state.recurring.length?state.recurring.map(r=>'<div class="listitem"><span>'+esc(r.creator_name||creatorName(r.creator_id))+' · '+esc(departmentName(r.department_id))+' · '+esc(r.request_type||"")+'</span>'+badge((r.ticket_count??r.times_seen??0)+'x',"amber")+'</div>').join(""):'<p class="muted">No recurring patterns detected.</p>')+'</section>'+
   '<section class="panel"><h2>Pending approvals</h2>'+(pendingApprovals.length?pendingApprovals.map(tk=>'<div class="listitem"><button class="ticket-title" data-tk="'+esc(tk.id)+'">'+esc(tk.title)+'</button>'+statusBadge(tk.status)+'</div>').join(""):'<p class="muted">No creator approvals pending.</p>')+'</section></div>';
 }
 function runGlobalSearch(q){
