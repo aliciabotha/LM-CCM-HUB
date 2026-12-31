@@ -653,3 +653,13 @@ export async function revenuePilot(action,scope={}){
  if(!r.ok||!parsed||typeof parsed!=='object')throw edgeError('generic',r.status===401||r.status===403?'Administrator session required. Sign in again.':r.status===404?'Pilot backend not deployed.':'Pilot metadata request failed ('+r.status+'). No execution started.');
  return parsed;
 }
+
+// Returns temporary signed photo links from the private LM FIN photo bridge.
+export async function loadCreatorPhotos(creatorIds){
+ if(!token)throw Error('CCM session required');
+ const ids=[...new Set(creatorIds)].slice(0,50);
+ if(!ids.length)return {photos:[],expires_in:300};
+ const r=await fetch('https://psqbkhbtajekelgscgis.supabase.co/functions/v1/ccm-creator-photos',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({creator_ids:ids}),cache:'no-store',signal:AbortSignal.timeout(15000)});
+ if(!r.ok)throw Error('Creator photos temporarily unavailable');
+ return r.json();
+}
