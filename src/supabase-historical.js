@@ -673,3 +673,10 @@ export async function loadCreatorPhotos(creatorIds){
  if(!r.ok)throw Error('Creator photos temporarily unavailable');
  return r.json();
 }
+
+export async function readProfileHeaders(){return all('ccm_profile_headers','*','creator_id')}
+export async function patchProfileHeader(id,revision,patch){
+ if(!token||currentRole()!=='admin')throw Error('Super User access required.');
+ const r=await fetch(config.url+'/rest/v1/ccm_profile_headers?creator_id=eq.'+encodeURIComponent(id)+'&revision=eq.'+Number(revision),{method:'PATCH',headers:headers({'Content-Type':'application/json',Prefer:'return=representation'}),body:JSON.stringify(patch)});
+ if(!r.ok)throw Error('Unable to save this header. Check the values and permissions.');const rows=await r.json();if(rows.length!==1)throw Error('This profile changed. Close and refresh before editing again.');return rows[0];
+}
