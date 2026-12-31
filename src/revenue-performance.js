@@ -76,3 +76,43 @@ export function ppvSalesSummary(creator=null,selected=null,from=move(nowDay(),-7
  });
  return '<section class="panel"><h2>PPV sales</h2><p class="muted">'+esc(from)+' through '+move(to,-1)+' UTC · Paid message purchases, including pending settlement, before refunds. All employees.</p><div id="'+id+'" aria-live="polite">Loading booked sales…</div></section>';
 }
+
+export function ppvPeriods(today=nowDay()){
+ const start=today.slice(0,7)+'-01',prev=move(start,-1).slice(0,7)+'-01',n=Math.min(span(start,today),span(prev,start));
+ return {today,start,prev,n,endA:move(start,n),endB:move(prev,n)};
+}
+export function ppvChange(a,b){
+ if(!a.full||!b.full)return ['—','Missing comparison data',''];
+ if(!b.messages)return a.messages>0?['↑ New','Sales started','up']:['→ 0%','No change',''];
+ const p=100*(a.messages-b.messages)/Math.abs(b.messages);
+ return [p===0?'→ 0%':(p>0?'↑ ':'↓ ')+(Math.abs(p)<.05?'<0.1':Math.abs(p).toFixed(1))+'%',p>0?'Growth':p<0?'Decline':'No change',p>0?'up':p<0?'down':''];
+}
+export function ppvMonthly(creator=null){
+ if(!roles())return '';
+ const {today,start,prev,n,endA,endB}=ppvPeriods(),user=currentUserId(),id='monthly-'+(++ppvVersion);
+ const label=d=>new Date(d+'T00:00:00Z').toLocaleDateString('en-GB',{month:'short',year:'numeric',timeZone:'UTC'});
+ const current=label(start),previous=label(prev),day=span(start,today);
+ queueMicrotask(async()=>{
+  const root=document.getElementById(id);if(!root||!roles()||user!==currentUserId())return;
+  const key=JSON.stringify(['months',user,creator,today]);let hit=ppvSummaryCache.get(key);
+  if(!hit||Date.now()-hit.time>45000){hit={time:Date.now(),promise:rpc('ccm_performance_read',{p_from:move(today,-31),p_to:today,p_creator:creator})};ppvSummaryCache.set(key,hit)}
+  try{const d=await hit.promise;if(!root.isConnected||user!==currentUserId()||!roles())return;
+   const ac=d.accounts,groups=creator?ac.map(a=>({name:a.source_name||a.account_type,list:[a]})):d.creators.map(z=>({name:z.display_name,list:ac.filter(a=>a.creator_id===z.id)}));
+   if(!ac.length){root.textContent='No linked accounts available.';return}
+   const data={days:d.days.filter(r=>r.endpoint==='transactions'&&r.day>=prev&&r.day<today)};
+   let html='';for(const c of currencyList(data)){
+    const stats=list=>{const ids=list.map(a=>a.id),get=(s,e)=>aggregate(data,ids,c,s,e);return {a:get(start,today),b:get(prev,start),change:n?ppvChange(get(start,endA),get(prev,endB)):['—','No completed days yet','']}};
+    const amount=x=>!x.expected?'—':!x.tx?'Unavailable':!x.full?'<span title="Incomplete data">'+esc(money(x.messages,c))+' *</span>':esc(money(x.messages,c));
+    const delta=([v,h,k])=>'<span class="pmchange '+k+'" title="'+esc(h)+'">'+esc(v)+'</span>';
+    const all=stats(ac);const entries=groups.map(g=>({...g,...stats(g.list)}));
+    const collected=entries.filter(g=>g.a.full&&g.b.full).length;
+    html+='<div class="pmgrid"><div><small>'+current+' · to date</small><strong>'+amount(all.a)+'</strong></div><div><small>'+previous+' · full month</small><strong>'+amount(all.b)+'</strong></div><div><small>Like-for-like change</small><strong>'+delta(all.change)+'</strong></div></div>';
+    if(!creator)html+='<div class="pmline"><strong>'+groups.length+' creators</strong><span class="muted">'+collected+' with both periods complete</span><input type="search" placeholder="Find a creator" aria-label="Find PPV creator" data-pm-find></div>';
+    html+='<div class="pmwrap"><table><thead><tr><th>'+(creator?'Account':'Creator')+'</th><th>'+current+'</th><th>'+previous+'</th><th>Change</th></tr></thead><tbody>'+entries.map(g=>'<tr data-pm-name="'+esc(g.name)+'"><td>'+esc(g.name)+'</td><td>'+amount(g.a)+'</td><td>'+amount(g.b)+'</td><td>'+delta(g.change)+'</td></tr>').join('')+'</tbody></table><p hidden data-pm-empty>No matching creator.</p></div>';
+    if(!all.b.full||day&&!all.a.full)html+='<small class="muted">* Partial total. Missing accounts or days are excluded. Arrows require complete matching days.</small>';
+   }root.innerHTML=html;
+   for(const input of root.querySelectorAll('[data-pm-find]'))input.oninput=()=>{const wrap=input.parentElement.nextElementSibling;let count=0;for(const row of wrap.querySelectorAll('[data-pm-name]')){row.hidden=!row.dataset.pmName.toLowerCase().includes(input.value.trim().toLowerCase());if(!row.hidden)count++}wrap.querySelector('[data-pm-empty]').hidden=!!count};
+  }catch{ppvSummaryCache.delete(key);root.textContent='Monthly sales unavailable. Reopen this view to retry.'}
+ });
+ return '<section class="panel pm"><style>.pm{min-width:0;container-type:inline-size;margin:12px 0 16px}.pm .pmgrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:12px 0}.pmgrid>div{background:rgba(115,140,176,.09);padding:13px;border-radius:10px}.pmgrid>div:first-child{background:rgba(36,151,147,.11)}.pmgrid strong{display:block;font-size:clamp(16px,3cqw,23px);letter-spacing:-.03em;margin-top:5px;overflow-wrap:anywhere}.pmgrid small{opacity:.8}.pmchange{font-weight:650;white-space:nowrap}.pmchange.up{color:#09724e}.pmchange.down{color:#b73242}.dark .pmchange.up{color:#6ee7b7}.dark .pmchange.down{color:#fda4af}.pm .pmline{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:10px 0}.pmline input{margin-left:auto;width:175px;max-width:100%}.pmwrap{overflow:auto;max-height:55vh}.pm .pmwrap table{min-width:0;width:100%;font-variant-numeric:tabular-nums;border-spacing:0}.pm .pmwrap :is(td,th){text-align:right;padding:9px 7px;font-size:13px}.pm .pmwrap :is(td,th):first-child{text-align:left;font-weight:600;white-space:normal;overflow-wrap:anywhere}.pm .pmwrap th{position:sticky;top:0;background:#eef3f8;color:#39465a}.dark .pm .pmwrap th{background:#253044;color:#eef2ff}.pm tr[hidden]{display:none}@container(max-width:510px){.pm .pmgrid{grid-template-columns:1fr 1fr}.pmgrid>div:last-child{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between}.pm .pmwrap :is(td,th){font-size:12px;padding:8px 3px;white-space:normal}.pm .pmline input{width:100%}}</style><h2>PPV sales</h2><small class="muted">'+(day?'Through '+move(today,-1)+' UTC · Change compares days 1–'+n+' of both months.':'Waiting for the first completed UTC day.')+'</small><div id="'+id+'" aria-live="polite">Loading monthly sales…</div><small class="muted">Gross paid-message purchases including pending settlement, before refunds.</small></section>';
+}
