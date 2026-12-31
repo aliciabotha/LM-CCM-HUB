@@ -33,3 +33,17 @@ for(const role of ['admin','ccm']){
  assert.match(view(),/Brief-B/);assert.match(view('A'),/Brief-A/);assert.doesNotMatch(view('A'),/Brief-B/);
  console.log(role+' request form, payload, validation, permissions and creator scope passed');
 }
+
+// Tracker snapshot checks with synthetic values only.
+{
+ const part=app.slice(app.indexOf('const requestHeaders='),app.indexOf('function historyEvent('));
+ const rows=[['of',5,'a','2026-09-01','01-Sep-2026','Alpha','Reel','$20.00',true],['of',6,null,'2026-08-31','31-Aug-2026','Beta','Brief','$1,010.00',false],['social',9,'b','2026-12-01','01-Dec-2026','Alpha 2','Other','',true]].map(([source_tab,source_row,creator_id,request_date,date,Creator,brief,revenue,sheet_visible])=>({source_tab,source_row,creator_id,request_date,sheet_visible,proof_links:{'Delivery Proof':['https://example.com/asset','javascript:no']},fields:{'Request Date':date,Creator,'Revenue Generated':revenue,'OF Content Requested':brief,CCM:'Person','Delivery Status':'Delivered','Due Date':'09-Dec-2026','Impact Notes':'<review>'}}));
+ let html='',level=2;const args={document:{addEventListener:()=>{}},canCreateContent:()=>true,esc:s=>String(s??'').replaceAll('<','&lt;'),btn:(a,b)=>a+b,kpi:()=>'',head:(a,b,c)=>a+b+c,table:(h,r)=>r.join(''),hubUid:()=>1,signedIn:()=>true,currentRole:()=> 'ccm',hubLevel:()=>level,liveTicketing:{getState:()=>({templates:[],tickets:[],loaded:true})},showModal:(t,h)=>{html=h},hubContent:()=> 'live only'};
+ const x=Function(...Object.keys(args),part+';return {requestSubset,archiveDefaults,requestDetail,combinedContent,requestHeaders,setCache:rows=>archiveCache={user:1,rows}}')(...Object.values(args));
+ const get=q=>x.requestSubset(rows,{...x.archiveDefaults(),...q}).map(r=>r.source_row);assert.deepEqual(get({}),[6,5,9]);assert.deepEqual(get({direction:'desc'}),[9,5,6]);
+ assert.deepEqual(get({tab:'social'}),[9]);assert.deepEqual(get({scope:'sheet'}),[5,9]);assert.deepEqual(get({scope:'unmatched'}),[6]);assert.deepEqual(get({profile:'a'}),[5]);assert.deepEqual(get({query:'reEL person'}),[5]);
+ assert.deepEqual(get({filters:{Creator:['Alpha','Beta'],CCM:['Person']}}),[6,5]);assert.deepEqual(get({sort:'Revenue Generated',direction:'desc'}),[6,5,9]);assert.deepEqual(get({from:'2026-09-01',to:'2026-09-01'}),[5]);
+ assert.equal(x.requestHeaders.of.length,23);assert.equal(x.requestHeaders.social.length,22);x.setCache(rows);assert.match(x.combinedContent(),/Tracker history/);assert.match(x.combinedContent(),/Filter by any column/);assert.doesNotMatch(x.combinedContent('a'),/Beta|Alpha 2/);
+ x.requestDetail(rows[0]);assert.match(html,/example.com/);assert.doesNotMatch(html,/javascript:no|<review>/);assert.match(html,/&lt;review>/);level=0;assert.equal(x.combinedContent(),'live only');
+ console.log('Request history filters, sorting, profile scope, permissions and proof links passed');
+}
