@@ -458,36 +458,22 @@ Deno.serve(async (req: Request) => {
     }
 
     if (mode === 'scripts_snapshots') {
-      // Snapshot reads for the Scripts section (both map and statistics), server-paginated.
+      // The scripts schema is intentionally private and not exposed through PostgREST.
+      // Read it through the service-role-only public RPC instead of admin.schema(...).
       const kind = String(payload.snapshot_kind ?? 'lists');
       const creatorId = payload.creator_id === undefined || payload.creator_id === null || payload.creator_id === ''
         ? null : String(payload.creator_id).trim();
       const day = payload.snapshot_date ? String(payload.snapshot_date) : null;
-      let query;
-      if (kind === 'lists') {
-        query = admin.schema('scripts').from('script_lists')
-          .select('infloww_creator_id,filter_type,filter_id,snapshot_date,items,complete,fetched_at')
-          .order('snapshot_date', { ascending: false }).order('infloww_creator_id').order('filter_type').order('filter_id');
-      } else if (kind === 'stats') {
-        query = admin.schema('scripts').from('script_statistics')
-          .select('infloww_creator_id,kind,ref_id,snapshot_date,send_count,pay_used_count,purchase_count,revenue_cents,fetched_at')
-          .order('snapshot_date', { ascending: false }).order('infloww_creator_id').order('kind').order('ref_id');
-      } else if (kind === 'log') {
-        query = admin.schema('scripts').from('refresh_log')
-          .select('id,started_at,finished_at,trigger,creators_total,creators_ok,creators_failed,detail')
-          .order('started_at', { ascending: false }).limit(20);
-      } else if (kind === 'map') {
-        query = admin.schema('scripts').from('creators_map')
-          .select('infloww_creator_id,creator_id,display_name,updated_at')
-          .order('infloww_creator_id');
-      } else {
-        return json(400, { error: 'Unknown snapshot kind.' });
+      if (!['lists', 'stats', 'log', 'map'].includes(kind)) return json(400, { error: 'Unknown snapshot kind.' });
+      const { data, error } = await admin.rpc('ccm_scripts_snapshot_read', {
+        p_kind: kind,
+        p_creator_id: creatorId,
+        p_snapshot_date: day,
+      });
+      if (error || !data || typeof data !== 'object' || Array.isArray(data) || !Array.isArray((data as Record<string, unknown>).rows)) {
+        return json(500, { error: 'Scripts snapshots could not be read.' });
       }
-      if (creatorId && (kind === 'lists' || kind === 'stats' || kind === 'map')) query = query.eq('infloww_creator_id', creatorId);
-      if (day && (kind === 'lists' || kind === 'stats')) query = query.eq('snapshot_date', day);
-      const { data, error } = await query.limit(kind === 'log' ? 20 : 5000);
-      if (error) return json(500, { error: 'Scripts snapshots could not be read.' });
-      return json(200, { mode, rows: data || [], fetched_at: new Date().toISOString() });
+      return json(200, { mode, rows: (data as Record<string, unknown>).rows, fetched_at: new Date().toISOString() });
     }
 
     if (mode === 'pro_test') {
