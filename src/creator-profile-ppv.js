@@ -18,7 +18,7 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
  const state={
   creatorId:null,accounts:[],generation:0,
   scripts:null,scriptsState:'idle',scriptsError:null,
-  ppvMonths:[],ppvState:'idle',ppvError:null,ppvLoadingMonth:null,ppvComplete:false,
+  ppvMonths:[],ppvState:'idle',ppvError:null,ppvLoadingMonth:null,ppvComplete:false,ppvPage:{mass:0,unlock:0},
   tech:null,techState:'idle',techError:null,
   month:'all',search:'',employee:'',purchase:'',priceMin:'',priceMax:'',from:'',to:'',
  };
@@ -157,7 +157,7 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
  // ---------- PPV: monthly progressive loads ----------
  async function loadPpv(){
   const generation=state.generation,accounts=state.accounts,issues=[],unavailable=new Set();
-  state.ppvState='loading';state.ppvError=null;state.ppvMonths=[];state.ppvComplete=false;renderPpvBody();
+  state.ppvState='loading';state.ppvError=null;state.ppvMonths=[];state.ppvComplete=false;state.ppvPage={mass:0,unlock:0};renderPpvBody();
   const active=()=>state.generation===generation;
   for(const w of monthWindows().reverse()){
    if(!active())return;state.ppvLoadingMonth=w.label;const rows=[];const month={win:w,rows,loadedAt:new Date().toISOString()};state.ppvMonths.push(month);renderPpvBody();
@@ -212,14 +212,21 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
    ...state.ppvMonths.slice().sort((a,b)=>b.win.key.localeCompare(a.win.key))
     .map(m=>'<option value="'+m.win.key+'" '+(state.month===m.win.key?'selected':'')+'>'+esc(m.win.label)+'</option>')];
  }
- function ppvKpis(){
-  const rows=ppvFiltered();
+ function ppvKpis(rows=ppvFiltered()){
   const unlocks=rows.filter(r=>r.__kind==='unlock');
   const mass=rows.filter(r=>r.__kind==='mass');
   let revenue=0,revMissing=0,purchases=unlocks.length,sent=0,messages=mass.length;
   for(const r of unlocks){const amt=Number(r.amount);if(r.amount!=null&&r.amount!==''&&Number.isFinite(amt))revenue+=amt;else revMissing++}
   for(const r of mass)sent+=Number(r.numberOfTimesSent)||0;
   return {count:rows.length,revenue,revMissing,purchases,sent,messages};
+ }
+ const PPV_DISPLAY_PAGE=50;
+ function pageRows(kind,rows){
+  const last=Math.max(0,Math.ceil(rows.length/PPV_DISPLAY_PAGE)-1);
+  const page=state.ppvPage[kind]=Math.min(last,Math.max(0,state.ppvPage[kind]||0));
+  const start=page*PPV_DISPLAY_PAGE;
+  const controls=rows.length>PPV_DISPLAY_PAGE?'<div class="inline"><button class="btn small" data-cpp-page="'+kind+':-1" '+(page===0?'disabled':'')+'>Previous</button><span class="muted">'+int(start+1)+'–'+int(Math.min(start+PPV_DISPLAY_PAGE,rows.length))+' of '+int(rows.length)+'</span><button class="btn small" data-cpp-page="'+kind+':1" '+(page===last?'disabled':'')+'>Next</button></div>':'';
+  return {rows:rows.slice(start,start+PPV_DISPLAY_PAGE),controls};
  }
  function renderPpvBody(){
   const node=ppvBody();if(!node)return;
@@ -236,7 +243,7 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
    '</div>';
   if(state.ppvState==='error'&&!state.ppvMonths.some(m=>m.rows.length)){
    node.innerHTML='<div class="note warning"><strong>PPV data could not be loaded.</strong><p>'+esc(state.ppvError||'')+'</p></div>'+btn('Retry','data-cpp-retry-ppv="1"','small');return}
-  const k=ppvKpis();
+  const rows=ppvFiltered();const k=ppvKpis(rows);
   let h=monthBar;
   if(state.ppvLoadingMonth)h+='<p class="muted">Loading '+esc(state.ppvLoadingMonth)+' ('+state.ppvMonths.length+'/12 months) — totals are provisional.</p>';
   if(state.ppvError&&state.ppvMonths.length)h+='<div class="note warning"><strong>Partial PPV coverage — totals reflect retrieved records only.</strong><p>'+esc(state.ppvError)+'</p></div>'+btn('Retry PPV','data-cpp-retry-ppv="1"','small');
@@ -246,14 +253,14 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
    +kpiCard('Mass messages',int(k.messages),'triggered + priority','◈')
    +kpiCard('Sends',int(k.sent),'times mass messages were sent','◈')
    +'</div>';
-  const rows=ppvFiltered();
   if(!rows.length){
    h+='<p class="muted">No PPV records match these filters'+(state.ppvState==='loading'?' (more months still loading)':'')+'.</p>';
   }else{
    const unlocks=rows.filter(r=>r.__kind==='unlock');
    const mass=rows.filter(r=>r.__kind==='mass');
+   const massPage=pageRows('mass',mass),unlockPage=pageRows('unlock',unlocks);
    h+='<h3>Paid message sends <small class="muted">("Viewed" counts: '+PRO_NOTE+')</small></h3>';
-   h+=table(['Message','Type','Sent','Purchased','Revenue','Viewed','Canceled','Media','Month'],mass.map(r=>'<tr>'
+   h+=table(['Message','Type','Sent','Purchased','Revenue','Viewed','Canceled','Media','Month'],massPage.rows.map(r=>'<tr>'
     +'<td>'+(r.messageContent||r.content?'<small>'+esc(String(r.messageContent||r.content).slice(0,120))+'</small>':'<span class="muted">—</span>')+'</td>'
     +'<td>'+esc(r.__sub==='triggered'?'Triggered':'Mass')+'</td>'
     +'<td>'+int(r.numberOfTimesSent)+'</td><td>'+int(r.numberOfPurchases)+'</td>'
@@ -262,12 +269,14 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
     +'<td>'+(canceled(r)?'<span class="badge red">Canceled</span>':'—')+'</td>'
     +'<td>'+(hasMedia(r)?'<span class="badge gray">Media</span>':'—')+'</td>'
     +'<td><small>'+esc(r.__monthLabel)+'</small></td></tr>'));
+   h+=massPage.controls;
    h+='<h3>Purchase events (transactions · type=messages)</h3>';
-   h+=table(['When','Fan','Amount','Currency','Month'],unlocks.map(r=>'<tr>'
+   h+=table(['When','Fan','Amount','Currency','Month'],unlockPage.rows.map(r=>'<tr>'
     +'<td><small>'+esc(whenIso(typeof r.createdTime==='string'&&/^\d+$/.test(r.createdTime)?Number(r.createdTime):r.createdTime))+'</small></td>'
     +'<td>'+esc(r.fanName||r.fanId||'—')+'</td>'
     +'<td>'+moneyMaybe(r.amount)+'</td><td>'+esc(r.currency||'—')+'</td>'
     +'<td><small>'+esc(r.__monthLabel)+'</small></td></tr>'));
+   h+=unlockPage.controls;
   }
   node.innerHTML=h;
  }
@@ -336,13 +345,15 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
  function resetFor(creatorId){
   state.generation++;state.creatorId=creatorId;state.accounts=[];
   state.scripts=null;state.scriptsState='idle';state.scriptsError=null;
-  state.ppvMonths=[];state.ppvState='idle';state.ppvError=null;state.ppvLoadingMonth=null;state.ppvComplete=false;
+  state.ppvMonths=[];state.ppvState='idle';state.ppvError=null;state.ppvLoadingMonth=null;state.ppvComplete=false;state.ppvPage={mass:0,unlock:0};
   state.month='all';state.search='';state.employee='';state.purchase='';state.priceMin='';state.priceMax='';state.from='';state.to='';
   state.tech=null;state.techState='idle';state.techError=null;
  }
 
  // ---------- delegated events ----------
  document.addEventListener('click',e=>{
+  const pg=e.target.closest('[data-cpp-page]');
+  if(pg){const [kind,delta]=String(pg.dataset.cppPage).split(':');if(kind==='mass'||kind==='unlock'){state.ppvPage[kind]+=Number(delta);renderPpvBody()}return}
   const retryS=e.target.closest('[data-cpp-retry-scripts]');
   if(retryS){if(state.scriptsState!=='loading')loadScripts();return}
   const retryP=e.target.closest('[data-cpp-retry-ppv]');
@@ -353,16 +364,16 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
  });
  document.addEventListener('input',e=>{
   const d=e.target.dataset;
-  if(d.cppSearch!==undefined){state.search=e.target.value;renderPpvBody()}
-  else if(d.cppPricemin!==undefined){state.priceMin=e.target.value;renderPpvBody()}
-  else if(d.cppPricemax!==undefined){state.priceMax=e.target.value;renderPpvBody()}
+  if(d.cppSearch!==undefined){state.search=e.target.value;state.ppvPage={mass:0,unlock:0};renderPpvBody()}
+  else if(d.cppPricemin!==undefined){state.priceMin=e.target.value;state.ppvPage={mass:0,unlock:0};renderPpvBody()}
+  else if(d.cppPricemax!==undefined){state.priceMax=e.target.value;state.ppvPage={mass:0,unlock:0};renderPpvBody()}
  });
  document.addEventListener('change',e=>{
   const d=e.target.dataset;
-  if(d.cppMonth!==undefined){state.month=e.target.value;renderPpvBody()}
-  else if(d.cppPurchase!==undefined){state.purchase=e.target.value;renderPpvBody()}
-  else if(d.cppFrom!==undefined){state.from=e.target.value;renderPpvBody()}
-  else if(d.cppTo!==undefined){state.to=e.target.value;renderPpvBody()}
+  if(d.cppMonth!==undefined){state.month=e.target.value;state.ppvPage={mass:0,unlock:0};renderPpvBody()}
+  else if(d.cppPurchase!==undefined){state.purchase=e.target.value;state.ppvPage={mass:0,unlock:0};renderPpvBody()}
+  else if(d.cppFrom!==undefined){state.from=e.target.value;state.ppvPage={mass:0,unlock:0};renderPpvBody()}
+  else if(d.cppTo!==undefined){state.to=e.target.value;state.ppvPage={mass:0,unlock:0};renderPpvBody()}
  });
 
  // kpi/table come from the host module's shared helpers via a setter to avoid import cycles.
