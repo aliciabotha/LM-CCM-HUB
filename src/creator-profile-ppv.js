@@ -391,7 +391,7 @@ export function compactScripts(scope,groups,accounts=[]){
  const rows=groups.map(g=>{const aid=String(g.accountId||g.accountName),kind=g.kind||'TAG';names.set(aid,g.accountName||names.get(aid));return {...g,aid,kind,key:JSON.stringify([aid,kind,g.id]),items:[...g.scripts.values()]}});
  const query=v.q.toLowerCase().trim(),hasSpent=groups.some(g=>g.spentSeen),width=7+Number(hasSpent);
  const subset=rows.filter(g=>!v.account||g.aid===v.account);
- const isEmpty=g=>!g.items.length&&!g.incomplete&&!Object.values(g.totals||{}).some(x=>Number(x)>0);
+ const isEmpty=g=>!g.items.length&&!g.incomplete&&!['send_count','pay_used_count','purchase_count','revenue_cents','spent_cents'].some(k=>Number(g.totals?.[k])>0);
  const visible=subset.filter(g=>{g.matches=query&&!g.name.toLowerCase().includes(query);g.children=g.matches?g.items.filter(r=>r.name.toLowerCase().includes(query)):g.items;return query?!g.matches||g.children.length:v.empty||!isEmpty(g)});
  visible.sort((a,b)=>v.sort==='name'?a.name.localeCompare(b.name,undefined,{numeric:true}):((b.totals?.[v.sort]??-1)-(a.totals?.[v.sort]??-1))||a.name.localeCompare(b.name));
  v.visible=visible.map(g=>g.key);
