@@ -815,3 +815,74 @@ setInterval(async()=>{
  const changed=await liveTicketing.refreshNotifications();if(changed&&(page==='notifications'||LIVE_PAGES.includes(page)))render();
 },60000);
 setInterval(()=>{scan();if(!modal.open&&page==="notifications")render()},60000);
+
+
+// SS Data is a separate post snapshot. It must never be added to link clicks or sales.
+const ssHeadings=['Creator','Platform','Handle','Profile','Service','Month','Date','Export date','Time','AM/PM','Timezone','Post ID','Media','Post count','Post text','Post URL','Impressions','Engagements','Engagement rate as supplied','Likes','Comments','Shares','Tags','KPI week','Link placement','Indicator','Manager'];
+const ssDay=(iso,n=0)=>new Date(Date.parse(iso+'T00:00:00Z')+n*86400000).toISOString().slice(0,10);
+const ssDate=iso=>new Date(iso+'T12:00:00Z').toLocaleDateString('en-GB',{day:'numeric',month:'short',timeZone:'UTC'});
+const ssNum=n=>n==null?'—':Number(n).toLocaleString('en-US');
+function ssLink(url,label){try{const u=new URL(url);if(u.protocol==='https:'&&!u.username&&!u.password)return '<a href="'+esc(u.href)+'" target="_blank" rel="noopener noreferrer">'+esc(label)+' ↗</a>'}catch{}return esc(url||'—')}
+function ssDetails(r){return '<dl class="ssh-facts">'+ssHeadings.map((k,i)=>{const value=r.cells[i];return '<div><dt>'+k+'</dt><dd>'+([3,15].includes(i)?ssLink(value,value):esc(value||'—'))+'</dd></div>'}).join('')+'</dl><p class="muted">SS Data · Row '+esc(r.source_row)+'</p>'}
+function ssWeeks(data,f,all){
+ const weeks=data.weeks,shown=all?weeks:weeks.slice(0,4),fields=['posts','impressions','engagements','likes','comments','shares'];
+ if(!weeks.length)return '<p class="muted" role="status">'+(data.options.last?'No posts match these filters.':'No matched social posts in this import.')+'</p>';
+ const header=['KPI week','Posts','Impressions','Engagements','Likes','Comments','Shares'];
+ const rows=shown.map(w=>{
+  const d=w.week_start,end=ssDay(d,6),partial=end>'2026-12-31'||(f.from&&f.from>d)||(f.to&&f.to<end);
+  const title=ssDate(d)+' – '+ssDate(end>'2026-12-31'?'2026-12-31':end);
+  return '<tr class="'+(d===f.week?'ssh-current':'')+'"><td><button type="button" data-ssh="week" data-key="'+esc(d)+'" aria-expanded="'+(d===f.week)+'">'+esc(title)+' '+(f.week===d?'▴':'▾')+'</button><small>'+esc(w.kpi_week)+(partial?' · Partial':'')+'</small></td>'+fields.map((k,i)=>{const missing=w['missing_'+k];return '<td data-label="'+header[i+1]+'">'+ssNum(w[k])+(missing&&w[k]!=null?'<span title="'+esc(missing)+' posts missing this metric">*</span>':'')+'</td>'}).join('')+'</tr>';
+ }).join('');
+ return '<div class="ssh-grid"><table><thead><tr>'+header.map(t=>'<th scope="col">'+t+'</th>').join('')+'</tr></thead><tbody>'+rows+'</tbody></table></div><div class="ssh-foot"><small>'+shown.length+' of '+weeks.length+' weeks with posts · Select dates to see posts</small>'+(weeks.length>4?'<button type="button" class="small" data-ssh="more">'+(all?'Latest 4 weeks':'All '+weeks.length+' weeks')+'</button>':'')+'</div>'+(shown.some(w=>w.missing_impressions||w.missing_engagements)?'<small class="muted">* Total from reported values only. A dash means no figure was supplied.</small>':'');
+}
+function ssPosts(data,f){
+ if(!f.week)return '';
+ const first=f.page*20,count=data.count;
+ const nav='<div class="ssh-foot"><b>Posts · '+ssDate(f.week)+'</b><span>'+ (count? (first+1)+'–'+Math.min(first+20,count)+' of '+ssNum(count):'No posts')+'</span><button type="button" class="small" data-ssh="back" '+(!first?'disabled':'')+'>Previous</button><button type="button" class="small" data-ssh="next" '+(first+20>=count?'disabled':'')+'>Next</button><button type="button" class="small" data-ssh="close">Close</button></div>';
+ return '<div class="ssh-posts" tabindex="-1">'+nav+data.posts.map((r,i)=>{const v=r.cells;return '<article><div><b>'+esc(r.creator)+'</b> · '+esc(v[1])+' · '+ssLink(v[3],v[2])+'<small>'+esc([v[6],v[12],v[24]||'Unspecified',v[26]].filter(Boolean).join(' · '))+'</small></div><div class="ssh-summary">'+esc(v[14]||v[22]||'No caption')+'<small>'+esc(v[16]||'—')+' impressions · '+esc(v[17]||'—')+' engagements</small></div>'+ssLink(v[15],'Post')+'<button type="button" data-ssh="detail" data-key="'+i+'" class="small">Details</button></article>'}).join('')+'</div>';
+}
+
+function ssView(s){
+ const {data,filters:f,all,open}=s,o=data.options;
+ const select=(k,title)=>'<label>'+title+'<select name="'+k+'"><option value="">All</option>'+(o[k]||[]).filter(Boolean).map(value=>'<option '+(f[k]===value?'selected ':'')+'value="'+esc(value)+'">'+esc(value)+'</option>').join('')+'</select></label>';
+ const date=(k,title)=>'<label>'+title+'<input type="date" name="'+k+'" value="'+esc(f[k])+'"></label>';
+ const extra=['handle','media','placement','service','manager','from','to'],active=extra.filter(k=>f[k]);
+ return '<div class="ssh-title"><div><h2>Weekly social history</h2><small>SS Data · Jun–Dec 2026 · Post performance by link placement</small></div><button type="button" class="small" data-ssh="reload">Refresh</button></div>'+
+ '<form class="ssh-query"><div class="ssh-tools"><label>Search history<input name="q" type="search" maxlength="200" placeholder="Creator, handle, caption, tag or week" value="'+esc(f.q)+'"></label>'+select('platform','Platform')+'<button type="button" data-ssh="filters" aria-expanded="'+open+'">Filters'+(active.length?' ('+active.length+')':'')+'</button><button class="primary" type="submit">Search</button><button type="button" data-ssh="clear">Reset</button></div>'+
+ '<div class="ssh-options" '+(open?'':'hidden')+'>'+select('handle','Account')+select('placement','Link placement')+select('media','Media type')+select('service','Service')+select('manager','Manager')+date('from','From')+date('to','To')+'<button class="primary" type="submit">Apply filters</button></div></form>'+
+ (!open&&active.length?'<small>'+active.map(k=>esc(k+' · '+f[k])).join(' &nbsp; / &nbsp; ')+'</small>':'')+ssWeeks(data,f,all)+ssPosts(data,f);
+}
+if(typeof customElements!=='undefined'&&!customElements.get('ccm-social-weeks')){
+ let last=null;
+ document.addEventListener('ccm-signedout',()=>{last=null});
+ customElements.define('ccm-social-weeks',class extends HTMLElement{
+  connectedCallback(){
+   const creator=this.getAttribute('data-creator'),user=hubUid();
+   if(!signedIn()||!user||(creator===null?!routeAllowed('tracking-links'):!(/^[a-f\d-]{36}$/i.test(creator))))return;
+   if(!last||last.creator!==creator||last.user!==user||Date.now()-last.at>120000)last={creator,user,at:Date.now(),filters:{},data:null,open:false,all:false};
+   this.state=last;this.classList.add('panel');this.onclick=e=>this.act(e);this.onsubmit=e=>{e.preventDefault();e.stopPropagation();this.apply(e.target)};
+   if(last.pending)this.load();else if(last.data)this.draw();else this.load();
+  }
+  valid(){return this.isConnected&&signedIn()&&last===this.state&&hubUid()===this.state.user&&(this.state.creator||routeAllowed('tracking-links'))}
+  draw(scroll=false){if(!this.valid())return;this.innerHTML=ssView(this.state);if(scroll)this.querySelector('.ssh-posts')?.focus()}
+  async load(scroll=false){
+   const s=this.state;if(!this.valid())return;
+   this.innerHTML='<h2>Weekly social history</h2><p role="status">Loading weekly results…</p>';
+   const pending=s.pending||hubRpc('ccm_tracking_history',{p_creator:s.creator,p_filters:s.filters});s.pending=pending;
+   try{const data=await pending;if(!this.valid()||s.pending!==pending)return;if(!data?.options||!Array.isArray(data.weeks))throw Error('Invalid history');s.data=data;s.at=Date.now();this.draw(scroll)}
+   catch{if(this.valid()){s.data=null;this.innerHTML='<h2>Weekly social history</h2><p role="alert">Unable to load weekly history. <button data-ssh="reload">Retry</button> <button data-ssh="clear">Reset filters</button></p>'}}
+   finally{if(this.isConnected&&s.pending===pending)s.pending=null}
+  }
+  apply(form){const f=Object.fromEntries(new FormData(form));if(f.from&&f.to&&f.from>f.to){toast('Choose a valid date range');return}const s=this.state;s.filters=f;s.open=false;s.all=Object.values(f).some(Boolean);this.load()}
+  act(e){const b=e.target.closest('button[data-ssh]');if(!b||b.disabled||!this.valid())return;const s=this.state,f=s.filters,k=b.dataset.ssh,val=b.dataset.key;
+   if(k==='filters'){s.open=!s.open;this.querySelector('.ssh-options').hidden=!s.open;b.setAttribute('aria-expanded',String(s.open));return}
+   if(k==='detail'){const r=s.data.posts[Number(val)];if(r)showModal('Social post · '+esc(r.creator),ssDetails(r));return}
+   if(k==='clear'){s.open=s.all=false;s.filters={};this.load();return}
+   if(k==='more'||k==='close'||(k==='week'&&f.week===val)){if(k==='more')s.all=!s.all;delete f.week;delete f.page;this.draw();if(k!=='more')this.querySelector('.ssh-grid')?.scrollIntoView({block:'nearest'});return}
+   if(k==='week'){f.week=val;f.page=0}
+   if(k==='back'||k==='next')f.page=Math.max(0,f.page+(k==='next'?1:-1));
+   this.load(!!f.week);
+  }
+ });
+}
+
