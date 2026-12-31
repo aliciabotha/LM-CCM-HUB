@@ -282,6 +282,8 @@ const SCRIPT_PAGE_GUARD = 10;
 
 // Daily refresh: for every creator in the map (seeded from ccm_infloww_accounts), pull
 // tags, sequences, scripts (per tag/sequence) and their statistics, then store snapshots.
+// Snapshot rows are written through the service-role-only RPC ccm_scripts_snapshot_write
+// (the private scripts schema is not reachable through PostgREST at all).
 async function scriptsRefresh(
   admin: ReturnType<typeof createClient>,
   trigger: 'cron' | 'manual',
@@ -364,15 +366,16 @@ async function scriptsRefresh(
           } else detail.push({ creator: creatorId, stage: 'script-stats:' + sid, ok: false, error: 'provider refused' });
         }
       }
-      // write snapshots
+      // write snapshots through the service-role RPC (private schema is not exposed)
       const day = new Date().toISOString().slice(0, 10);
-      const { error: mapErr } = await admin.schema('scripts').from('creators_map')
-        .upsert({ infloww_creator_id: creatorId, updated_at: new Date().toISOString() }, { onConflict: 'infloww_creator_id' });
-      const { error: listErr } = await admin.schema('scripts').from('script_lists')
-        .upsert(lists.map(l => ({ infloww_creator_id: creatorId, filter_type: l.filter_type, filter_id: l.filter_id, snapshot_date: day, items: l.items, complete: l.complete, fetched_at: l.fetched_at })), { onConflict: 'infloww_creator_id,filter_type,filter_id,snapshot_date' });
-      const { error: statErr } = await admin.schema('scripts').from('script_statistics')
-        .upsert(stats.map(s => ({ infloww_creator_id: creatorId, kind: s.kind, ref_id: s.ref_id, snapshot_date: day, send_count: s.send_count, pay_used_count: s.pay_used_count, purchase_count: s.purchase_count, revenue_cents: s.revenue_cents, fetched_at: s.fetched_at })), { onConflict: 'infloww_creator_id,kind,ref_id,snapshot_date' });
-      const failed = detail.some(d => d.creator === creatorId && d.ok === false) || Boolean(mapErr || listErr || statErr);
+      const { error: writeErr } = await admin.rpc('ccm_scripts_snapshot_write', {
+        p_creator_id: creatorId,
+        p_snapshot_date: day,
+        p_lists: JSON.parse(JSON.stringify(lists)) as unknown as Array<Record<string, unknown>>,
+        p_stats: JSON.parse(JSON.stringify(stats)) as unknown as Array<Record<string, unknown>>,
+        p_log: null as unknown as Record<string, unknown>,
+      });
+      const failed = detail.some(d => d.creator === creatorId && d.ok === false) || Boolean(writeErr);
       if (!failed) okCount++;
       detail.push({ creator: creatorId, stage: 'done', ok: !failed, tags: tags.length, sequences: sequences.length, scripts: seen.size });
     } catch {
@@ -380,10 +383,18 @@ async function scriptsRefresh(
     }
   }
   const finished = new Date().toISOString();
-  const { error: logErr } = await admin.schema('scripts').from('refresh_log').insert({
+  // The refresh log row goes through the same RPC (creators_map upsert is idempotent).
+  const logPayload = {
     started_at: started, finished_at: finished, trigger, triggered_by: byUser,
     creators_total: creators.slice(0, 60).length, creators_ok: okCount,
     creators_failed: creators.slice(0, 60).length - okCount, detail: detail.slice(0, 100),
+  };
+  const { error: logErr } = await admin.rpc('ccm_scripts_snapshot_write', {
+    p_creator_id: creators.slice(0, 60)[0] || '0',
+    p_snapshot_date: new Date().toISOString().slice(0, 10),
+    p_lists: [],
+    p_stats: [],
+    p_log: logPayload,
   });
   if (logErr) return json(500, { error: 'The refresh ran but its log entry could not be stored.' });
   return json(200, {

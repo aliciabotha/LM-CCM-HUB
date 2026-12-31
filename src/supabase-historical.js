@@ -520,6 +520,14 @@ export async function loadAccountObservations(accountIds){
 export async function loadImportReports(){
  return all('ccm_import_reports','id,filename,report_date,scope','report_date.desc');
 }
+// --- Creator Profiles: PPV Tech panel (per-creator tech person name + note).
+// Reads go through the enabled-staff wrapper; writes through the admin-only audited RPC.
+export async function loadPpvTech(){
+ return rpc('ccm_creator_ppv_tech_read',{});
+}
+export function ppvTechWrite(creatorId,techName,note){
+ return rpc('ccm_creator_ppv_tech_write',{p_creator_id:creatorId,p_tech_name:techName,p_note:note});
+}
 // --- Phase 5: live tracking links + social account health ---
 export const HEALTH_RESULTS=['active','restricted','unavailable','broken','suspected_deleted','confirmed_deleted','check_failed','unknown'];
 export function linkValidUrl(u){

@@ -1,4 +1,5 @@
-import {configured,signedIn,currentRole,currentUserId,login,logout,disconnect,acceptInvite,inviteRefFromHash,clearInviteRef,setPassword,staffAdmin,loadStaffDirectory,loadMasterCreators,loadMembershipRecords,loadMappingAccounts,loadMappingRejections,loadAuditEvents,restInsert,restUpdate,rpc,socialMappingCommand,reassignAccount,insertMappingRejection,restoreMappingRejection,loadInflowwAccounts,inflowwAccountCommand,loadAccountObservations,loadImportReports,loadCcmNameRoster,ccmNameCommand} from './supabase-historical.js';
+import {configured,signedIn,currentRole,currentUserId,login,logout,disconnect,acceptInvite,inviteRefFromHash,clearInviteRef,setPassword,staffAdmin,loadStaffDirectory,loadMasterCreators,loadMembershipRecords,loadMappingAccounts,loadMappingRejections,loadAuditEvents,restInsert,restUpdate,rpc,socialMappingCommand,reassignAccount,insertMappingRejection,restoreMappingRejection,loadInflowwAccounts,inflowwAccountCommand,loadAccountObservations,loadImportReports,loadCcmNameRoster,ccmNameCommand,loadPpvTech,ppvTechWrite} from './supabase-historical.js';
+import {createCreatorProfilePpv} from './creator-profile-ppv.js';
 import {config} from './supabase-config.js';
 import {buildQueues,suggestForAccount,accountSignals} from './mapping-suggestions.js';
 /* Live Creator Master Database module. Fictional demo data lives only in the existing prototype screens and never mixes with these records. */
@@ -23,6 +24,8 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
  let nameRoster=[],rosterError="";
  const production=Boolean(config.production);
  const inviteToken=inviteRefFromHash();
+ const profilePpv=createCreatorProfilePpv({render,toast,showModal,openForm,label,input,area,btn});
+ profilePpv.setHelpers({kpi,table});
  if(inviteToken){clearInviteRef();invite={status:"working"};acceptInvite(inviteToken).then(()=>{invite={status:"ready"};render()}).catch(e=>{invite={status:"error",message:e.message};render()})}
  const isAdmin=()=>currentRole()==="admin";
  const roleLabel=()=>({admin:"Administrator",management:"Management",ccm:"CCM"})[currentRole()]||"Staff";
@@ -111,6 +114,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   const c=creator(id);if(!c)return creatorsView();
   const ms=membershipsFor(id),acs=accountsFor(id),iws=iwFor(id),events=audit.filter(e=>e.entity_type==='creator'&&e.entity_id===id||e.entity_type==='membership'&&JSON.stringify(e.detail||{}).creator_id===id||e.entity_type==='account'&&acs.some(a=>a.id===e.entity_id));
   expandedCreator=id;
+  profilePpv.state.accounts=iws.filter(a=>!a.archived_at&&a.external_account_id).map(a=>({external_account_id:a.external_account_id,account_type:a.account_type,source_name:a.source_name}));
   const ccmsActive=ms.filter(m=>!m.ended_at);
   const primaryPrimary=ccmsActive.filter(m=>m.is_primary).length;
   let h=head(c.display_name+" — Creator 360",[c.status,"FIN "+(c.fin_creator_id||"—"),"Infloww "+(c.infloww_creator_id||"—")].join(" · "),button("Back to creators",'data-cm-action="back"'));
@@ -121,6 +125,7 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   h+='<div class="split"><section class="panel"><h2>CCM assignments</h2>'+(ms.length||namedRow?table(["CCM","Role","Primary","Assigned","Coverage","Ended","Reason",""],[namedRow,...ms.map(m=>'<tr><td>'+esc(staffName(m.user_id))+'</td><td>'+esc(m.role)+'</td><td>'+(m.is_primary?"Yes":"")+'</td><td>'+dayOnly(m.assigned_at)+'</td><td>'+(m.role==='covering'?dayOnly(m.coverage_start)+" – "+dayOnly(m.coverage_until):"—")+'</td><td>'+(m.ended_at?dayOnly(m.ended_at):"Active")+'</td><td>'+esc(m.ended_reason||(m.handover_note?"Note: "+m.handover_note:"—"))+'</td><td class="si-actions">'+(isAdmin()&&!m.ended_at?button("End",'data-cm-end="'+m.id+'" data-cm-creator="'+c.id+'"',"small"):"")+'</td></tr>')]):'<p class="muted">No CCM assignments.</p>')+'</section>';
   h+='<section class="panel"><h2>Mapped social accounts</h2>'+(acs.length?table(["Platform","Handle (current)","Class","Status","Verified","History",""],acs.map(a=>{const u=safe(a.profile_url);return '<tr><td>'+esc(a.platform)+'</td><td>'+(u?'<a href="'+esc(u)+'" target="_blank" rel="noopener noreferrer">'+esc(a.current_handle||a.handle)+'</a>':esc(a.current_handle||a.handle))+'</td><td>'+(a.mapping_role?'<span class="badge '+(a.mapping_role==="primary"?"green":"gray")+'">'+esc(a.mapping_role)+'</span>':'—')+'</td><td>'+accPill(a.account_status)+'</td><td>'+dayOnly(a.mapping_verified_at)+'</td><td>'+histSummary(a.id)+'</td><td class="si-actions">'+(isAdmin()?button("History",'data-cm-hist="'+a.id+'"',"small"):"")+'</td></tr>'})):'<p class="muted">No accounts mapped.</p>')+'</section></div>';
   h+=iwPanel(id);
+  h+=profilePpv.panels(id,profilePpv.state.accounts);
   h+='<section class="panel"><h2>Audit history (recorded by the database)</h2>'+(events.length?table(["When","Event","Detail"],events.slice(0,50).map(e=>'<tr><td>'+fmt(e.occurred_at)+'</td><td>'+esc(e.event_type)+'</td><td class="audit-detail">'+esc(JSON.stringify(e.detail||{}).slice(0,180))+'</td></tr>')):'<p class="muted">No recorded changes yet.</p>')+'</section>';
   return h;
  }
@@ -644,14 +649,14 @@ export function createCreatorMaster({render,head,button,kpi,table,toast,showModa
   if(d.cmQueue){mappingFilter.queue=d.cmQueue;mappingPage=0;selected.clear();render();return}
   if(d.cmMapact){const [action,id,ver,proposed]=parseMappingAction(d.cmMapact);mappingActionForm(action,id,Number(ver),proposed||null);return}
   if(d.cmRestore){const [rejectionId]=d.cmRestore.split("|");restoreForm(rejectionId);return}
-  if(d.cmHist){const h=histPanel(d.cmHist);document.querySelector(".content").innerHTML=creatorProfile(expandedCreator)+h;return}
-  if(d.cmTab){tab=d.cmTab;expandedCreator=null;render();return}
+  if(d.cmHist){document.querySelector(".content").innerHTML=creatorProfile(expandedCreator)+histPanel(d.cmHist);profilePpv.renderAll();profilePpv.mount(expandedCreator);return}
+  if(d.cmTab){tab=d.cmTab;expandedCreator=null;profilePpv.resetFor(null);render();return}
   if(d.cmSelect!==undefined){d.cmSelect?selected.add(d.cmSelect):selected.delete(d.cmSelect);const counter=document.querySelector(".actions span");if(counter&&document.querySelector("[data-cm-select]")){const q=queuesFor()[mappingFilter.queue]||[];counter.textContent=selected.size+" selected · "+q.length+" in queue · page "+(mappingPage+1)}return}
-  if(d.cmOpen){const h=creatorProfile(d.cmOpen);document.querySelector(".content").innerHTML=h;return}
-  if(d.cmExpand){const h=creatorProfile(d.cmExpand);document.querySelector(".content").innerHTML=h;return}
+  if(d.cmOpen){const id=d.cmOpen;if(expandedCreator!==id)profilePpv.resetFor(id);document.querySelector(".content").innerHTML=creatorProfile(id);profilePpv.renderAll();profilePpv.mount(id);return}
+  if(d.cmExpand){const id=d.cmExpand;if(expandedCreator!==id)profilePpv.resetFor(id);document.querySelector(".content").innerHTML=creatorProfile(id);profilePpv.renderAll();profilePpv.mount(id);return}
   if(d.cmCfilter!==undefined){creatorFilter[d.cmCfilter]=el.value;render();return}
   if(d.cmMfilter!==undefined){mappingFilter[d.cmMfilter]=el.value;render();return}
-  if(d.cmAction==="signout"){const b=el;b.disabled=true;logout().finally(()=>{disconnect();mode=null;booted=false;loading=false;refreshing=false;creators=[];accounts=[];memberships=[];staff=[];audit=[];iwAccounts=[];iwAccountsError="";nameRoster=[];rosterError="";rejections=[];rejectionsError="";selected.clear();mappingPage=0;expandedCreator=null;results=null;confirmState=null;staffDir=[];staffError="";document.dispatchEvent(new Event("ccm-signedout"));render()});return}
+  if(d.cmAction==="signout"){const b=el;b.disabled=true;logout().finally(()=>{disconnect();mode=null;booted=false;loading=false;refreshing=false;creators=[];accounts=[];memberships=[];staff=[];audit=[];iwAccounts=[];iwAccountsError="";nameRoster=[];rosterError="";rejections=[];rejectionsError="";selected.clear();mappingPage=0;expandedCreator=null;profilePpv.resetFor(null);results=null;confirmState=null;staffDir=[];staffError="";document.dispatchEvent(new Event("ccm-signedout"));render()});return}
   if(d.cmAction==="reload"){refreshData();return}
   if(!signedIn())return;
   if(d.cmAction==="staffreload"){loadStaffDir();return}
