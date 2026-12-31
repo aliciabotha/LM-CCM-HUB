@@ -315,8 +315,14 @@ export function createCreatorMaster({render:hostRender,head,button,kpi,table,toa
   });
  }
  function inviteForm(){
-  openForm("Invite staff member",label("Email *",input("email","","email","required"))+label("Display name",input("display_name","","text"))+label("Role",select("role",["ccm","management","admin"],"ccm")),async d=>{
-   await staffAdmin({action:'invite',email:d.email.trim(),display_name:d.display_name.trim(),role:d.role,app_url:location.origin});
+  openForm("Invite staff member",'<p style="grid-column:1/-1;margin:0" data-invite-help role="status">Use a mailbox the staff member controls. For testing, use a second inbox you own.</p>'+label("Email *",input("email","","email","required"))+label("Display name",input("display_name","","text"))+label("Role",select("role",["ccm","management","admin"],"ccm")),async d=>{
+   const email=d.email.trim(),help=document.querySelector('#cm-form [data-invite-help]');
+   if(/^test@gmail\.com$/i.test(email)||/@(?:example\.(?:com|net|org)|[^@]+\.(?:invalid|test))$/i.test(email)){
+    help.textContent='This test address cannot receive staff invitations. Enter a real email address you control.';
+    document.querySelector('#cm-form [name=email]').focus();return;
+   }
+   try{await staffAdmin({action:'invite',email,display_name:d.display_name.trim(),role:d.role,app_url:location.origin})}
+   catch(err){help.textContent=err.message==='The invitation could not be sent.'?'Email was not sent. Check the address and ask the administrator to check Supabase email delivery settings.':err.message||'Invitation failed.';return}
    await loadStaffDir();toast("Invitation sent. The team member sets their own password from the email link.");
   });
  }
