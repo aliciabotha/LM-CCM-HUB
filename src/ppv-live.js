@@ -1,4 +1,4 @@
-import {ppvSalesSummary} from './revenue-performance.js';
+import {ppvSalesSummary,ppvMonthly} from './revenue-performance.js';
 // PPV analytics — live Infloww data only. Every number on this page comes from the
 // ccm-ppv-analytics proxy (standard Infloww API); there is no demo fallback and no
 // placeholder numbers. Pro engagement panels are explicit "coming end of Jan 2027"
@@ -61,7 +61,7 @@ export function createPpvLive({render,toast}){
   accounts:null,accountsError:null,creators:null,
   employees:null,employeesError:null,employeesComplete:null,
   creatorIds:[],employeeIds:[],
-  from:daysAgoIso(7),to:yesterdayIso(),tz:'UTC',
+  from:yesterdayIso().slice(0,7)+'-01',to:yesterdayIso(),tz:'UTC',
   // Per-section: {state:'idle'|'loading'|'ok'|'empty'|'error',error,rows,fetchedAt,note}
   chat:blank(),emp:blank(),tx:blank(),auto:blank(),prio:blank(),
   txSearch:'',autoSearch:'',prioSearch:'',
@@ -447,7 +447,7 @@ export function createPpvLive({render,toast}){
   let body;
   if(c.state==='error')body=errPanel(c.error,'chat');
   else if(c.state==='idle'||c.state==='loading')body='<p class="muted">'+(c.state==='loading'?'Loading live chat summary…':'Choose a range and load the chat summary.')+'</p>';
-  else if(c.state==='empty')body='<p class="empty compact">'+esc(c.error||'Infloww returned no chat activity summary. Paid-message sales are shown separately above.')+'</p>';
+  else if(c.state==='empty')body='<p class="empty compact">'+esc(c.error||'Infloww returned no chat activity summary. Monthly sales are shown above.')+'</p>';
   else{
    const tot=chatTotals();
    body='<div class="kpis">'
@@ -608,6 +608,7 @@ export function createPpvLive({render,toast}){
   const body={overview:overviewTab,employees:employeesTab,transactions:transactionsTab,mass:massTab,compare:compareTab,docs:docsTab}[state.tab]||overviewTab;
   return headless('PPV analytics','Live Infloww pay-per-view reporting — chat, employees, message unlocks and mass messaging.')
    +tabBar()
+   +(state.tab==='overview'?ppvMonthly()+'<h2>Live report · selected creators</h2>':'')
    +(state.tab==='docs'?'':'<section class="panel" style="margin-bottom:16px">'+presetsBar()+creatorPicker()+(state.tab==='employees'?'':employeePicker())+'</section>')
    +inner
    +body();
@@ -716,7 +717,7 @@ export function createPpvLive({render,toast}){
    Object.assign(state,{
     tab:'overview',status:null,statusState:'idle',statusError:null,
     accounts:null,accountsError:null,creators:null,employees:null,employeesError:null,employeesComplete:null,
-    creatorIds:[],employeeIds:[],from:daysAgoIso(7),to:yesterdayIso(),tz:'UTC',
+    creatorIds:[],employeeIds:[],from:yesterdayIso().slice(0,7)+'-01',to:yesterdayIso(),tz:'UTC',
     chat:blank(),emp:blank(),tx:blank(),auto:blank(),prio:blank(),
     txSearch:'',autoSearch:'',prioSearch:'',busy:null,
    });
