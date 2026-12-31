@@ -8,7 +8,7 @@ import {createAttachments} from './attachments.js';
 
 const esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const fmt=v=>v?new Date(v).toLocaleString("en-GB",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"}):"—";
-const dateKey=v=>v?new Date(v).toISOString().slice(0,10):"";
+const dateKey=v=>v?localDay(v):'';
 const STATUS_LANES=["New","Acknowledged","In Progress","Waiting on Creator","Waiting on Department","Blocked","Ready for Review","Completed"];
 const PRIORITIES=["Critical","High","Normal","Low"];
 const PRIORITY_INFO={Critical:"Severe creator or revenue impact; act immediately.",High:"Time-sensitive; resolve within the day.",Normal:"Standard operational request.",Low:"Convenience request; no deadline risk."};
@@ -44,33 +44,53 @@ function isFollowUpDue(tk){return Boolean(tk.follow_up_at&&tk.status!=="Complete
 
 let attachments=null;
 function att(){if(!attachments)attachments=createAttachments({toast:msg=>toastMsg(msg),onChange:()=>R(),getTicketVersion:tid=>{const tk=state.tickets.find(x=>x.id===tid);return tk?tk.version:null}});return attachments}
+
+let loadNo=0,detailNo=0;
+function localDay(v){const d=new Date(v);return [d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-')}
+async function calendarSummary(){
+ const start=new Date();start.setHours(0,0,0,0);const end=new Date(start);end.setDate(end.getDate()+1);const day=localDay(start);
+ const [events,notes,complaints]=await Promise.all([
+  t.mcAll('ccm_model_calendar_events','id,model_name,event_name,event_date','id',{event_date:'eq.'+day}),
+  t.mcAll('ccm_model_calendar_notes','id,note_date','id',{note_date:'eq.'+day}),
+  t.mcAll('ccm_model_calendar_complaints','id,complaint_at','id',{and:`(complaint_at.gte.${start.toISOString()},complaint_at.lt.${end.toISOString()})`})]);
+ return {day,events,notes:notes.length,complaints:complaints.length};
+}
 async function refresh(){
+ const serial=++loadNo,uid=t.currentUserId(),valid=()=>serial===loadNo&&uid===t.currentUserId()&&t.signedIn();
  state.loading=true;state.error=null;
  try{
-  const [tickets,templates,departments,slaRules,staff,creators,notifications,portfolio,workload,recurring,iwAccounts]=await Promise.all([
-   t.loadTicketMetrics(),t.loadTicketTemplates(),t.loadDepartments(),t.loadSlaRules(),t.loadStaffDirectory(),t.loadMasterCreators(),t.loadTicketNotifications(),t.loadTicketPortfolio(),t.loadTicketWorkload(),t.loadTicketRecurring(),t.loadInflowwAccounts().catch(()=>null)
+  const [tickets,templates,departments,slaRules,staff,creators,notifications,portfolio,workload,recurring,iwAccounts,members,coverage,calendar]=await Promise.all([
+   t.loadTicketMetrics(),t.loadTicketTemplates(),t.loadDepartments(),t.loadSlaRules(),t.loadStaffDirectory(),t.loadMasterCreators(),t.loadTicketNotifications(),t.loadTicketPortfolio(),t.loadTicketWorkload(),t.loadTicketRecurring(),t.loadInflowwAccounts().catch(()=>null),t.loadDepartmentMembers().catch(()=>null),t.mcAll('ccm_ticket_handovers','id,ticket_id,to_user_id,starts_at,ends_at','id',{to_user_id:'eq.'+uid}).catch(()=>null),calendarSummary().catch(()=>null)
   ]);
-  if(!Array.isArray(tickets)||!Array.isArray(templates)||!Array.isArray(departments))throw Error("Unexpected database response.");
-  state.tickets=tickets;state.templates=templates.filter(x=>x.enabled);state.departments=departments;state.slaRules=slaRules;state.staff=staff;state.creators=creators;
-  state.notifications=notifications;state.portfolio=portfolio;state.workload=workload;state.recurring=recurring;state.iwUnavailable=!Array.isArray(iwAccounts);state.iwAccounts=Array.isArray(iwAccounts)?iwAccounts:[];
-  try{state.members=await t.loadDepartmentMembers()}catch{state.members=[]}
-  state.loaded=true;
- }catch(err){state.error=genericError(err)}
- state.loading=false;
+  if(!valid())return;
+  if(![tickets,templates,departments,creators,staff].every(Array.isArray))throw Error('Invalid ticket response');
+  Object.assign(state,{tickets,templates:templates.filter(x=>x.enabled),departments,slaRules,staff,creators,notifications,portfolio,workload,recurring,iwAccounts:iwAccounts||[],iwUnavailable:!iwAccounts,members:members||[],membersError:!members,coverage:coverage||[],coverageError:!coverage,calendar,loaded:true,refreshedAt:Date.now()});
+ }catch(err){if(valid()){state.error=genericError(err);state.loaded=false;state.tickets=[]}}
+ finally{if(serial===loadNo)state.loading=false}
 }
 async function loadDetail(id){
- state.detailId=id;state.detailError=null;state.people=[];
- try{state.people=await t.ticketPeople(id)||[]}catch(err){state.detailError=genericError(err)}
- try{await att().load(id)}catch{}
+ const serial=++detailNo,uid=t.currentUserId();state.detailId=id;state.detailError=null;state.people=[];state.history=[];state.historyError=false;
+ const read=(table,cols)=>t.mcAll(table,cols,'created_at.desc,id',{ticket_id:'eq.'+id});
+ const [people,notes,links,events]=await Promise.all([t.ticketPeople(id).catch(()=>null),read('ccm_ticket_notes','id,author_id,body,created_at,visibility').catch(()=>null),read('ccm_ticket_evidence','id,author_id,label,url,created_at,visibility').catch(()=>null),read('ccm_ticket_events','id,actor_id,event_type,created_at').catch(()=>null)]);
+ if(serial!==detailNo||uid!==t.currentUserId()||state.detailId!==id)return [];
+ state.people=people||[];state.historyError=![notes,links,events].every(Array.isArray);
+ state.history=[...(notes||[]),...(links||[]),...(events||[]).filter(e=>!['comment','evidence'].includes(e.event_type))].sort((a,b)=>Date.parse(b.created_at)-Date.parse(a.created_at));
+ try{await att().load(id)}catch{if(serial===detailNo)state.detailError='Attachments could not be loaded.'}
  return state.people;
 }
-function staffName(id){if(!id)return "—";const s=state.staff.find(x=>x.user_id===id);return s?(s.display_name||String(id).slice(0,8)):String(id).slice(0,8)}
+function staffName(id){if(!id)return 'Unassigned';if(id===t.currentUserId())return 'You';const s=state.staff.find(x=>x.user_id===id)||state.people.find(x=>x.user_id===id);return s?.display_name||'Staff member'}
+function covering(tk,now=Date.now()){return (state.coverage||[]).some(h=>h.ticket_id===tk.id&&h.to_user_id===t.currentUserId()&&Date.parse(h.starts_at)<=now&&Date.parse(h.ends_at)>now)}
+function mine(tk){return tk.requester_id===t.currentUserId()||tk.owner_id===t.currentUserId()||covering(tk)}
+function canCreate(){return ['admin','ccm'].includes(t.currentRole())}
+function isHod(id){return t.currentRole()==='department'&&state.members.some(m=>m.department_id===id&&m.role==='hod'&&m.user_id===t.currentUserId()&&m.enabled)}
+function isOwnerDepartment(id){return t.currentRole()==='department'&&state.members.some(m=>m.department_id===id&&m.user_id===t.currentUserId()&&m.enabled)}
+function isStaffed(d){return state.members.some(m=>m.department_id===d&&m.enabled&&state.staff.some(s=>s.enabled&&s.role==='department'&&s.user_id===m.user_id))}
+
 function creatorName(id){const c=state.creators.find(x=>x.id===id);return c?(c.display_name||"Creator "+String(id).slice(0,8)):String(id||"").slice(0,8)}
 function departmentName(id){const d=state.departments.find(x=>x.id===id);return d?d.name:(id||"—")}
 function myMembership(){const uid=t.currentUserId();return state.members.find(m=>m.user_id===uid&&m.enabled)}
 function canManageDepartments(){return t.currentRole()==="admin"}
-function isHod(departmentId){const m=myMembership();return Boolean(m&&m.department_id===departmentId&&m.role==="hod")}
-function isOwnerDepartment(departmentId){const m=myMembership();return Boolean(m&&m.department_id===departmentId)}
+
 function badge(s,kind){return '<span class="badge '+kind+'">'+esc(s)+'</span>'}
 function statusBadge(s){const kind=s==="Completed"?"green":s==="Blocked"?"red":["Ready for Review","Waiting on Creator","Waiting on Department"].includes(s)?"amber":["New"].includes(s)?"gray":"";return badge(s,kind)}
 function priorityBadge(p){return badge(p,{Critical:"red",High:"amber",Normal:"",Low:"gray"}[p]||"")}
@@ -97,7 +117,7 @@ const kpi=(l,v,s,i="")=>'<div class="kpi"><div class="cap">'+esc(l)+'<span>'+i+'
 function table(headers,rows){return '<div class="tablewrap"><table><thead><tr>'+headers.map(x=>'<th>'+x+'</th>').join("")+'</tr></thead><tbody>'+rows.join("")+'</tbody></table>'+(!rows.length?'<div class="empty">No matching records.</div>':"")+'</div>'}
 function ticketTable(ts,title){
  return '<div class="panel" style="padding:0;overflow:hidden"><div class="tablehead"><h2>'+esc(title)+'</h2><span class="muted">'+ts.length+' live records</span></div>'+table(
-  ["Ticket","Creator","Requesting CCM","Department / owner","Priority","Status","Due / follow-up"],
+  ["Ticket","Creator","Requested by","Department / owner","Priority","Status","Due / follow-up"],
   ts.map(tk=>'<tr data-tk="'+esc(tk.id)+'"><td><strong>'+esc(tk.title)+'</strong><small>#'+esc(tk.ticket_no)+' · '+esc(tk.request_type)+'</small></td><td><span class="inline">'+creatorPhoto(tk.creator_id,tk.creator_name||creatorName(tk.creator_id))+esc(tk.creator_name||creatorName(tk.creator_id))+'</span></td><td>'+esc(staffName(tk.requester_id))+'</td><td>'+esc(departmentName(tk.department_id))+'<br><small>'+esc(staffName(tk.owner_id))+'</small></td><td>'+priorityBadge(tk.priority)+'</td><td>'+statusBadge(tk.status)+(isOverdue(tk)?" "+badge("Overdue","red"):"")+'</td><td class="'+(isOverdue(tk)?"danger":"")+'">'+fmt(tk.due_at)+'<br><small>Follow-up '+fmt(tk.follow_up_at)+'</small></td></tr>')
  )+'</div>';
 }
@@ -134,55 +154,67 @@ function savedViewsBar(){
   views.map(v=>'<div class="savedview"><button data-tk-view-load="'+esc(v.id)+'">'+esc(v.name)+'</button><button data-tk-view-remove="'+esc(v.id)+'" aria-label="Remove '+esc(v.name)+'">×</button></div>').join("")+
   btn("＋ Save current filters",'data-tk-save-view',"small")+'</div>';
 }
+
+function topActions(paste=false){return btn('Refresh','data-tk-retry','small')+(canCreate()?(paste?btn('Paste WhatsApp','data-tk-whatsapp','small'):'')+btn('New request','data-tk-new','primary'):'')}
+function teamSetup(){
+ if(t.currentRole()!=='admin')return '';
+ if(state.membersError)return '<div class="note warning">Department coverage could not be checked. Refresh to try again.</div>';
+ const gaps=state.departments.filter(d=>d.enabled&&!isStaffed(d.id));
+ if(!gaps.length)return '';
+ return '<div class="note warning" style="margin-bottom:14px"><strong>'+gaps.length+' department'+(gaps.length===1?' has':'s have')+' no active owner available.</strong> Requests can be logged, but work cannot start in these queues until a department member is added. '+btn('Manage departments','data-page="departments"','small')+'</div>';
+}
+function todayActivity(){
+ const cal=state.calendar;
+ let body='<p class="muted">Calendar activity is unavailable. Refresh to try again.</p>';
+ if(cal&&cal.day===localDay(Date.now()))body='<p>'+cal.events.length+' events · '+cal.complaints+' complaints · '+cal.notes+' notes</p>'+cal.events.slice(0,3).map(e=>'<div class="listitem"><strong>'+esc(e.model_name||'Creator')+'</strong><span>'+esc(e.event_name||'Event')+'</span></div>').join('');
+ return '<section class="panel"><h2>Creator activity today</h2>'+body+btn('Open model calendar','data-page="model-calendar"','small')+'</section>';
+}
 function overview(){
- if(state.loading&&!state.loaded)return head("Operations overview","Loading live tickets from the database.")+'<div class="empty">Loading live tickets…</div>';
- if(state.error&&!state.loaded)return head("Operations overview","Live ticket data could not be loaded.",btn("Retry",'data-tk-retry',"primary"))+'<div class="empty">Could not load live tickets. '+esc(state.error)+'<br><small class="muted">No fictional data is shown instead; retry when ready.</small></div>';
- if(!state.tickets.length)return head("Operations overview","Live CCM ticketing. Kanban, table and dashboards read the same database records.",btn("＋ New live request",'data-tk-new',"primary"))+'<div class="empty">No live tickets yet. Submitted requests appear here for every ticketing screen.<br><small class="muted">Kanban, table view and dashboards all read these same records.</small></div>';
- let rows=filtered();
- return head("Operations overview","Live CCM ticketing. Kanban, table and dashboards read the same database records.",btn("＋ New live request",'data-tk-new',"primary"))+
-  '<span id="tk-summary">'+boardSummary(rows)+'</span>'+filterBar()+
-  '<div class="overview-switch" role="group" aria-label="Overview layout"><button data-tk-overview="kanban" aria-pressed="'+(state.overviewMode!=="table")+'" class="'+(state.overviewMode!=="table"?"selected":"")+'">Kanban</button><button data-tk-overview="table" aria-pressed="'+(state.overviewMode==="table")+'" class="'+(state.overviewMode==="table"?"selected":"")+'">Table</button></div>'+
-  '<div id="tk-results">'+(state.overviewMode==="table"?ticketTable(rows,"Live tickets"):boardLanes(rows))+'</div>';
+ if(state.error)return head('Operations overview','Tickets are unavailable.',btn('Retry','data-tk-retry'));
+ if(!state.loaded)return '<div role="status">Loading ticket activity…</div>';
+ const open=state.tickets.filter(x=>x.status!=='Completed'),creators=state.creators.filter(c=>!c.archived_at&&c.status==='active'),ids=new Set(creators.map(c=>c.id));
+ const late=open.filter(isOverdue),review=open.filter(x=>x.status==='Ready for Review'),approval=review.filter(x=>x.approval_required&&!x.creator_approved_at),unowned=open.filter(x=>!x.owner_id);
+ let h=head('Operations overview','Live work visible to you · Updated '+fmt(state.refreshedAt),topActions());
+ h+='<div class="kpis">'+kpi('Active creators',creators.length,state.iwUnavailable?'Infloww accounts unavailable':state.iwAccounts.filter(a=>!a.archived_at&&ids.has(a.creator_id)).length+' linked Infloww accounts')+kpi('Open tickets',open.length,unowned.length+' unassigned')+kpi('Overdue',late.length,open.filter(isFollowUpDue).length+' follow-ups due')+kpi('Ready for review',review.length,approval.length+' need creator approval')+'</div>'+teamSetup();
+ const urgent=open.filter(x=>isOverdue(x)||isFollowUpDue(x)||x.status==='Ready for Review'||x.status==='Blocked'||!x.owner_id).sort((a,b)=>Number(isOverdue(b))-Number(isOverdue(a))||Date.parse(a.due_at)-Date.parse(b.due_at));
+ h+='<div class="grid" style="margin-bottom:14px"><section class="panel"><h2>Needs attention</h2>'+(urgent.length?urgent.slice(0,4).map(x=>'<div class="listitem">'+btn(esc(x.creator_name)+' · '+esc(x.title),'data-tk="'+esc(x.id)+'"','ticket-title')+badge(isOverdue(x)?'Overdue':x.status==='Ready for Review'?'Review':isFollowUpDue(x)?'Follow-up':x.status==='Blocked'?'Blocked':'Unassigned','amber')+'</div>').join(''):'<p class="muted">No work needs attention right now.</p>')+'<div class="actions">'+btn('My Day','data-page="my-day"','small')+btn('Approvals','data-page="approvals"','small')+btn('All tickets','data-page="all-tickets"','small')+'</div></section>'+todayActivity()+'</div>';
+ if(!state.tickets.length)return h+'<section class="panel"><h2>Ticket activity</h2><p>No tickets are visible yet. '+(canCreate()?'Choose New request to log the first one.':'Requests in your queue will appear here.')+'</p></section>';
+ const rows=filtered();
+ return h+'<h2>Ticket board</h2>'+filterBar()+'<div class="overview-switch" role="group" aria-label="Layout">'+['kanban','table'].map(m=>btn(m==='kanban'?'Kanban':'Table','data-tk-overview="'+m+'" aria-pressed="'+(state.overviewMode===m)+'"',state.overviewMode===m?'selected':'')).join('')+'</div><div id="tk-results" data-mode="board">'+(state.overviewMode==='table'?ticketTable(rows,'Tickets'):boardLanes(rows))+'</div>';
 }
 function ticketsPage(){
- if(state.error&&!state.loaded)return overview();
- if(!state.tickets.length)return head("All tickets","Every live request in one table.")+'<div class="empty">No live tickets yet.</div>';
- return head("All tickets","Search, filter and manage live requests.",btn("＋ New live request",'data-tk-new',"primary")+btn("Paste WhatsApp",'data-tk-whatsapp'))+filterBar()+'<div id="tk-results">'+ticketTable(filtered(),"Live tickets")+'</div>';
+ if(!state.loaded||state.error)return overview();
+ return head('All tickets','Search and manage requests you can access.',topActions(true))+teamSetup()+(state.tickets.length?filterBar()+'<div id="tk-results">'+ticketTable(filtered(),'Tickets')+'</div>':'<div class="panel">No tickets are visible yet.</div>');
 }
 function myTicketsPage(){
- if(state.error&&!state.loaded)return overview();
- const uid=t.currentUserId();
- let mine=state.tickets.filter(tk=>tk.requester_id===uid||tk.owner_id===uid);
- if(!mine.length)return head("My tickets","Requests you submitted or own.")+'<div class="empty">No live tickets involve your account yet.</div>';
- return head("My tickets","Requests you submitted or own — your personal portfolio.")+'<div id="tk-results">'+ticketTable(mine,"My live tickets")+'</div>';
+ if(!state.loaded||state.error)return overview();
+ const rows=state.tickets.filter(mine);
+ return head('My tickets','Requests you submitted, own or currently cover.',topActions())+(state.coverageError?'<div class="note warning">Coverage information is unavailable.</div>':'')+(rows.length?ticketTable(rows,'My requests'):'<div class="panel">No tickets involve you yet.</div>');
 }
+
 function approvalsPage(){
  if(state.error&&!state.loaded)return overview();
  let rows=state.tickets.filter(x=>x.status==="Ready for Review");
  return head("Approvals","Department outcomes awaiting CCM verification.")+'<div id="tk-results">'+(rows.length?ticketTable(rows,"Ready for review"):'<div class="empty">No live tickets are waiting for verification.</div>')+'</div>';
 }
 function refreshResults(){
- let el=document.getElementById("tk-results");
- if(!el){R();return}
- el.innerHTML=state.overviewMode==="table"?ticketTable(filtered(),"Live tickets"):boardLanes(filtered());
- let sum=document.getElementById("tk-summary");if(sum)sum.outerHTML=boardSummary(filtered());
+ const el=document.getElementById('tk-results');if(!el){R();return}
+ el.innerHTML=el.dataset.mode==='board'&&state.overviewMode!=='table'?boardLanes(filtered()):ticketTable(filtered(),'Tickets');
 }
 function myDay(){
- if(state.error&&!state.loaded)return overview();
- const uid=t.currentUserId();
- let scope=state.myDayScope;
- let scoped=state.tickets.filter(tk=>{
-  if(scope==="All tickets")return true;
-  if(scope==="My portfolio")return tk.requester_id===uid;
-  if(scope==="Assigned to me")return tk.owner_id===uid;
-  return tk.requester_id===uid||tk.owner_id===uid;
- }).filter(tk=>tk.status!=="Completed");
- let late=scoped.filter(isOverdue),follow=scoped.filter(isFollowUpDue),review=scoped.filter(x=>x.status==="Ready for Review"),ackLate=scoped.filter(x=>x.ack_overdue),blocked=scoped.filter(x=>["Blocked","Waiting on Creator","Waiting on Department"].includes(x.status));
- let panel=(title,list,message)=>'<section class="panel day-panel"><div class="day-panel-title"><h2>'+esc(title)+'</h2><span class="lane-count">'+list.length+'</span></div>'+list.map(tk=>'<div class="day-task"><div class="day-task-main"><button class="ticket-title" data-tk="'+esc(tk.id)+'">'+esc(tk.title)+'</button><div class="muted">#'+esc(tk.ticket_no)+' · '+esc(tk.creator_name||creatorName(tk.creator_id))+' · '+esc(staffName(tk.owner_id))+'</div><small>'+esc(message(tk))+'</small></div><div class="day-task-end">'+priorityBadge(tk.priority)+statusBadge(tk.status)+overdueBadge(tk)+'</div></div>').join("")+(!list.length?'<p class="empty compact">Nothing to action here.</p>':"")+'</section>';
- return head("My Day","Overdue work, follow-ups, deadlines and approvals from the live records.")+
-  '<div class="kan-scope" role="group" aria-label="Scope">'+["My work","My portfolio","Assigned to me","All tickets"].map(s=>btn(s,'data-tk-day-scope="'+s+'" aria-pressed="'+(scope===s)+'"',scope===s?"selected":"")).join("")+'</div>'+
-  '<div class="kpis">'+kpi("Overdue",late.length,"Past required deadline")+kpi("Follow-ups due",follow.length,"Due or missed")+kpi("Awaiting verification",review.length,"CCM action")+kpi("Acknowledgement overdue",ackLate.length,"SLA")+'</div>'+
-  '<div class="grid">'+panel("Overdue requests",late,tk=>"Deadline: "+fmt(tk.due_at))+panel("Follow-ups due",follow,tk=>"Follow-up: "+fmt(tk.follow_up_at))+panel("Ready for verification",review,tk=>"CCM: "+staffName(tk.requester_id))+panel("Waiting or blocked",blocked,tk=>tk.waiting_reason||"Reason not recorded")+'</div>';
+ if(!state.loaded||state.error)return overview();
+ const uid=t.currentUserId(),scope=state.myDayScope,today=localDay(Date.now());
+ const rows=state.tickets.filter(x=>x.status!=='Completed'&&(scope==='All tickets'||(scope==='My portfolio'?x.requester_id===uid:scope==='Assigned to me'?x.owner_id===uid:scope==='Covering'?covering(x):mine(x))));
+ const due=x=>localDay(x.due_at)===today,follow=x=>isFollowUpDue(x)||localDay(x.follow_up_at)===today;
+ const reasons=x=>[isOverdue(x)?'Overdue':due(x)?'Due today':'',x.status==='Ready for Review'?(x.approval_required&&!x.creator_approved_at?'Creator approval needed':'Ready for verification'):'',isFollowUpDue(x)?'Follow-up due':follow(x)?'Follow up today':'',x.ack_overdue?'Acknowledgement overdue':'',x.action_overdue?'Action overdue':'',x.resolution_overdue?'Resolution overdue':'',x.status==='Blocked'?'Blocked':'',covering(x)?'Covering':''].filter(Boolean);
+ let h=head('My Day',new Date().toLocaleDateString('en-GB',{weekday:'long',day:'numeric',month:'long'})+' · Times in your local time zone',topActions());
+ h+='<div class="kan-scope" role="group" aria-label="Scope">'+['My work','My portfolio','Assigned to me','Covering','All tickets'].map(s=>btn(s,'data-tk-day-scope="'+s+'" aria-pressed="'+(s===scope)+'"',s===scope?'selected':'')).join('')+'</div>';
+ if(state.coverageError)h+='<div class="note warning">Handover information could not be loaded. Refresh to retry.</div>';
+ h+='<div class="kpis">'+kpi('Overdue',rows.filter(isOverdue).length,'Past the deadline')+kpi('Due today',rows.filter(x=>due(x)&&!isOverdue(x)).length,'Still due today')+kpi('Follow-ups',rows.filter(follow).length,'Due now or today')+kpi('Ready for review',rows.filter(x=>x.status==='Ready for Review').length,'Verification queue')+'</div>';
+ const rank=x=>isOverdue(x)?0:isFollowUpDue(x)||x.status==='Blocked'||x.ack_overdue||x.action_overdue||x.resolution_overdue?1:x.status==='Ready for Review'?2:due(x)||follow(x)?3:4;
+ rows.sort((a,b)=>rank(a)-rank(b)||PRIORITIES.indexOf(a.priority)-PRIORITIES.indexOf(b.priority)||Date.parse(a.due_at)-Date.parse(b.due_at));
+ const group=(title,list)=>'<section class="panel day-panel"><div class="day-panel-title"><h2>'+title+'</h2><span class="lane-count">'+list.length+'</span></div>'+(list.map(x=>'<div class="day-task"><div class="day-task-main">'+btn('#'+esc(x.ticket_no)+' · '+esc(x.title),'data-tk="'+esc(x.id)+'"','ticket-title')+'<div>'+esc(x.creator_name)+' · '+esc(departmentName(x.department_id))+' · '+esc(staffName(x.owner_id))+'</div><small>Due '+fmt(x.due_at)+' · Follow-up '+fmt(x.follow_up_at)+'</small><div class="inline">'+reasons(x).map(s=>badge(s,'amber')).join('')+'</div></div><div class="day-task-end">'+priorityBadge(x.priority)+statusBadge(x.status)+'</div></div>').join('')||'<p class="muted">Nothing in this list.</p>')+'</section>';
+ return h+'<div class="grid">'+group('Needs attention',rows.filter(x=>rank(x)<4))+group('Other open work',rows.filter(x=>rank(x)===4))+'</div>';
 }
 function dashboards(){
  if(state.error&&!state.loaded)return overview();
@@ -252,7 +284,8 @@ function departmentsView(){
 function addDepartmentMemberForm(){
  const modal=document.querySelector("#modal");
  const departments=state.departments.filter(d=>d.enabled);
- const candidates=state.staff.filter(s=>s.enabled);
+ const candidates=state.staff.filter(s=>s.enabled&&s.role==='department');
+ if(!candidates.length){toastMsg('Add a staff member with the department role in Creators → Staff first.');return}
  modal.innerHTML='<div class="modalhead"><h2>Add department member</h2><button data-act="close" aria-label="Close">×</button></div><div class="modalbody"><form id="tk-dept-form" class="fieldgrid">'+
   '<label>Department<select name="department_id" required>'+departments.map(d=>'<option value="'+esc(d.id)+'">'+esc(d.name)+'</option>').join("")+'</select></label>'+
   '<label>Member<select name="user_id" required>'+candidates.map(s=>'<option value="'+esc(s.user_id)+'">'+esc(s.display_name||s.user_id)+'</option>').join("")+'</select></label>'+
@@ -327,21 +360,49 @@ function creatorProfile(cid){
  }
  return h;
 }
+function ticketActions(tk){
+ const uid=t.currentUserId(),role=t.currentRole(),admin=role==='admin',member=isOwnerDepartment(tk.department_id),hod=isHod(tk.department_id),own=tk.owner_id===uid,reviewer=role==='ccm'&&(tk.requester_id===uid||covering(tk)),work=member&&(own||hod||!tk.owner_id),out=[];
+ const add=(key,label,primary=false)=>out.push(btn(label,'data-tk-cmd="'+key+'"',primary?'primary':''));
+ if(tk.status==='Completed')return '';
+ if(work){
+  if(tk.status==='New')add('ack','Acknowledge',true);
+  if(['Acknowledged','Waiting on Creator','Waiting on Department','Blocked'].includes(tk.status))add('start',tk.actioned_at?'Resume work':'Start work',true);
+  if(['Acknowledged','In Progress','Waiting on Creator','Waiting on Department','Blocked'].includes(tk.status)){
+   add('waitflag','Waiting or blocked');if(tk.actioned_at)add('review','Submit for review',true);
+  }
+ }
+ if(admin||hod)add('assign',tk.owner_id?'Reassign owner':'Assign owner');
+ if(work||reviewer||admin)add('follow_up','Set follow-up');
+ if(member||reviewer||admin){add('comment','Add comment');add('evidence','Add evidence link')}
+ if(tk.status==='Ready for Review'&&reviewer&&!own){
+  if(tk.approval_required&&!tk.creator_approved_at)add('creator_approval','Record creator approval',true);
+  else add('verify','Verify and close',true);
+  add('return','Return for changes');
+ }
+ if((admin||reviewer&&tk.requester_id===uid)&&state.staff.some(s=>s.enabled&&s.role==='ccm'&&s.user_id!==tk.requester_id))add('handover','Hand over to CCM');
+ return '<div class="actions" style="margin:16px 0;flex-wrap:wrap">'+out.join(' ')+'</div>';
+}
+function ticketHistory(){
+ const list=(state.history||[]).map(e=>{
+ const who=staffName(e.author_id||e.actor_id),msg=e.body?'<p style="white-space:pre-wrap;overflow-wrap:anywhere">'+esc(e.body)+'</p>':e.url?'<a target="_blank" rel="noopener noreferrer" href="'+safeURL(e.url)+'">'+esc(e.label||e.url)+'</a>':esc(String(e.event_type||'Update').replaceAll('_',' '));
+ return '<div class="listitem"><div><small>'+esc(who)+(e.visibility?' · '+esc(e.visibility.replaceAll('_',' ')):'')+'</small><div>'+msg+'</div></div><small>'+fmt(e.created_at)+'</small></div>'});
+ return '<h3>Activity and evidence</h3>'+(state.historyError?'<p role="alert">Some activity could not be loaded. Refresh to retry.</p>':'')+(list.join('')||'<p class="muted">No activity available.</p>');
+}
 function detail(){
  const tk=detailTicket();
  if(!tk)return head("Ticket","This ticket is no longer visible in your view.")+'<div class="empty">Ticket not found or not permitted for your role.</div>';
  const uid=t.currentUserId(),role=t.currentRole();
  const isRequester=tk.requester_id===uid,isOwner=tk.owner_id===uid,hod=isHod(tk.department_id),isAdmin=role==="admin";
- const canAction=isAdmin||isOwner||hod||isOwnerDepartment(tk.department_id);
+ if(state.error||!state.loaded)return overview();
  const evidence=(tk.resource_links||[]).map(l=>typeof l==="string"?l:(l&&l.url)||"").filter(Boolean);
  let body='<div class="detailtop"><div><div class="inline">'+statusBadge(tk.status)+priorityBadge(tk.priority)+overdueBadge(tk)+(tk.ack_overdue?badge("Ack overdue","red"):"")+(tk.action_overdue?badge("Action overdue","red"):"")+(tk.resolution_overdue?badge("Resolution overdue","red"):"")+(tk.follow_up_due?badge("Follow-up due","amber"):"")+'</div><h2>'+esc(tk.title)+'</h2><small>#'+esc(tk.ticket_no)+' · '+esc(tk.creator_name||creatorName(tk.creator_id))+' · '+esc(tk.request_type)+'</small></div>'+
   btn("Open creator profile",'data-tk-creator="'+esc(tk.creator_id)+'"',"small")+'</div>';
  body+='<div class="grid" style="margin-top:16px">'+
-  '<div class="note"><small>Requesting CCM</small><br><strong>'+esc(staffName(tk.requester_id))+'</strong></div>'+
+  '<div class="note"><small>Requested by</small><br><strong>'+esc(staffName(tk.requester_id))+'</strong></div>'+
   '<div class="note"><small>Action owner · '+esc(departmentName(tk.department_id))+'</small><br><strong>'+esc(staffName(tk.owner_id))+'</strong></div>'+
   '<div class="note"><small>Submitted · Deadline</small><br>'+fmt(tk.submitted_at)+' · <strong>'+fmt(tk.due_at)+'</strong></div>'+
   '<div class="note"><small>Next follow-up</small><br><strong>'+fmt(tk.follow_up_at)+'</strong></div></div>';
- body+='<h3>Request context</h3><p style="white-space:pre-wrap">'+esc(tk.description||"")+'</p>';
+ body+='<h3>Request context</h3><p><strong>Impact</strong> · '+esc(tk.impact||"—")+'</p><p style="white-space:pre-wrap">'+esc(tk.description||"")+'</p>';
  if(tk.template_data&&Object.keys(tk.template_data).length)body+='<h3>Template values</h3>'+Object.entries(tk.template_data).map(([k,v])=>'<div class="listitem"><small>'+esc(k)+'</small><span>'+esc(typeof v==="object"?JSON.stringify(v):String(v))+'</span></div>').join("");
  if(evidence.length)body+='<h3>Evidence / resource links</h3><div class="taglinks">'+evidence.map(s=>/^https?:\/\//i.test(s)?'<a target="_blank" rel="noreferrer" href="'+safeURL(s)+'">'+esc(s)+'</a>':'<span>'+esc(s)+'</span>').join(" · ")+'</div>';
  if(tk.waiting_reason)body+='<div class="note warning">Waiting / blocked reason: '+esc(tk.waiting_reason)+'</div>';
@@ -353,29 +414,12 @@ function detail(){
   '<div class="note"><small>Resolve</small><br><strong class="'+(tk.resolution_overdue?"danger":"good")+'">'+(tk.resolved_at?fmt(tk.resolved_at):"pending")+'</strong><br><small>Due '+fmt(tk.resolution_due_at)+'</small></div></div>';
  body+='<h3>Resolution & verification</h3><p>'+esc(tk.resolution||"No resolution submitted.")+'</p><p class="muted">Measured result: '+esc(tk.result_impact||"Not recorded")+'</p>';
  body+='<div class="inline">'+(tk.status==="Completed"?badge("Completed","green"):"")+(tk.approval_required?badge(tk.creator_approved_at?"Creator approval recorded":"Creator approval required",tk.creator_approved_at?"green":"amber"):"")+(tk.verified_at?badge("Verified "+fmt(tk.verified_at),"green"):"")+'</div>';
- const actions=[];
- if(canAction&&tk.status!=="Completed"){
-  if(tk.status==="New")actions.push(btn("Acknowledge",'data-tk-cmd="transition|Acknowledged"',"primary"));
-  if(["New","Acknowledged"].includes(tk.status))actions.push(btn("Start work",'data-tk-cmd="transition|In Progress"',""));
-  if(["In Progress","Waiting on Creator","Waiting on Department","Blocked"].includes(tk.status))actions.push(btn("Submit for review",'data-tk-cmd="review"',"primary"));
-  actions.push(btn("Add comment",'data-tk-cmd="comment"',""));
-  actions.push(btn("Add evidence link",'data-tk-cmd="evidence"',""));
-  if(["In Progress","Waiting on Creator","Waiting on Department","Blocked","Acknowledged"].includes(tk.status))actions.push(btn("Set follow-up",'data-tk-cmd="follow_up"',""));
-  if(["In Progress","Acknowledged"].includes(tk.status))actions.push(btn("Flag waiting / blocked",'data-tk-cmd="waitflag"',""));
-  if(isAdmin||hod)actions.push(btn("Reassign owner",'data-tk-cmd="assign"',""));
- }
- if(tk.status==="Ready for Review"){
-  if(tk.approval_required&&!tk.creator_approved_at&&isRequester)actions.push(btn("Record creator approval",'data-tk-cmd="creator_approval"',"primary"));
-  if(isRequester&&!isOwner){
-   actions.push(btn("Verify & close",'data-tk-cmd="verify"',"primary"));
-   actions.push(btn("Return for changes",'data-tk-cmd="return"',""));
-  }
- }
- if((isAdmin||isRequester)&&["New","Acknowledged"].includes(tk.status))actions.push(btn("Handover to another CCM",'data-tk-cmd="handover"',""));
- if(actions.length)body+='<div class="actions" style="margin:16px 0">'+actions.join(" ")+'</div>';
+ if(isAdmin&&tk.status!=='Completed'&&!tk.owner_id&&!state.membersError&&!isStaffed(tk.department_id))body+='<div class="note warning">No active department member can take this ticket yet. '+btn('Manage departments','data-page="departments"','small')+'</div>';
+ if(isAdmin&&isRequester&&tk.status!=='Completed')body+='<p class="muted">Hand this ticket over to a CCM for independent verification before closure.</p>';
+ body+=ticketActions(tk)+ticketHistory();
  if(state.detailError)body+='<div class="note warning">'+esc(state.detailError)+'</div>';
  body+='<h3>People on this ticket</h3>'+(state.people.length?'<div class="taglinks">'+state.people.map(p=>'<span>'+esc(p.display_name||p.user_id)+' · '+esc(p.staff_role)+'</span>').join(" · ")+'</div>':'<p class="muted">No participant records returned.</p>');
- return head("Ticket #"+tk.ticket_no,"Live record · version "+tk.version+" · every action is validated by the database.",btn("Back to overview",'data-tk-back',""))+'<section class="panel">'+body+'</section>';
+ return head("Ticket #"+tk.ticket_no,"Live record · version "+tk.version+" · every action is validated by the database.",btn("All tickets",'data-tk-back',"")+btn("Refresh",'data-tk-retry',"small"))+'<section class="panel">'+body+'</section>';
 }
 function templateFieldInputs(template,values={}){
  const defs=(template&&template.field_definitions)||[];
@@ -391,12 +435,12 @@ function newTicketForm(prefill={}){
  const creators=state.creators.filter(c=>!c.archived_at&&c.status==='active');
  if(!creators.length){toastMsg('No active creators are available. Refresh the workspace and try again.');return}
  const departments=state.departments.filter(d=>d.enabled);
- const myDepts=[...new Set(state.members.filter(m=>m.user_id===t.currentUserId()&&m.enabled).map(m=>m.department_id))];
- const deptOptions=departments.filter(d=>dedicated?d.id===content.department_id:isAdmin||myDepts.includes(d.id)||(canContent&&d.id===content?.department_id));
+ if(!canCreate())return;
+ const deptOptions=departments.filter(d=>dedicated?d.id===content.department_id:state.templates.some(x=>x.department_id===d.id&&(x.code!=='content_request'||canContent)));
  if(!deptOptions.length){toastMsg('No request departments available. Ask a Super User to check your access.');return}
- modal.innerHTML='<div class="modalhead"><h2>'+(dedicated?'New content request':'New live CCM request')+'</h2><button data-act="close" aria-label="Close">×</button></div><div class="modalbody"><form id="tk-new-form" class="fieldgrid">'+
+ modal.innerHTML='<div class="modalhead"><h2>'+(dedicated?'New content request':'New ticket')+'</h2><button data-act="close" aria-label="Close">×</button></div><div class="modalbody"><form id="tk-new-form" class="fieldgrid">'+
   '<label>Creator / model *<select name="creator_id" required><option value="">Choose an active creator</option>'+creators.map(c=>'<option value="'+esc(c.id)+'">'+esc(c.display_name)+'</option>').join("")+'</select></label>'+
-  (isAdmin&&!dedicated?'<label>On behalf of CCM (admin only)<select name="requester_id"><option value="">Myself</option>'+state.staff.filter(s=>s.enabled&&s.role==="ccm").map(s=>'<option value="'+esc(s.user_id)+'">'+esc(s.display_name||s.user_id)+'</option>').join("")+'</select></label>':"")+
+  (isAdmin&&!dedicated?'<label>On behalf of an assigned CCM (optional)<select name="requester_id"><option value="">Myself</option>'+state.staff.filter(s=>s.enabled&&s.role==="ccm").map(s=>'<option value="'+esc(s.user_id)+'">'+esc(s.display_name||s.user_id)+'</option>').join("")+'</select></label>':"")+
   '<label>Department *<select name="department_id" id="tk-new-dept" required>'+deptOptions.map(d=>'<option value="'+esc(d.id)+'">'+esc(d.name)+'</option>').join("")+'</select></label>'+
   '<label>Request type *<select name="template_id" id="tk-new-template" required></select></label>'+
   '<label>Priority *<select name="priority" id="tk-new-priority" required></select><small id="tk-priority-help">'+esc(PRIORITY_INFO.Normal)+'</small></label>'+
@@ -425,7 +469,7 @@ function newTicketForm(prefill={}){
  };
  const syncTemplates=()=>{
   const dept=f.elements.department_id.value;
-  const list=state.templates.filter(x=>x.department_id===dept && (x.code==='content_request'?canContent:!dedicated&&(isAdmin||myDepts.includes(dept))));
+  const list=state.templates.filter(x=>x.department_id===dept && (x.code==='content_request'?canContent:!dedicated));
   f.elements.template_id.innerHTML=list.map(x=>'<option value="'+esc(x.id)+'">'+esc(x.name)+'</option>').join("");
   syncFields();
  };
@@ -468,7 +512,7 @@ function newTicketForm(prefill={}){
    follow_up_at:d.follow_up_at?new Date(d.follow_up_at).toISOString():null,
    approval_required:!!tpl.approval_required||!!d.approval_required
   };
-  if(isAdmin&&d.requester_id)payload.requester_id=d.requester_id;
+  if(isAdmin&&d.requester_id&&tpl.code!=='content_request')payload.requester_id=d.requester_id;
   const files=[...((f.elements.attachments&&f.elements.attachments.files)||[])];
   for(const file of files){const invalid=att().validate(file);if(invalid){toastMsg(invalid+" ("+file.name+")");return}}
   if(f.dataset.saving)return;
@@ -508,75 +552,44 @@ function whatsappForm(){
  };
 }
 async function handleCommand(action){
- const tk=detailTicket();if(!tk)return;
- const command=(p_action,p)=>t.ticketCommand(tk.id,tk.version,p_action,p||{});
- try{
-  if(action==="transition|Acknowledged")await command("transition",{status:"Acknowledged"});
-  else if(action==="transition|In Progress")await command("transition",{status:"In Progress"});
-  else if(action==="review"){
-   const resolution=window.prompt("Resolution / delivered outcome (required)");if(!resolution||!resolution.trim())return;
-   const result=window.prompt("Measured result / impact (optional)")||"";
-   await command("transition",{status:"Ready for Review",resolution:resolution.trim(),result_impact:result});
-  }
-  else if(action==="comment"){
-   const body=window.prompt("Comment");if(!body||!body.trim())return;
-   await command("comment",{body:body.trim(),visibility:"internal"});
-  }
-  else if(action==="evidence"){
-   const label=window.prompt("Evidence label");if(!label)return;
-   const url=window.prompt("Evidence URL (http/https)");if(!url)return;
-   if(!/^https?:\/\//i.test(url)){toastMsg("URL must start with http:// or https://.");return}
-   await command("evidence",{label,url,visibility:"internal"});
-  }
-  else if(action==="follow_up"){
-   const when=window.prompt("Next follow-up (YYYY-MM-DD HH:MM, in the future)");if(!when)return;
-   const whenIso=new Date(when.replace(" ","T")+":00");
-   if(isNaN(whenIso)||whenIso<=new Date()){toastMsg("Follow-up must be in the future.");return}
-   await command("follow_up",{follow_up_at:whenIso.toISOString()});
-  }
-  else if(action==="waitflag"){
-   const status=window.prompt("Status to set: Waiting on Creator, Waiting on Department or Blocked");if(!status)return;
-   if(!["Waiting on Creator","Waiting on Department","Blocked"].includes(status)){toastMsg("Invalid status.");return}
-   const reason=window.prompt("Reason (required)");if(!reason||!reason.trim()){toastMsg("A reason is required.");return}
-   const when=window.prompt("Next follow-up (YYYY-MM-DD HH:MM, in the future)");
-   const whenIso=when?new Date(when.replace(" ","T")+":00"):null;
-   if(!whenIso||isNaN(whenIso)||whenIso<=new Date()){toastMsg("A future follow-up is required for waiting or blocked status.");return}
-   await command("transition",{status,reason:reason.trim(),follow_up_at:whenIso.toISOString()});
-  }
-  else if(action==="assign"){
-   const roster=await t.ticketDepartmentRoster(tk.department_id)||[];
-   if(!roster.length){toastMsg("No enabled members on this department roster yet. Configure department members first.");return}
-   const pick=window.prompt("Choose the new owner — paste a user id from this roster:\n"+roster.map(r=>staffName(r.user_id)+" ("+r.department_role+"): "+r.user_id).join("\n"));if(!pick)return;
-   await command("assign",{owner_id:pick.trim()});
-  }
-  else if(action==="creator_approval"){
-   const ev=window.prompt("Creator approval evidence (message or link)");if(!ev||!ev.trim())return;
-   await command("creator_approval",{evidence:ev.trim()});
-  }
-  else if(action==="verify"){
-   await command("verify",{confirmed:true});
-  }
-  else if(action==="return"){
-   const reason=window.prompt("Reason for returning for changes (required)");if(!reason||!reason.trim()){toastMsg("A reason is required.");return}
-   await command("return",{reason:reason.trim()});
-  }
-  else if(action==="handover"){
-   const staff=state.staff.filter(s=>s.enabled&&s.user_id!==t.currentUserId());
-   const pick=window.prompt("Hand over to — paste a user id:\n"+staff.map(s=>staffName(s.user_id)+": "+s.user_id).join("\n"));if(!pick)return;
-   const starts=window.prompt("Coverage starts (YYYY-MM-DD HH:MM)");
-   const ends=window.prompt("Coverage ends (YYYY-MM-DD HH:MM)");
-   const sIso=starts?new Date(starts.replace(" ","T")+":00"):null,eIso=ends?new Date(ends.replace(" ","T")+":00"):null;
-   if(!sIso||!eIso||isNaN(sIso)||isNaN(eIso)){toastMsg("Coverage start and end are required.");return}
-   const note=window.prompt("Handover note (optional)")||"";
-   await command("handover",{to_user_id:pick.trim(),starts_at:sIso.toISOString(),ends_at:eIso.toISOString(),note});
-  }
-  else return;
-  await refresh();await loadDetail(tk.id);R();
- }catch(err){
-  state.detailError=genericError(err);
-  try{await refresh();await loadDetail(tk.id)}catch{}
-  R();
+ const tk=detailTicket(),uid=t.currentUserId();if(!tk||state.error||!ticketActions(tk).includes('data-tk-cmd="'+action+'"'))return;
+ const modal=document.querySelector('#modal'),field=(key,label,kind='text',required=true)=>'<label class="full">'+label+(required?' *':'')+(kind==='area'?'<textarea rows="3" name="'+key+'"':'<input type="'+kind+'" name="'+key+'"')+(required?' required':'')+(kind==='area'?'></textarea>':'>')+'</label>',options=(key,label,values)=>'<label class="full">'+label+' *<select name="'+key+'" required><option value="">Choose…</option>'+values.map(([v,l])=>'<option value="'+esc(v)+'">'+esc(l)+'</option>').join('')+'</select></label>';
+ const follow=field('follow_up_at','Next follow-up','datetime-local'),reason=field('reason','Reason','area');
+ let roster=[];
+ if(action==='assign'){
+  try{roster=await t.ticketDepartmentRoster(tk.department_id)||[]}catch{toastMsg('Department members could not be loaded.');return}
+  if(!roster.length){toastMsg('Add an enabled department member in Departments first.');return}
  }
+ if(t.currentUserId()!==uid||tk!==detailTicket())return;
+ const choices=state.staff.filter(s=>s.enabled&&s.role==='ccm'&&s.user_id!==tk.requester_id).map(s=>[s.user_id,s.display_name||'CCM']);
+ const forms={
+  ack:['Acknowledge ticket','Confirm receipt of this request.'],start:[tk.actioned_at?'Resume work':'Start work','Move this request into progress.'],
+  review:['Submit for review',field('resolution','Delivered outcome','area')+field('result_impact','Measured result','area',false)],
+  comment:['Add internal comment',field('body','Comment','area')],evidence:['Add internal evidence',field('label','Evidence label')+field('url','Link','url')],follow_up:['Set follow-up',follow],
+  waitflag:['Waiting or blocked',options('status','Status',['Waiting on Creator','Waiting on Department','Blocked'].map(x=>[x,x]))+reason+follow],
+  assign:['Assign owner',options('owner_id','Department member',roster.map(s=>[s.user_id,(s.display_name||'Staff member')+' · '+s.department_role]))],
+  creator_approval:['Record creator approval',field('evidence','Approval evidence or link','area')],
+  verify:['Verify and close','<label class="full check"><input type="checkbox" name="confirmed" required>I have checked the delivered work and confirm this ticket is complete.</label>'],
+  return:['Return for changes',reason],handover:['Hand over to CCM',options('to_user_id','Covering CCM',choices)+field('starts_at','Coverage begins','datetime-local')+field('ends_at','Coverage ends','datetime-local')+field('note','Handover note','area')]
+ };
+ const [title,content]=forms[action];modal.innerHTML='<div class="modalhead"><h2>'+title+'</h2><button data-act="close" aria-label="Close">×</button></div><div class="modalbody"><form id="live-ticket-action" class="fieldgrid"><p class="full">#'+esc(tk.ticket_no)+' · '+esc(tk.creator_name)+' · '+esc(tk.title)+'</p>'+content+'<div role="alert" style="color:var(--danger)" class="full"></div><div class="actions full"><button type="button" data-act="close">Cancel</button><button type="submit" class="primary">'+title+'</button></div></form></div>';
+ if(!modal.open)modal.showModal();const f=modal.querySelector('#live-ticket-action');
+ f.onsubmit=async e=>{
+  e.preventDefault();if(f.dataset.busy)return;const problem=f.querySelector('[role="alert"]'),fail=msg=>{problem.textContent=msg};
+  if(uid!==t.currentUserId()||tk!==detailTicket()||!ticketActions(tk).includes('data-tk-cmd="'+action+'"'))return fail('The ticket or your access changed. Close and refresh.');
+  const p=Object.fromEntries(new FormData(f));for(const k of Object.keys(p)){p[k]=p[k].trim();if(!p[k]&&k!=='result_impact')return fail('Complete all required fields.')}
+  for(const k of ['starts_at','ends_at','follow_up_at'])if(k in p){const d=new Date(p[k]);if(!Number.isFinite(d.getTime()))return fail('Enter a valid date and time.');p[k]=d.toISOString()}
+  if(p.follow_up_at&&Date.parse(p.follow_up_at)<=Date.now())return fail('Choose a future follow-up.');
+  if(action==='handover'&&!(Date.parse(p.ends_at)>Math.max(Date.now(),Date.parse(p.starts_at))))return fail('Coverage must end after it starts and in the future.');
+  if(action==='evidence'&&!/^https?:\/\//i.test(p.url))return fail('Use an HTTP or HTTPS link.');
+  if(['evidence','comment'].includes(action))p.visibility='internal';
+  if(action==='verify'){if(!f.elements.confirmed.checked)return fail('Confirm the work has been checked.');p.confirmed=true}
+  const status={ack:'Acknowledged',start:'In Progress',review:'Ready for Review'}[action];if(status)p.status=status;
+  f.dataset.busy='1';const submit=f.querySelector('button[type="submit"]');submit.disabled=true;
+  try{await t.ticketCommand(tk.id,tk.version,status||action==='waitflag'?'transition':action,p)}catch(err){fail(genericError(err));delete f.dataset.busy;submit.disabled=false;return}
+  if(uid!==t.currentUserId())return;if(modal.contains(f))modal.close();await refresh();
+  if(uid!==t.currentUserId())return;if(!state.error&&state.detailId===tk.id)await loadDetail(tk.id);R();toastMsg(state.error?'Update saved. Refresh the ticket list.':'Ticket updated.');
+ };
 }
 export function createLiveTicketing(ctx){
  hooks.canContent=ctx.canContent;hooks.render=ctx.render||null;hooks.toast=ctx.toast||null;hooks.navigate=ctx.navigate||null;
@@ -592,7 +605,7 @@ export function createLiveTicketing(ctx){
   refreshResults,
   setFilterQuiet:(k,v)=>{state.filters[k]=v;refreshResults()},
   departmentsView,addDepartmentMemberForm,toggleMember,notificationsView,creatorProfile,detail,newTicketForm,whatsappForm,
-  openTicket:loadDetail,clearDetail:()=>{state.detailId=null},
+  openTicket:loadDetail,clearDetail:()=>{detailNo++;state.detailId=null;state.people=[];state.history=[]},
   setFilter:(k,v)=>{state.filters[k]=v;R()},
   setOverviewMode:m=>{state.overviewMode=m;R()},
   setDayScope:s=>{state.myDayScope=s;R()},
@@ -618,17 +631,19 @@ export function createLiveTicketing(ctx){
   async refreshNotifications(){
    if(!t.signedIn()||!state.loaded)return false;
    try{
-    const rows=await t.loadTicketNotifications();
+    const token=loadNo,rows=await t.loadTicketNotifications();
     const changed=JSON.stringify(rows)!==JSON.stringify(state.notifications);
-    state.notifications=rows;return changed;
+    if(loadNo!==token||!t.signedIn())return false;state.notifications=rows;return changed;
    }catch{return false}
   },
   clearFilters(){state.filters={q:"",creator:"",department:"",owner:"",status:"",priority:"",overdue:false,due:""};R()},
-  async retry(){state.loaded=false;await refresh();R()},
+  async retry(){if(state.loading)return;const id=state.detailId;await refresh();if(id&&state.detailId===id&&!state.error&&detailTicket())await loadDetail(id);R()},
+  async updateQueue(){if(!state.loaded||state.loading||Date.now()-(state.refreshedAt||0)<20000)return;await refresh();R()},
   async scan(){try{const n=await t.scanSla();await refresh();R();toastMsg("SLA scan complete. Escalations created: "+(n??0))}catch(err){toastMsg(genericError(err))}},
   handleCommand,
   attachments:()=>att(),
   reset(){
+   loadNo++;detailNo++;Object.assign(state,{history:[],calendar:null,coverage:[],coverageError:false,membersError:false,iwAccounts:[],myDayScope:'My work',refreshedAt:0});
    state.loaded=false;state.loading=false;state.error=null;
    state.tickets=[];state.templates=[];state.departments=[];state.slaRules=[];state.members=[];state.staff=[];state.creators=[];
    state.notifications=[];state.portfolio=[];state.workload=[];state.recurring=[];
