@@ -1,3 +1,4 @@
+import {revenuePanel} from './revenue-performance.js';
 import {signedIn,currentRole,currentDisplayName} from './supabase-historical.js';
 import {createHistorical} from './historical.js';
 import {createCreatorMaster} from './creator-master.js';
@@ -75,6 +76,7 @@ const ROUTES={
  "integration-centre":{label:"Integration Centre",render:"integrationCentre",roles:["admin","management"]},
  "collection-targets":{label:"Collection Targets",render:"collectionTargets",roles:["admin","management","ccm"]},
  "infloww-preview":{label:"Infloww Creator Import",render:"inflowwPreview",roles:["admin"]},
+ "revenue-performance":{label:"Revenue & Performance",render:"revenuePerformance",roles:["admin","management","ccm"]},
  "infloww-revenue":{label:"Infloww Revenue",render:"inflowwRevenue",roles:["admin","management","ccm"]},
  "ppv":{label:"PPV",render:"ppv",roles:["*"]},
  "scripts":{label:"Scripts",render:"scripts",roles:["*"]},
@@ -102,6 +104,7 @@ function navGroups(){
   }
   if(items.length)out.push([g,items]);
  }
+ if(routeAllowed("revenue-performance"))out.push(["Performance",[["revenue-performance",ROUTES["revenue-performance"].label]]]);
  if(routeAllowed("collection-targets"))out.push(["Collection",[["collection-targets",ROUTES["collection-targets"].label]]]);
  if(routeAllowed("infloww-preview"))out.push(["Creator Management",[["infloww-preview",ROUTES["infloww-preview"].label]]]);
  return out;
@@ -223,6 +226,7 @@ const DISPATCH={
  integrationCentre:()=>signedIn()?collectionLive.centreView():integrations(),
  collectionTargets:()=>signedIn()?collectionLive.targetsView():integrations(),
  inflowwPreview:()=>inflowwLive.previewView(),
+ revenuePerformance:()=>revenuePanel(),
  inflowwRevenue:()=>revenueLive.revenueView(),
  ppv:()=>ppvLive.view(),
  scripts:()=>ppvScripts.view(),
@@ -263,7 +267,7 @@ switch(d.ops){case"search":globalSearch();break;case"cal-prev":calendarMonth=new
 document.addEventListener("change",e=>{let d=e.target.dataset;if(d.notifyPref){db.ops.prefs[d.notifyPref]=e.target.checked;persist();toast("Notification preference saved")}if(d.subtaskToggle!==undefined){let t=db.tickets.find(t=>t.id===detailId),s=t?.subtasks[+d.subtaskToggle];if(s){s.done=e.target.checked;audit(t,(s.done?"Completed":"Reopened")+" subtask: "+s.title);if(t.status==="Ready for Review"&&!s.done)update(t,{status:"In Progress",creatorApproved:false},"Checklist reopened");persist();showTicket(t.id)}}});
 
 const historical=createHistorical({render,head,button:btn,kpi,table,getPage:()=>page,getActor:()=>actor,toast});
-document.addEventListener("ccm-signedout",()=>{historical.setSignedOut();liveTicketing.attachments().cleanup();liveTicketing.reset();linkHealthLive.reset();collectionLive.reset();inflowwLive.reset();socialLive.reset();revenueLive.reset();modelCalendarLive.reset();ppvLive.reset();ppvScripts.reset();if(LIVE_PAGES.includes(page)||["my-tickets","all-tickets","approvals","notifications","link-health","link-dashboard","needs-attention","link-import","link-history","link-metrics","collection-targets","infloww-preview","infloww-revenue","ppv","scripts"].includes(page))page="overview";render()});const creatorMaster=createCreatorMaster({render,head,button:btn,kpi,table,toast,showModal,label,input,area,select,btn,modal});liveTicketing.setProfilePpv(creatorMaster.profilePpv);
+document.addEventListener("ccm-signedout",()=>{historical.setSignedOut();liveTicketing.attachments().cleanup();liveTicketing.reset();linkHealthLive.reset();collectionLive.reset();inflowwLive.reset();socialLive.reset();revenueLive.reset();modelCalendarLive.reset();ppvLive.reset();ppvScripts.reset();if(LIVE_PAGES.includes(page)||["my-tickets","all-tickets","approvals","notifications","link-health","link-dashboard","needs-attention","link-import","link-history","link-metrics","collection-targets","infloww-preview","infloww-revenue","revenue-performance","ppv","scripts"].includes(page))page="overview";render()});const creatorMaster=createCreatorMaster({render,head,button:btn,kpi,table,toast,showModal,label,input,area,select,btn,modal});liveTicketing.setProfilePpv(creatorMaster.profilePpv);
 const socialIntelligence=createSocialIntelligence({getDb:()=>db,getActor:()=>actor,getPage:()=>page,persist,render,head,btn,kpi,table,select,label,input,area,showModal,toast,modal,download,newForm,notify,ccms,owners});
 const linkHealth=createLinkHealth({getDb:()=>db,getActor:()=>actor,getPage:()=>page,persist,render,head,btn,kpi,table,select,label,input,area,showModal,toast,modal,download,newForm,actorOptions,ccms});
 document.addEventListener("click",e=>{let x=e.target.closest("[data-si-creator]");if(x){socialIntelligence.showCreator(x.dataset.siCreator);go("Social Intelligence")}});
