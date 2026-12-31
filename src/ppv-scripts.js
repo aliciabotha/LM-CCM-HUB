@@ -111,8 +111,8 @@ export function createPpvScripts({render,toast}){
   state.refreshing=true;R();
   try{
    const body=await t.ppvScriptsRefresh();
-   toast('Refresh finished: '+((body&&body.creators_ok)||0)+' creator(s) ok'+(((body&&body.creators_failed)||0)?', '+body.creators_failed+' failed':'')+'.');
-   state.lastRefresh={started_at:body&&body.started_at,finished_at:body&&body.finished_at,trigger:'manual',creators_total:body&&body.creators_total,creators_ok:body&&body.creators_ok,creators_failed:body&&body.creators_failed};
+   toast('Scripts refresh queued: '+(body.creators_ok||0)+' of '+(body.creators_total||0)+' linked accounts complete; '+(body.creators_pending||0)+' pending.');
+   state.lastRefresh={...body,trigger:'manual'};
   }catch(err){
    const msg=String(err&&err.message||'');
    toast(/admin/i.test(msg)?'Only administrators can refresh Scripts data.':(msg||'Refresh failed.'));
@@ -140,8 +140,7 @@ export function createPpvScripts({render,toast}){
    const body=await t.ppvScriptsSnapshots('stats',null,null);
    state.overviewRows=Array.isArray(body&&body.rows)?body.rows:[];
   }catch(err){state.overviewError=err.message||'Creator statistics could not be read.'}
-  const missing=state.models.filter(model=>!modelStats(model).available);
-  await Promise.all(missing.map(loadLiveModelStats));
+  // Background queue populates missing account snapshots; never fan out API requests.
   state.overviewLoading=false;
   if(!state.overviewRows.length&&!state.overviewError)state.overviewError='No creator statistics are available yet.';
   R();
@@ -282,7 +281,7 @@ export function createPpvScripts({render,toast}){
   if(state.lastRefreshError)return '<small class="muted">Refresh log unavailable: '+esc(state.lastRefreshError)+'</small>';
   const lr=state.lastRefresh;
   if(!lr)return '<small class="muted">No daily refresh has run yet — snapshots appear after the first 00:00 UK run.</small>';
-  return '<small class="muted">Last refresh: '+whenIso(lr.finished_at||lr.started_at)+' · '+esc(lr.trigger==='cron'?'automatic (00:00 UK)':'manual')+' · '+int(lr.creators_ok)+' creator(s) ok'+(lr.creators_failed?', '+int(lr.creators_failed)+' failed':'')+'</small>';
+  return '<small class="muted">'+(lr.creators_pending?'Refresh in progress':'Last refresh')+': '+whenIso(lr.finished_at||lr.started_at)+' · '+int(lr.creators_ok)+' / '+int(lr.creators_total)+' linked accounts complete'+(lr.creators_pending?', '+int(lr.creators_pending)+' pending':'')+(lr.creators_failed?', '+int(lr.creators_failed)+' failed':'')+'</small>';
  }
  function detailPanel(model){
   const d=state.modelDetails[model.key];
