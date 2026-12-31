@@ -1,3 +1,4 @@
+import {compactScripts,scriptConversion} from './creator-profile-ppv.js';
 // Scripts section (under PPV): Infloww API explorer + Scripts/Sequences analytics.
 // Open to ALL signed-in staff. "Refresh now" is administrator-only, enforced server-side
 // (ccm_scripts_is_super_user). Daily snapshots refresh automatically at 00:00 UK time via
@@ -145,32 +146,38 @@ export function createPpvScripts({render,toast}){
   if(!state.overviewRows.length&&!state.overviewError)state.overviewError='No creator statistics are available yet.';
   R();
  }
- function detailStat(model,scriptId){
-  const rows=state.overviewRows.filter(r=>r.kind==='script'&&String(r.ref_id)===String(scriptId)&&model.accountIds.includes(String(r.infloww_creator_id)));
-  if(!rows.length)return null;
-  return sumStats(rows);
- }
  async function loadModelDetails(model){
-  const previous=state.modelDetails[model.key]||{};
-  state.modelDetails[model.key]={...previous,loading:true,error:null,tags:[],sequences:[],scripts:[]};R();
-  const errors=[];const tags=[];const sequences=[];const scripts=[];
-  const directory=await Promise.allSettled(model.accountIds.map(async accountId=>{
-   const [tagBody,sequenceBody]=await Promise.all([t.ppvScriptsTags(accountId),t.ppvScriptsSequences(accountId)]);
-   const accountTags=Array.isArray(tagBody&&tagBody.rows)?tagBody.rows:[];
-   const accountSequences=Array.isArray(sequenceBody&&sequenceBody.rows)?sequenceBody.rows:[];
-   tags.push(...accountTags);sequences.push(...accountSequences);
-   const filters=[...accountTags.map(row=>['TAG',row.id,row.tagName||row.name||('Tag '+row.id)]),...accountSequences.map(row=>['SEQUENCE',row.id,row.name||('Sequence '+row.id)])];
-   const lists=await Promise.allSettled(filters.map(filter=>t.ppvScriptsList(accountId,filter[0],filter[1])));
-   lists.forEach((result,index)=>{if(result.status==='fulfilled'){const rows=Array.isArray(result.value&&result.value.rows)?result.value.rows:[];rows.forEach(row=>scripts.push({...row,filterLabel:filters[index][2]}))}else errors.push(result.reason)});
-  }));
-  directory.forEach(result=>{if(result.status==='rejected')errors.push(result.reason)});
-  const uniqueTags=[...new Map(tags.map(row=>[String(row.id),row])).values()];
-  const uniqueSequences=[...new Map(sequences.map(row=>[String(row.id),row])).values()];
-  const uniqueScripts=[...new Map(scripts.map(row=>[String(row.id),row])).values()];
-  state.modelDetails[model.key]={loading:false,error:errors.length&&!uniqueTags.length&&!uniqueSequences.length?'Creator details could not be loaded.':errors.length?'Some creator details could not be loaded.':null,tags:uniqueTags,sequences:uniqueSequences,scripts:uniqueScripts};
-  R();
+  const task={loading:true,groups:[],error:null};state.modelDetails[model.key]=task;R();
+  const errors=[];
+  for(const accountId of model.accountIds){
+   if(state.modelDetails[model.key]!==task)return;
+   const a=state.dirAccounts.find(x=>String(x.external_account_id)===accountId);
+   const accountName=a?.source_name||a?.account_type||model.name;
+   const groups=new Map();
+   function put(kind,id,name,description,items,complete){
+    const key=kind+'|'+id;
+    const g=groups.get(key)||{id:String(id),accountId,accountName,kind,name:name||String(id),description:description||'',scripts:new Map()};
+    g.incomplete=!complete;if(description)g.description=description;
+    for(const item of items||[])g.scripts.set(String(item.id),{id:String(item.id),name:item.name||item.tagName||('Script '+item.id)});
+    groups.set(key,g);return g;
+   }
+   try{const snap=await t.ppvScriptsSnapshots('lists',accountId,null);for(const l of snap?.rows||[])if(['TAG','SEQUENCE'].includes(l.filter_type))put(l.filter_type,l.filter_id,l.filter_name,l.filter_description,l.items,l.complete!==false)}catch{}
+   for(const kind of ['TAG','SEQUENCE']){
+    if(state.modelDetails[model.key]!==task)return;
+    try{
+     const list=kind==='TAG'?await t.ppvScriptsTags(accountId):await t.ppvScriptsSequences(accountId);
+     for(const row of list?.rows||[]){
+      const existing=groups.get(kind+'|'+row.id);if(existing&&!existing.incomplete){existing.description=row.description||row.tagDescription||existing.description;continue}
+      const g=put(kind,row.id,row.tagName||row.name||String(row.id),row.description||row.tagDescription,[],false);
+      try{const r=await t.ppvScriptsList(accountId,kind,row.id);put(kind,row.id,g.name,g.description,r?.rows||[],!r?.hasMore&&!r?.nextCursor)}catch{errors.push(accountName)}
+     }
+    }catch{errors.push(accountName)}
+   }
+   task.groups.push(...groups.values());
+  }
+  if(state.modelDetails[model.key]!==task)return;
+  task.loading=false;task.error=errors.length?'Some creator details could not be loaded. Showing available data.':null;R();
  }
-
  // ---------- catalog ----------
  function catalogFiltered(){
   const q=state.catSearch.trim().toLowerCase();
@@ -288,11 +295,16 @@ export function createPpvScripts({render,toast}){
   if(!d||d.loading)return '<p class="muted">Loading '+esc(model.name)+' details…</p>';
   let out='';
   if(d.error)out+='<div class="note warning"><p>'+esc(d.error)+'</p>'+btn('Retry details','data-ps-detail-retry="'+esc(model.key)+'"','small')+'</div>';
-  out+='<div class="inline"><span class="badge gray">'+d.tags.length+' tags</span><span class="badge gray">'+d.sequences.length+' sequences</span><span class="badge gray">'+d.scripts.length+' scripts</span></div>';
-  if(d.tags.length)out+='<h3>Tags</h3><p>'+d.tags.map(row=>'<span class="badge">'+esc(row.tagName||row.name||row.id)+'</span>').join(' ')+'</p>';
-  if(d.sequences.length)out+='<h3>Sequences</h3><p>'+d.sequences.map(row=>'<span class="badge">'+esc(row.name||row.id)+'</span>').join(' ')+'</p>';
-  if(d.scripts.length)out+='<h3>Scripts</h3><div class="tablewrap"><table><thead><tr><th>Script</th><th>Group</th><th>Sends</th><th>Paid sends</th><th>Purchases</th><th>Revenue</th></tr></thead><tbody>'+d.scripts.map(script=>{const st=detailStat(model,script.id);return '<tr><td><strong>'+esc(script.name||('Script '+script.id))+'</strong></td><td>'+esc(script.filterLabel||'—')+'</td><td>'+metric(st&&st.send_count)+'</td><td>'+metric(st&&st.pay_used_count)+'</td><td>'+metric(st&&st.purchase_count)+'</td><td>'+metric(st&&st.revenue_cents,'money')+'</td></tr>'}).join('')+'</tbody></table></div>';
-  if(!d.tags.length&&!d.sequences.length&&!d.scripts.length&&!d.error)out+='<p class="empty compact">No tag, sequence, or script details were returned for this creator.</p>';
+  const accounts=state.dirAccounts.filter(a=>model.accountIds.includes(String(a.external_account_id)));
+  const metrics=new Map(state.overviewRows.map(r=>[JSON.stringify([String(r.infloww_creator_id),r.kind,String(r.ref_id)]),r]));
+  for(const g of d.groups){
+   const stat=(kind,id)=>metrics.get(JSON.stringify([g.accountId,kind,String(id)]));
+   g.totals=stat(g.kind.toLowerCase(),g.id);
+   for(const row of g.scripts.values())row.stats=stat('script',row.id);
+   if(!g.totals&&g.scripts.size&&!g.incomplete){const rows=[...g.scripts.values()];g.totals={};for(const k of ['send_count','pay_used_count','purchase_count','revenue_cents'])if(rows.every(r=>r.stats?.[k]!=null))g.totals[k]=rows.reduce((n,r)=>n+Number(r.stats[k]),0)}
+  }
+  if(d.groups.length)out+=compactScripts('main-'+model.key,d.groups,accounts);
+  else if(!d.error)out+='<p class="empty compact">No tag, sequence, or script details were returned for this creator.</p>';
   return out;
  }
  function toggleModel(key){
@@ -318,7 +330,7 @@ export function createPpvScripts({render,toast}){
   body+='<section class="panel" style="margin-top:16px"><div class="inline"><label><input type="checkbox" data-ps-model-all '+(state.selectedModels.length===state.models.length&&state.models.length?'checked':'')+'> Select all creators</label><span class="muted">'+selected.length+' of '+state.models.length+' selected</span></div>';
   if(state.overviewLoading&&!state.models.length)body+='<p class="muted">Loading creators…</p>';
   else if(!rows.length)body+='<p class="empty compact">No creators match this search.</p>';
-  else body+='<div class="tablewrap"><table><thead><tr><th></th><th>Creator</th><th>Sends</th><th>Paid sends</th><th>Purchases</th><th>Revenue</th><th></th></tr></thead><tbody>'+rows.map(model=>{const st=modelStats(model);const open=state.expandedModels.includes(model.key);return '<tr data-ps-model-expand="'+esc(model.key)+'" class="'+(open?'active':'')+'"><td><input type="checkbox" data-ps-model-toggle="'+esc(model.key)+'" '+(state.selectedModels.includes(model.key)?'checked':'')+'></td><td><strong>'+esc(model.name)+'</strong></td><td>'+metric(st.send_count)+'</td><td>'+metric(st.pay_used_count)+'</td><td>'+metric(st.purchase_count)+'</td><td>'+metric(st.revenue_cents,'money')+'</td><td><button class="small" data-ps-model-expand="'+esc(model.key)+'">'+(open?'Collapse':'View details')+'</button></td></tr>'+(open?'<tr><td colspan="7"><div class="ppv-endpoint-detail">'+detailPanel(model)+'</div></td></tr>':'')}).join('')+'</tbody></table></div>';
+  else body+='<div class="tablewrap"><table><thead><tr><th></th><th>Creator</th><th>Sends</th><th>Paid sends</th><th>Purchases</th><th>Conversion</th><th>Revenue</th><th></th></tr></thead><tbody>'+rows.map(model=>{const st=modelStats(model);const open=state.expandedModels.includes(model.key);return '<tr data-ps-model-expand="'+esc(model.key)+'" class="'+(open?'active':'')+'"><td><input type="checkbox" data-ps-model-toggle="'+esc(model.key)+'" '+(state.selectedModels.includes(model.key)?'checked':'')+'></td><td><strong>'+esc(model.name)+'</strong></td><td>'+metric(st.send_count)+'</td><td>'+metric(st.pay_used_count)+'</td><td>'+metric(st.purchase_count)+'</td><td>'+scriptConversion(st)+'</td><td>'+metric(st.revenue_cents,'money')+'</td><td><button class="small" data-ps-model-expand="'+esc(model.key)+'">'+(open?'Collapse':'View details')+'</button></td></tr>'+(open?'<tr><td colspan="8"><div class="ppv-endpoint-detail">'+detailPanel(model)+'</div></td></tr>':'')}).join('')+'</tbody></table></div>';
   body+='</section>';
   return body;
  }
