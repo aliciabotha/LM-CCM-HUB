@@ -14,6 +14,10 @@ function btn(txt,action,cls=""){return '<button class="'+cls+'" '+action+'>'+txt
 
 function dateKey(d){return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')}
 
+// Calendar names come from V2, whose IDs are not Hub creator IDs.
+const calendarAliases=new Map([['danielle denicola','danielle'],['helena graves','helena'],['holly w','holly'],['joanie jobro','joanie'],['miss fluffy','ms fluffy'],['sue','sue lien'],['vera banks','vera']]);
+function calendarName(name){const key=String(name||'').trim().toLowerCase().replace(/\s+/g,' ').replace(/ main(?: of)?$/,'');return calendarAliases.get(key)||key}
+export function profileCalendar(creator){return creator&&t.signedIn()&&hooks.day?hooks.day(creator):''}
 let state=freshState();
 function freshState(){
  return {
@@ -59,9 +63,10 @@ export function createModelCalendarLive({render,toast:toastFn}){
  function visibleInMonth(kind){return visible(kind).filter(r=>monthOf(r,kind))}
 
  // ---------- data loading ----------
- async function run(){
+ async function run(silent=false){
+  const owner=state;
   if(!t.signedIn())return;
-  state.loadState='loading';state.loadError=null;R();
+  state.loadState='loading';state.loadError=null;if(silent)repaintDay();else R();
   try{
    const [events,complaints,notes,logRows]=await Promise.all([
     t.mcAll('ccm_model_calendar_events','id,v2_event_id,model_id,model_name,model_matched,content_manager,ppv_tech,event_name,event_date,is_confirmed,month_label,source,v2_updated_at,synced_at','event_date.asc'),
@@ -69,14 +74,16 @@ export function createModelCalendarLive({render,toast:toastFn}){
     t.mcAll('ccm_model_calendar_notes','id,v2_note_id,model_id,model_name,note_date,note,image_url,created_by,synced_at','note_date.asc'),
     t.mcAll('ccm_model_calendar_sync_log','id,started_at,finished_at,trigger,status,message,http_status,received,upserted,skipped,removed,window_start,window_end,unmatched_model_names,source_last_sync','started_at.desc')
    ]);
+   if(owner!==state||!t.signedIn())return;lastLoaded=Date.now();
    state.events=events||[];state.complaints=complaints||[];state.notes=notes||[];
    state.sync=logRows&&logRows[0]?logRows[0]:null;
    state.loadState='ok';state.loaded=true;
   }catch(err){
+   if(owner!==state)return;
    state.loadState=err&&err.kind==='auth'?'expired':'error';
    state.loadError=err&&err.kind==='denied'?'Calendar records are restricted to signed-in staff.':(err.message||'The model calendar could not be loaded.');
   }
-  R();
+  if(silent)repaintDay();else R();
  }
 
  // ---------- refresh ----------
@@ -233,6 +240,49 @@ export function createModelCalendarLive({render,toast:toastFn}){
    +'</div>';
  }
 
+ let target=null,selectedDay='',currentId='',lastLoaded=0;
+ function repaintDay(){
+  const el=document.querySelector('[data-creator-day]');
+  if(el&&target&&t.signedIn()&&el.dataset.creatorDay===String(target.id))el.outerHTML=dayPanel(target);
+ }
+ function dayPanel(creator){
+  if(currentId!==String(creator.id)){currentId=String(creator.id);selectedDay=state.profileDate||''}
+  target=creator;
+  const today=dateKey(new Date()),day=selectedDay||today,key=calendarName(creator.display_name);
+  const title=day===today?'Today':new Date(day+'T12:00:00').toLocaleDateString('en-GB',{weekday:'short',day:'numeric',month:'short',year:'numeric'});
+  let h='<section class="panel" data-creator-day="'+esc(creator.id)+'" aria-label="Model calendar for '+esc(creator.display_name)+'"><div class="inline" style="justify-content:space-between;flex-wrap:wrap;gap:8px"><h2 style="margin:0">Model calendar · '+esc(title)+'</h2><div class="actions" style="flex-wrap:wrap;gap:6px">'+btn('‹','type="button" data-pday="-1" aria-label="Previous day"','small')+'<input aria-label="Profile calendar date" type="date" data-profile-date value="'+day+'" style="width:auto;max-width:100%">'+btn('›','type="button" data-pday="1" aria-label="Next day"','small')+(day===today?'':btn('Today','type="button" data-pday="today"','small'))+btn('Refresh','type="button" data-pday="refresh"','small')+'</div></div>';
+  if((!state.loadState||state.loadState==='ok'&&Date.now()-lastLoaded>60000)&&!state.queued){
+   const ref=state;ref.queued=true;queueMicrotask(()=>{ref.queued=false;if(ref===state&&t.signedIn()&&state.loadState!=='loading')run(true)});
+  }
+  if(state.loadState==='error'||state.loadState==='expired')return h+'<p class="note warning" role="alert">Calendar unavailable. Refresh to try again.</p></section>';
+  if(!state.loaded)return h+'<p class="muted" role="status">Loading calendar…</p></section>';
+  let content='';const days=new Set();
+  for(const [kind,label,color] of [['events','Event','#6366f1'],['complaints','Complaint','#e05260'],['notes','Note','#139987']]){
+   const list=[];
+   for(const row of state[kind]){
+    if(!key||calendarName(row.model_name)!==key)continue;
+    const when=dayKeyOf(row,kind);if(!when)continue;days.add(when);if(when===day)list.push(row);
+   }
+   if(!list.length)continue;
+
+   content+='<div style="margin-top:12px;border-left:3px solid '+color+';padding-left:12px;overflow-wrap:anywhere"><strong>'+label+(list.length>1?'s':'')+' · '+list.length+'</strong>'+list.map(row=>itemCard(kind,row)).join('')+'</div>';
+  }
+  const dates=[...days].sort(),prev=dates.filter(x=>x<day).pop(),next=dates.find(x=>x>day);
+  const jump=(d,txt)=>d?btn(txt+' · '+new Date(d+'T12:00:00').toLocaleDateString('en-GB',{day:'numeric',month:'short'}),'type="button" data-pday="'+esc(d)+'"','small'):'';
+  h+=content||'<p class="muted" style="margin:10px 0 0">No events, complaints or notes for this day.</p>';
+  if(prev||next)h+='<div class="actions" style="flex-wrap:wrap;margin-top:10px">'+jump(prev,'Previous entry')+jump(next,'Next entry')+'</div>';
+  if(state.loadState==='loading'||state.queued)h+='<small role="status">Updating…</small>';
+  else if(stale()||state.sync?.status==='error')h+='<small class="muted">Calendar sync may be out of date. Last sync '+esc(lastSyncLabel())+'.</small>';
+  return h+'</section>';
+ }
+ hooks.day=dayPanel;
+ document.addEventListener('change',e=>{if(e.target.matches('[data-profile-date]')&&e.target.value){selectedDay=e.target.value;repaintDay()}});
+ document.addEventListener('click',e=>{
+  const b=e.target.closest('[data-pday]');if(!b||!t.signedIn())return;
+  const v=b.dataset.pday;if(v==='refresh'){if(state.loadState!=='loading')run(true);return}
+  if(v==='today')selectedDay='';else if(v==='1'||v==='-1'){const d=new Date((selectedDay||dateKey(new Date()))+'T12:00:00');d.setDate(d.getDate()+Number(v));selectedDay=dateKey(d)}else if(/^\d{4}-\d{2}-\d{2}$/.test(v))selectedDay=v;
+  repaintDay();
+ });
  function view(){
   if(!t.signedIn())return head('Model calendar','Sign in to view the live model event calendar.')+'<section class="panel"><p class="muted">This page shows the live model event calendar once you are signed in.</p></section>';
   let h=head('Model calendar','Live mirror of the V2 model event calendar — events, complaints and notes. Refreshes automatically every 40 minutes.',btn('Refresh now','data-mc-refresh','primary'))
@@ -250,9 +300,9 @@ export function createModelCalendarLive({render,toast:toastFn}){
   setToggle(k,v){state.filters[k]=v;R()},
   prevMonth(){state.month=new Date(state.month.getFullYear(),state.month.getMonth()-1,1);R()},
   nextMonth(){state.month=new Date(state.month.getFullYear(),state.month.getMonth()+1,1);R()},
-  today(){state.month=new Date(new Date().getFullYear(),new Date().getMonth(),1);state.selected=dateKey(new Date());R()},
-  pickDate(k){state.selected=k;const d=new Date(k+'T12:00:00');state.month=new Date(d.getFullYear(),d.getMonth(),1);R()},
+  today(){selectedDay=state.profileDate='';state.month=new Date(new Date().getFullYear(),new Date().getMonth(),1);state.selected=dateKey(new Date());R()},
+  pickDate(k){selectedDay=state.profileDate=k;state.selected=k;const d=new Date(k+'T12:00:00');state.month=new Date(d.getFullYear(),d.getMonth(),1);R()},
   isBusy(){return state.syncBusy},
-  reset(){state=freshState()}
+  reset(){target=null;selectedDay=currentId='';lastLoaded=0;state=freshState()}
  };
 }
