@@ -31,6 +31,10 @@ function persistSavedFilters(){try{localStorage.setItem(perUserKey(),JSON.string
 
 function genericError(err){
  let m=String(err&&err.message||err||"Request failed");
+ if(/Requesting CCM must/.test(m))return 'This ticket type needs a CCM assigned to the creator.';
+ if(/Content request creation requires/.test(m))return 'Ask a Super User for View & create access to Content Requests.';
+ if(/Creator must be active/.test(m))return 'Select an active creator and try again.';
+ if(/Future deadline/.test(m))return 'The deadline and follow-up must both be in the future.';
  if(/Conflict: reload/.test(m))return "Someone updated this ticket first. Reload the ticket and try again.";
  if(/row-level security|permission denied|42501/i.test(m))return "Your role does not allow this action.";
  return "The request could not be completed. Please try again.";
@@ -380,25 +384,32 @@ function templateFieldInputs(template,values={}){
 function newTicketForm(prefill={}){
  const modal=document.querySelector("#modal");
  const isAdmin=t.currentRole()==="admin";
- const creators=state.creators.filter(c=>!c.archived_at&&c.status!=="archived");
+ const canContent=(isAdmin||t.currentRole()==='ccm') && (hooks.canContent?.()??isAdmin);
+ const content=state.templates.find(x=>x.code==='content_request'&&x.enabled);
+ const dedicated=!!content && prefill?.template_id===content.id;
+ if(dedicated&&!canContent){toastMsg('Your role can only view content requests.');return}
+ const creators=state.creators.filter(c=>!c.archived_at&&c.status==='active');
+ if(!creators.length){toastMsg('No active creators are available. Refresh the workspace and try again.');return}
  const departments=state.departments.filter(d=>d.enabled);
  const myDepts=[...new Set(state.members.filter(m=>m.user_id===t.currentUserId()&&m.enabled).map(m=>m.department_id))];
- const deptOptions=departments.filter(d=>isAdmin||myDepts.includes(d.id));
- modal.innerHTML='<div class="modalhead"><h2>New live CCM request</h2><button data-act="close" aria-label="Close">×</button></div><div class="modalbody"><form id="tk-new-form" class="fieldgrid">'+
-  '<label>Creator / model *<select name="creator_id" required>'+creators.map(c=>'<option value="'+esc(c.id)+'">'+esc(c.display_name)+'</option>').join("")+'</select></label>'+
-  (isAdmin?'<label>On behalf of CCM (admin only)<select name="requester_id"><option value="">Myself</option>'+state.staff.filter(s=>s.enabled).map(s=>'<option value="'+esc(s.user_id)+'">'+esc(s.display_name||s.user_id)+'</option>').join("")+'</select></label>':"")+
+ const deptOptions=departments.filter(d=>dedicated?d.id===content.department_id:isAdmin||myDepts.includes(d.id)||(canContent&&d.id===content?.department_id));
+ if(!deptOptions.length){toastMsg('No request departments available. Ask a Super User to check your access.');return}
+ modal.innerHTML='<div class="modalhead"><h2>'+(dedicated?'New content request':'New live CCM request')+'</h2><button data-act="close" aria-label="Close">×</button></div><div class="modalbody"><form id="tk-new-form" class="fieldgrid">'+
+  '<label>Creator / model *<select name="creator_id" required><option value="">Choose an active creator</option>'+creators.map(c=>'<option value="'+esc(c.id)+'">'+esc(c.display_name)+'</option>').join("")+'</select></label>'+
+  (isAdmin&&!dedicated?'<label>On behalf of CCM (admin only)<select name="requester_id"><option value="">Myself</option>'+state.staff.filter(s=>s.enabled&&s.role==="ccm").map(s=>'<option value="'+esc(s.user_id)+'">'+esc(s.display_name||s.user_id)+'</option>').join("")+'</select></label>':"")+
   '<label>Department *<select name="department_id" id="tk-new-dept" required>'+deptOptions.map(d=>'<option value="'+esc(d.id)+'">'+esc(d.name)+'</option>').join("")+'</select></label>'+
   '<label>Request type *<select name="template_id" id="tk-new-template" required></select></label>'+
   '<label>Priority *<select name="priority" id="tk-new-priority" required></select><small id="tk-priority-help">'+esc(PRIORITY_INFO.Normal)+'</small></label>'+
   '<label class="full">Title *<input name="title" type="text" maxlength="150" required></label>'+
   '<label class="full">Request description *<textarea name="description" required placeholder="Context, expected outcome and evidence"></textarea></label>'+
+  '<label class="full">Impact *<input required maxlength="500" name="impact" placeholder="What depends on this request or its deadline?"></label>'+
   '<div id="tk-template-fields" class="full fieldgrid"></div>'+
   '<label class="full">Evidence / resource links (one per line, http/https only)<textarea name="resource_links" placeholder="https://…"></textarea></label>'+
   '<label class="full">Files to attach after creation<input type="file" name="attachments" multiple accept=".jpg,.jpeg,.png,.webp,.gif,.pdf,.txt,.csv,.xlsx,.docx,.mp4,.mov" ></label>'+
   '<label>Required deadline *<input name="due_at" type="datetime-local" required></label>'+
   '<label>Next follow-up *<input name="follow_up_at" type="datetime-local" required></label>'+
   '<label class="check full"><input type="checkbox" name="approval_required">Creator approval required before CCM verification</label>'+
-  '<div class="note full">The ticket is created first; chosen files upload afterwards against it. If an upload fails the ticket is preserved and only the file retries — no duplicate tickets. Attachments cannot be deleted or overwritten once finalized. All fields are re-validated by the database.</div>'+
+  '<div class="note full">The Hub saves your request before it uploads any attachments. If an upload fails the ticket is preserved and only the file retries — no duplicate tickets. Attachments cannot be deleted or overwritten once finalized. All fields are re-validated by the database.</div>'+
   '</form></div><div class="modalfoot"><button data-act="close">Cancel</button><button class="primary" type="submit" form="tk-new-form">Submit live request</button></div>';
  if(!modal.open)modal.showModal();
  const f=document.querySelector("#tk-new-form");
@@ -408,17 +419,20 @@ function newTicketForm(prefill={}){
  const syncFields=()=>{
   const tpl=state.templates.find(x=>x.id===f.elements.template_id.value);
   document.querySelector("#tk-template-fields").innerHTML=templateFieldInputs(tpl);
+  f.elements.approval_required.checked=!!tpl?.approval_required;
+  f.elements.approval_required.disabled=!!tpl?.approval_required;
+  if(f.elements.requester_id){const self=tpl?.code==='content_request';f.elements.requester_id.disabled=self;f.elements.requester_id.closest('label').hidden=self;if(self)f.elements.requester_id.value=''} 
  };
  const syncTemplates=()=>{
   const dept=f.elements.department_id.value;
-  const list=state.templates.filter(x=>x.department_id===dept);
+  const list=state.templates.filter(x=>x.department_id===dept && (x.code==='content_request'?canContent:!dedicated&&(isAdmin||myDepts.includes(dept))));
   f.elements.template_id.innerHTML=list.map(x=>'<option value="'+esc(x.id)+'">'+esc(x.name)+'</option>').join("");
   syncFields();
  };
  f.elements.department_id.onchange=syncTemplates;
  f.elements.template_id.onchange=syncFields;
  f.elements.priority.onchange=()=>{document.querySelector("#tk-priority-help").textContent=PRIORITY_INFO[f.elements.priority.value]||""};
- syncPriority();syncTemplates();
+ syncPriority();f.elements.priority.value='Normal';syncTemplates();
  if(prefill){
   if(prefill.creator_id)f.elements.creator_id.value=prefill.creator_id;
   if(prefill.template_id){
@@ -437,6 +451,9 @@ function newTicketForm(prefill={}){
   const bad=links.find(s=>!/^https?:\/\//i.test(s));
   if(bad){toastMsg("Evidence links must start with http:// or https:// — rejected: "+bad);return}
   const tpl=state.templates.find(x=>x.id===d.template_id);
+  if(!tpl||tpl.department_id!==d.department_id){toastMsg('Select an available request type.');return}
+  if(!d.title.trim()||!d.description.trim()||!d.impact.trim()){toastMsg('Enter a title, description and impact.');return}
+  if([d.due_at,d.follow_up_at].some(value=>!(new Date(value).getTime()>Date.now()))){toastMsg('Choose a future deadline and follow-up.');return}
   const template_data={};
   for(const def of (tpl&&tpl.field_definitions)||[]){
    const v=String(d["field_"+def.key]??"").trim();
@@ -445,17 +462,21 @@ function newTicketForm(prefill={}){
   }
   const payload={
    creator_id:d.creator_id,department_id:d.department_id,template_id:d.template_id,
-   priority:d.priority,title:d.title.trim(),description:d.description.trim(),
+   impact:d.impact.trim(),priority:d.priority,title:d.title.trim(),description:d.description.trim(),
    template_data,resource_links:links,
    due_at:d.due_at?new Date(d.due_at).toISOString():null,
    follow_up_at:d.follow_up_at?new Date(d.follow_up_at).toISOString():null,
-   approval_required:!!d.approval_required
+   approval_required:!!tpl.approval_required||!!d.approval_required
   };
   if(isAdmin&&d.requester_id)payload.requester_id=d.requester_id;
   const files=[...((f.elements.attachments&&f.elements.attachments.files)||[])];
   for(const file of files){const invalid=att().validate(file);if(invalid){toastMsg(invalid+" ("+file.name+")");return}}
+  if(f.dataset.saving)return;
+  f.dataset.saving='true';
+  const submit=modal.querySelector('[form="tk-new-form"]');if(submit)submit.disabled=true;
+  let saved=false;
   try{
-   const id=await t.ticketCreate(payload);
+   const id=await t.ticketCreate(payload);saved=true;
    modal.close();await refresh();await loadDetail(id);
    if(hooks.navigate)hooks.navigate("Ticket detail");else R();
    toastMsg("Live request submitted.");
@@ -464,7 +485,8 @@ function newTicketForm(prefill={}){
     const version=created?created.version:null;
     if(version!=null)await att().uploadFiles(id,version,files,"internal");
    }
-  }catch(err){toastMsg(genericError(err))}
+  }catch(err){toastMsg(saved?'Request saved. Refresh the list to check details and attachments.':genericError(err))}
+  finally{if(!saved){delete f.dataset.saving;if(submit)submit.disabled=false}}
  };
 }
 function whatsappForm(){
@@ -557,7 +579,7 @@ async function handleCommand(action){
  }
 }
 export function createLiveTicketing(ctx){
- hooks.render=ctx.render||null;hooks.toast=ctx.toast||null;hooks.navigate=ctx.navigate||null;
+ hooks.canContent=ctx.canContent;hooks.render=ctx.render||null;hooks.toast=ctx.toast||null;hooks.navigate=ctx.navigate||null;
  async function boot(){
   if(state.loaded||state.loading)return;
   loadSavedFilters();
