@@ -13,6 +13,7 @@ import {createSocialLive} from './social-live.js';
 import {createRevenueLive} from './revenue-live.js';
 import {createPpvLive} from './ppv-live.js';
 import {createModelCalendarLive} from './model-calendar-live.js';
+import {createPpvScripts} from './ppv-scripts.js';
 let db=migrateOperations(repository.load()), page=localStorage.getItem("ccm-page")||"overview", actor=localStorage.getItem("ccm-actor")||"Sarah Morgan", role=localStorage.getItem("ccm-role")||"CCM",theme=localStorage.getItem("ccm-theme")||"light", filters={},sort={key:"due",asc:true}, marketingView="Creator",marketStart="2026-12-01",marketEnd="2026-12-31",expanded=new Set(),detailId=null,creatorId=null,detailTab="Overview",bootPage=true;
 const app=document.querySelector("#app"),modal=document.querySelector("#modal"),esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])),cname=id=>db.creators.find(c=>c.id==id)?.name||"Unknown",persist=()=>{try{repository.save(db)}catch{toast("Storage limit reached. Export your data before refreshing.")}},openTickets=()=>db.tickets.filter(t=>t.status!=="Completed"),actorOptions=()=>[...ccms,...Object.values(owners),"Management","Administrator","Creator portal"],safeURL=s=>/^https?:\/\//i.test(s)?esc(s):"#";
 const icons={Overview:"M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",Tickets:"M4 5h16v14H4z M8 9h8 M8 13h8",Creators:"M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z M4 21v-2a8 8 0 0 1 16 0v2",Departments:"M4 21V5h16v16 M8 9h2 M14 9h2 M8 13h2 M14 13h2 M10 21v-4h4v4",Marketing:"M4 11h5l10-5v12l-10-5H4z M8 14l2 7","Link Health":"M10 13a4 4 0 0 0 6 0l3-3a4 4 0 0 0-6-6l-2 2 M14 11a4 4 0 0 0-6 0l-3 3a4 4 0 0 0 6 6l2-2",Content:"M4 4h16v16H4z M4 15l5-5 4 4 3-3 4 4",Approvals:"M5 12l4 4L19 6 M4 4h16v16H4z",Handovers:"M3 8h17l-4-4 M21 16H4l4 4",Reports:"M4 20V4 M4 20h16 M8 16v-5 M13 16V7 M18 16V3",Settings:"M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z M12 2v3 M12 19v3 M2 12h3 M19 12h3 M5 5l2 2 M17 17l2 2 M5 19l2-2 M17 7l2-2"};
@@ -32,7 +33,7 @@ function notify(text,kind){kind??=/SLA|Escalated/.test(text)?"sla":/assigned|Ass
 function audit(t,text){t.audit.unshift({at:iso(),by:actor,text});}
 function update(t,changes,reason){for(let [k,v] of Object.entries(changes)){if(JSON.stringify(t[k])!==JSON.stringify(v)){audit(t,k+": "+(auditValue(k,t[k]))+" → "+(auditValue(k,v)));t[k]=v}}if(reason)audit(t,reason);persist();if(changes.status||changes.owner)notify(t.id+" · "+(changes.status||"Assigned to "+changes.owner));}
 function scan(){processRecurring();followupReminders();for(let t of openTickets()){let breached=sla(t,db.settings).find(x=>!x.met&&!x.done);let overdue=isOverdue(t);let level=overdue||breached?1:0;if(level){let elapsed=hours(t.due,iso());if(overdue&&elapsed>=24)level=3;else if(overdue&&elapsed>=4)level=2;if(level>t.escalation){t.escalation=level;audit(t,"SLA escalation "+["","Owner / CCM","Department HOD","Senior management"][level]);notify(t.id+" · "+["","SLA breach — owner & CCM","Escalated to HOD","Escalated to management"][level])}}}persist()}
-const groups=[["Workspace",["Overview","My Day","My Tickets","All Tickets","Calendar","Model Calendar","Creators","Departments","Approvals","Handovers"]],["Creator operations",["Marketing","Social Intelligence","Historical Data","Infloww Revenue","PPV","Content Requests","CCM Scoring","Quotas","Tracking Links","Link Health","Link Dashboard","Needs Attention","Link Import","Trial Reels"]],["Administration",["Live Tickets","Reports","Recurring Requests","Notifications","SLA Settings","Department Setup","Global Search","Settings","Integrations"]]];
+const groups=[["Workspace",["Overview","My Day","My Tickets","All Tickets","Calendar","Model Calendar","Creators","Departments","Approvals","Handovers"]],["Creator operations",["Marketing","Social Intelligence","Historical Data","Infloww Revenue","PPV","Scripts","Content Requests","CCM Scoring","Quotas","Tracking Links","Link Health","Link Dashboard","Needs Attention","Link Import","Trial Reels"]],["Administration",["Live Tickets","Reports","Recurring Requests","Notifications","SLA Settings","Department Setup","Global Search","Settings","Integrations"]]];
 // Central route registry: id = stable internal identifier (never renamed), label = sidebar
 // text, render = view name, roles = live-mode access ("*" = any signed-in staff). The
 // signed-out demo app reuses the same registry with role checks bypassed.
@@ -76,10 +77,11 @@ const ROUTES={
  "infloww-preview":{label:"Infloww Creator Import",render:"inflowwPreview",roles:["admin"]},
  "infloww-revenue":{label:"Infloww Revenue",render:"inflowwRevenue",roles:["admin","management","ccm"]},
  "ppv":{label:"PPV",render:"ppv",roles:["*"]},
+ "scripts":{label:"Scripts",render:"scripts",roles:["*"]},
  "not-found":{label:"Page not found",render:"notFound",roles:["*"]}
 };
 // Display-name identifiers from modules and older links map onto stable ids.
-const LEGACY_IDS={"Overview":"overview","My Day":"my-day","My Tickets":"my-tickets","All Tickets":"all-tickets","Calendar":"calendar","Model Calendar":"model-calendar","Creators":"creators","Departments":"departments","Approvals":"approvals","Handovers":"handovers","Marketing":"marketing","Social Intelligence":"social-intelligence","Historical Data":"historical-data","Content Requests":"content-requests","CCM Scoring":"ccm-scoring","Quotas":"quotas","Tracking Links":"tracking-links","Link Health":"link-health","Link Dashboard":"link-dashboard","Needs Attention":"needs-attention","Link Import":"link-import","Link History":"link-history","Link Metrics":"link-metrics","Trial Reels":"trial-reels","Live Tickets":"live-tickets","Ticket detail":"live-tickets-detail","Reports":"reports","Recurring Requests":"recurring-requests","Notifications":"notifications","SLA Settings":"sla-settings","Department Setup":"department-setup","Global Search":"global-search","Settings":"settings","Integrations":"integrations","Integration Centre":"integration-centre","Collection Targets":"collection-targets","Infloww Import Preview":"infloww-preview","Infloww Creator Import":"infloww-preview","Infloww Revenue":"infloww-revenue","PPV":"ppv"};
+const LEGACY_IDS={"Overview":"overview","My Day":"my-day","My Tickets":"my-tickets","All Tickets":"all-tickets","Calendar":"calendar","Model Calendar":"model-calendar","Creators":"creators","Departments":"departments","Approvals":"approvals","Handovers":"handovers","Marketing":"marketing","Social Intelligence":"social-intelligence","Historical Data":"historical-data","Content Requests":"content-requests","CCM Scoring":"ccm-scoring","Quotas":"quotas","Tracking Links":"tracking-links","Link Health":"link-health","Link Dashboard":"link-dashboard","Needs Attention":"needs-attention","Link Import":"link-import","Link History":"link-history","Link Metrics":"link-metrics","Trial Reels":"trial-reels","Live Tickets":"live-tickets","Ticket detail":"live-tickets-detail","Reports":"reports","Recurring Requests":"recurring-requests","Notifications":"notifications","SLA Settings":"sla-settings","Department Setup":"department-setup","Global Search":"global-search","Settings":"settings","Integrations":"integrations","Integration Centre":"integration-centre","Collection Targets":"collection-targets","Infloww Import Preview":"infloww-preview","Infloww Creator Import":"infloww-preview","Infloww Revenue":"infloww-revenue","PPV":"ppv","Scripts":"scripts"};
 function routeAllowed(id){
  const r=ROUTES[id];
  if(!r||r.roles.includes("*"))return true;
@@ -119,6 +121,7 @@ function go(p){
  if(signedIn()&&(id==="integration-centre"||id==="infloww-preview"))inflowwLive.ensure(id);
  if(signedIn()&&id==="infloww-revenue")revenueLive.ensure().then(()=>{if(page===id)render()});
  if(signedIn()&&id==="ppv")ppvLive.ensure().then(()=>{if(page===id)render()});
+ if(signedIn()&&id==="scripts")ppvScripts.ensure().then(()=>{if(page===id)render()});
  if(signedIn()&&id==="model-calendar")modelCalendarLive.run().then(()=>{if(page===id)render()});
  if(signedIn()&&id==="social-intelligence")socialLive.run();
  if(LIVE_PAGES.includes(id))liveTicketing.ensure().then(()=>{if(page===id)render()});
@@ -222,6 +225,7 @@ const DISPATCH={
  inflowwPreview:()=>inflowwLive.previewView(),
  inflowwRevenue:()=>revenueLive.revenueView(),
  ppv:()=>ppvLive.view(),
+ scripts:()=>ppvScripts.view(),
  globalSearch:()=>liveTicketing.globalSearch(),
  notFound:()=>notFound()
 };
@@ -259,7 +263,7 @@ switch(d.ops){case"search":globalSearch();break;case"cal-prev":calendarMonth=new
 document.addEventListener("change",e=>{let d=e.target.dataset;if(d.notifyPref){db.ops.prefs[d.notifyPref]=e.target.checked;persist();toast("Notification preference saved")}if(d.subtaskToggle!==undefined){let t=db.tickets.find(t=>t.id===detailId),s=t?.subtasks[+d.subtaskToggle];if(s){s.done=e.target.checked;audit(t,(s.done?"Completed":"Reopened")+" subtask: "+s.title);if(t.status==="Ready for Review"&&!s.done)update(t,{status:"In Progress",creatorApproved:false},"Checklist reopened");persist();showTicket(t.id)}}});
 
 const historical=createHistorical({render,head,button:btn,kpi,table,getPage:()=>page,getActor:()=>actor,toast});
-document.addEventListener("ccm-signedout",()=>{historical.setSignedOut();liveTicketing.attachments().cleanup();liveTicketing.reset();linkHealthLive.reset();collectionLive.reset();inflowwLive.reset();socialLive.reset();revenueLive.reset();modelCalendarLive.reset();ppvLive.reset();if(LIVE_PAGES.includes(page)||["my-tickets","all-tickets","approvals","notifications","link-health","link-dashboard","needs-attention","link-import","link-history","link-metrics","collection-targets","infloww-preview","infloww-revenue","ppv"].includes(page))page="overview";render()});const creatorMaster=createCreatorMaster({render,head,button:btn,kpi,table,toast,showModal,label,input,area,select,btn,modal});
+document.addEventListener("ccm-signedout",()=>{historical.setSignedOut();liveTicketing.attachments().cleanup();liveTicketing.reset();linkHealthLive.reset();collectionLive.reset();inflowwLive.reset();socialLive.reset();revenueLive.reset();modelCalendarLive.reset();ppvLive.reset();ppvScripts.reset();if(LIVE_PAGES.includes(page)||["my-tickets","all-tickets","approvals","notifications","link-health","link-dashboard","needs-attention","link-import","link-history","link-metrics","collection-targets","infloww-preview","infloww-revenue","ppv","scripts"].includes(page))page="overview";render()});const creatorMaster=createCreatorMaster({render,head,button:btn,kpi,table,toast,showModal,label,input,area,select,btn,modal});
 const socialIntelligence=createSocialIntelligence({getDb:()=>db,getActor:()=>actor,getPage:()=>page,persist,render,head,btn,kpi,table,select,label,input,area,showModal,toast,modal,download,newForm,notify,ccms,owners});
 const linkHealth=createLinkHealth({getDb:()=>db,getActor:()=>actor,getPage:()=>page,persist,render,head,btn,kpi,table,select,label,input,area,showModal,toast,modal,download,newForm,actorOptions,ccms});
 document.addEventListener("click",e=>{let x=e.target.closest("[data-si-creator]");if(x){socialIntelligence.showCreator(x.dataset.siCreator);go("Social Intelligence")}});
@@ -269,6 +273,7 @@ const inflowwLive=createInflowwLive({render,toast});
 const socialLive=createSocialLive({render,toast,download});
 const revenueLive=createRevenueLive({render,toast});
 const ppvLive=createPpvLive({render,toast});
+const ppvScripts=createPpvScripts({render,toast});
 const modelCalendarLive=createModelCalendarLive({render,toast});
 const LH_PAGES={accounts:"link-health",links:"tracking-links",dashboard:"link-dashboard",needs:"needs-attention",import:"link-import"};
 // Model Calendar event delegation

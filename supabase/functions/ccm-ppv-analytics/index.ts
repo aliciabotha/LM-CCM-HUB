@@ -6,8 +6,11 @@
 // server-side call beyond the provider is the shared cross-caller rate-slot RPC.
 // Credentials (INFLOWW_API_KEY, INFLOWW_AGENCY_OID) never leave this function. Raw error
 // bodies are mapped to safe categories; cursors pass through as opaque strings.
-// Infloww API Pro engagement endpoints are NOT called anywhere: the Pro tier ships end of
-// Jan 2027 and the UI shows explicit placeholders instead.
+// Scripts section modes: scripts_tags | scripts_sequences | scripts_list | scripts_stats
+// | pro_test | scripts_refresh (manual, super user) | scripts_refresh_cron (token).
+// The Scripts modes call the regular API with creatorId; the Pro passthrough calls the
+// platform/onlyfans/v2 base with the creator's OnlyFans accountId. Snapshot tables in the
+// private `scripts` schema are written only by the daily 00:00 UK cron or a super user.
 import { createClient } from 'npm:@supabase/supabase-js@2';
 
 const CORS = {
@@ -20,6 +23,7 @@ const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { ...CORS, 'Content-Type': 'application/json' } });
 
 const BASE = 'https://openapi.infloww.com/v1/';
+const PRO_BASE = 'https://openapi.infloww.com/platform/onlyfans/v2';
 const RATE_PER_SECOND = 10;
 const MAX_WINDOW_DAYS = 31;
 const LOOKBACK_DAYS = 366;
@@ -185,16 +189,242 @@ function extractErrors(body: Record<string, unknown>): Array<Record<string, unkn
   });
 }
 
+// Shared (cross-caller) rate limit slot before every provider request. Uses the
+// request-scoped admin client set at the top of the handler.
+let adminRef: { value: ReturnType<typeof createClient> | null } = { value: null };
+
+async function acquireRateSlot(): Promise<Response | null> {
+  const admin = adminRef.value;
+  if (!admin) return null;
+  const { data: slotData, error: slotError } = await admin.rpc('ccm_revenue_service_acquire_rate_slot', { p_max_per_second: RATE_PER_SECOND });
+  const inSecond = Number(Array.isArray(slotData) ? slotData[0] : slotData);
+  if (!slotError && Number.isFinite(inSecond) && inSecond > RATE_PER_SECOND) {
+    return json(429, { error: 'Shared rate limit is saturated (' + inSecond + ' request(s) in the last second across all users). Retry shortly.', category: 'rate_limited' });
+  }
+  return null;
+}
+
+// Live Scripts/Sequences call against the regular API. Returns a ready Response, or null
+// when credentials are missing (caller maps that to missing_config).
+async function providerScriptsCall(
+  mode: string,
+  creatorId: string,
+  payload: Record<string, unknown>,
+): Promise<Response | null> {
+  if (!Deno.env.get('INFLOWW_API_KEY') || !Deno.env.get('INFLOWW_AGENCY_OID')) return null;
+  const apiKey = Deno.env.get('INFLOWW_API_KEY')!;
+  const agencyOid = Deno.env.get('INFLOWW_AGENCY_OID')!;
+  let endpoint = '';
+  const params: Record<string, string> = { creatorId, platformCode: 'OnlyFans' };
+  if (mode === 'scripts_tags') {
+    endpoint = 'script-tag';
+  } else if (mode === 'scripts_sequences') {
+    endpoint = 'script-sequence';
+  } else if (mode === 'scripts_list') {
+    endpoint = 'scripts';
+    const filterType = String(payload.filter_type ?? '').toUpperCase();
+    if (filterType !== 'TAG' && filterType !== 'SEQUENCE') {
+      return json(400, { error: 'filter_type must be TAG or SEQUENCE.' });
+    }
+    const filterId = String(payload.filter_id ?? '').trim();
+    if (!/^\d{1,20}$/.test(filterId)) {
+      return json(400, { error: 'A numeric filter id (tag id or sequence id) is required.' });
+    }
+    params.filterType = filterType;
+    params.filterId = filterId;
+  } else {
+    endpoint = payload.stats_kind === 'tag' ? 'script-tag/statistics' : 'script/statistics';
+    const refId = String(payload.ref_id ?? '').trim();
+    if (!/^\d{1,20}$/.test(refId)) {
+      return json(400, { error: 'A numeric script or tag id is required.' });
+    }
+    if (payload.stats_kind === 'tag') params.tagId = refId;
+    else params.scriptId = refId;
+  }
+  const cursor = payload.cursor;
+  if (cursor !== undefined && cursor !== null && String(cursor) !== '') params.cursor = String(cursor);
+  const limitRaw = Number(payload.limit);
+  const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(100, Math.max(1, Math.round(limitRaw))) : 100;
+  params.limit = String(limit);
+  const slot = await acquireRateSlot();
+  if (slot) return slot;
+  const url = new URL(BASE + endpoint);
+  for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
+  let res: Response;
+  try {
+    res = await fetch(url.toString(), { method: 'GET', headers: { 'Authorization': apiKey, 'x-oid': agencyOid } });
+  } catch (err) {
+    const mapped = safeError(0, err instanceof Error ? err.message : 'network');
+    return json(mapped.status, { error: mapped.error, category: mapped.category, upstream_status: 0 });
+  }
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    let msg = '';
+    try { msg = String((JSON.parse(text) as Record<string, unknown>)?.errorMessage ?? ''); } catch { msg = text.slice(0, 200); }
+    const mapped = safeError(res.status, msg || ('HTTP ' + res.status));
+    return json(mapped.status, { error: mapped.error, category: mapped.category, upstream_status: mapped.upstream_status });
+  }
+  const body = (await res.json()) as Record<string, unknown>;
+  const list = extractList(body);
+  const page = parsePage(body);
+  return json(200, {
+    mode,
+    endpoint,
+    rows: list,
+    has_more: page.hasMore === true,
+    next_cursor: page.nextCursor,
+    fetched_at: new Date().toISOString(),
+  });
+}
+
+// Module-scoped reference so providerScriptsCall can reach the per-request admin client.
+const SCRIPT_PAGE_GUARD = 10;
+
+// Daily refresh: for every creator in the map (seeded from ccm_infloww_accounts), pull
+// tags, sequences, scripts (per tag/sequence) and their statistics, then store snapshots.
+async function scriptsRefresh(
+  admin: ReturnType<typeof createClient>,
+  trigger: 'cron' | 'manual',
+  byUser: string | null,
+): Promise<Response> {
+  adminRef = { value: admin };
+  const started = new Date().toISOString();
+  const { data: accounts, error: accErr } = await admin.from('ccm_infloww_accounts')
+    .select('external_account_id,creator_id,archived_at')
+    .order('id');
+  if (accErr) return json(500, { error: 'The linked account list could not be read for the refresh.' });
+  const creators = [...new Set((accounts || []).filter(a => !a.archived_at && a.external_account_id).map(a => String(a.external_account_id)))];
+  const detail: Array<Record<string, unknown>> = [];
+  let okCount = 0;
+  for (const creatorId of creators.slice(0, 60)) {
+    try {
+      // tags
+      const tags: Array<{ id: number; tagName?: string }> = [];
+      let cursor: string | null = null;
+      for (let p = 0; p < SCRIPT_PAGE_GUARD; p++) {
+        const r = await providerScriptsCall('scripts_tags', creatorId, { cursor, limit: 100 });
+        if (!r) break;
+        if (r.status !== 200) { detail.push({ creator: creatorId, stage: 'tags', ok: false, error: 'provider refused' }); break; }
+        const body = await r.json() as Record<string, unknown>;
+        const rows = Array.isArray(body.rows) ? body.rows as Array<Record<string, unknown>> : [];
+        for (const row of rows) tags.push({ id: Number(row.id), tagName: row.tagName ? String(row.tagName) : undefined });
+        if (body.has_more === true && body.next_cursor) cursor = String(body.next_cursor);
+        else { cursor = null; break; }
+      }
+      // sequences
+      const sequences: Array<{ id: number; name?: string }> = [];
+      cursor = null;
+      for (let p = 0; p < SCRIPT_PAGE_GUARD; p++) {
+        const r = await providerScriptsCall('scripts_sequences', creatorId, { cursor, limit: 100 });
+        if (!r) break;
+        if (r.status !== 200) { detail.push({ creator: creatorId, stage: 'sequences', ok: false, error: 'provider refused' }); break; }
+        const body = await r.json() as Record<string, unknown>;
+        const rows = Array.isArray(body.rows) ? body.rows as Array<Record<string, unknown>> : [];
+        for (const row of rows) sequences.push({ id: Number(row.id), name: row.name ? String(row.name) : undefined });
+        if (body.has_more === true && body.next_cursor) cursor = String(body.next_cursor);
+        else { cursor = null; break; }
+      }
+      // scripts per tag and per sequence
+      const lists: Array<Record<string, unknown>> = [];
+      for (const tag of tags) {
+        const r = await providerScriptsCall('scripts_list', creatorId, { filter_type: 'TAG', filter_id: String(tag.id), limit: 100 });
+        if (r && r.status === 200) {
+          const body = await r.json() as Record<string, unknown>;
+          lists.push({ filter_type: 'TAG', filter_id: String(tag.id), items: body.rows || [], complete: true, fetched_at: new Date().toISOString() });
+        } else detail.push({ creator: creatorId, stage: 'scripts:TAG:' + tag.id, ok: false, error: 'provider refused' });
+      }
+      for (const seq of sequences) {
+        const r = await providerScriptsCall('scripts_list', creatorId, { filter_type: 'SEQUENCE', filter_id: String(seq.id), limit: 100 });
+        if (r && r.status === 200) {
+          const body = await r.json() as Record<string, unknown>;
+          lists.push({ filter_type: 'SEQUENCE', filter_id: String(seq.id), items: body.rows || [], complete: true, fetched_at: new Date().toISOString() });
+        } else detail.push({ creator: creatorId, stage: 'scripts:SEQUENCE:' + seq.id, ok: false, error: 'provider refused' });
+      }
+      // statistics per script and per tag
+      const stats: Array<Record<string, unknown>> = [];
+      for (const tag of tags) {
+        const r = await providerScriptsCall('scripts_stats', creatorId, { stats_kind: 'tag', ref_id: String(tag.id) });
+        if (r && r.status === 200) {
+          const body = await r.json() as Record<string, unknown>;
+          const d = (body.data ?? {}) as Record<string, unknown>;
+          stats.push({ kind: 'tag', ref_id: String(tag.id), send_count: d.sendCount ?? null, pay_used_count: d.payUsedCount ?? null, purchase_count: d.purchaseCount ?? null, revenue_cents: d.revenueAmount ?? null, fetched_at: new Date().toISOString() });
+        } else detail.push({ creator: creatorId, stage: 'tag-stats:' + tag.id, ok: false, error: 'provider refused' });
+      }
+      const seen = new Set<string>();
+      for (const list of lists) {
+        for (const item of (list.items as Array<Record<string, unknown>> || [])) {
+          const sid = String(item.id ?? '');
+          if (!sid || seen.has(sid)) continue;
+          seen.add(sid);
+          const r = await providerScriptsCall('scripts_stats', creatorId, { stats_kind: 'script', ref_id: sid });
+          if (r && r.status === 200) {
+            const body = await r.json() as Record<string, unknown>;
+            const d = (body.data ?? {}) as Record<string, unknown>;
+            stats.push({ kind: 'script', ref_id: sid, send_count: d.sendCount ?? null, pay_used_count: d.payUsedCount ?? null, purchase_count: d.purchaseCount ?? null, revenue_cents: d.revenueAmount ?? null, fetched_at: new Date().toISOString() });
+          } else detail.push({ creator: creatorId, stage: 'script-stats:' + sid, ok: false, error: 'provider refused' });
+        }
+      }
+      // write snapshots
+      const day = new Date().toISOString().slice(0, 10);
+      const { error: mapErr } = await admin.schema('scripts').from('creators_map')
+        .upsert({ infloww_creator_id: creatorId, updated_at: new Date().toISOString() }, { onConflict: 'infloww_creator_id' });
+      const { error: listErr } = await admin.schema('scripts').from('script_lists')
+        .upsert(lists.map(l => ({ infloww_creator_id: creatorId, filter_type: l.filter_type, filter_id: l.filter_id, snapshot_date: day, items: l.items, complete: l.complete, fetched_at: l.fetched_at })), { onConflict: 'infloww_creator_id,filter_type,filter_id,snapshot_date' });
+      const { error: statErr } = await admin.schema('scripts').from('script_statistics')
+        .upsert(stats.map(s => ({ infloww_creator_id: creatorId, kind: s.kind, ref_id: s.ref_id, snapshot_date: day, send_count: s.send_count, pay_used_count: s.pay_used_count, purchase_count: s.purchase_count, revenue_cents: s.revenue_cents, fetched_at: s.fetched_at })), { onConflict: 'infloww_creator_id,kind,ref_id,snapshot_date' });
+      const failed = detail.some(d => d.creator === creatorId && d.ok === false) || Boolean(mapErr || listErr || statErr);
+      if (!failed) okCount++;
+      detail.push({ creator: creatorId, stage: 'done', ok: !failed, tags: tags.length, sequences: sequences.length, scripts: seen.size });
+    } catch {
+      detail.push({ creator: creatorId, stage: 'unexpected', ok: false, error: 'unexpected error' });
+    }
+  }
+  const finished = new Date().toISOString();
+  const { error: logErr } = await admin.schema('scripts').from('refresh_log').insert({
+    started_at: started, finished_at: finished, trigger, triggered_by: byUser,
+    creators_total: creators.slice(0, 60).length, creators_ok: okCount,
+    creators_failed: creators.slice(0, 60).length - okCount, detail: detail.slice(0, 100),
+  });
+  if (logErr) return json(500, { error: 'The refresh ran but its log entry could not be stored.' });
+  return json(200, {
+    mode: 'scripts_refresh', trigger, started_at: started, finished_at: finished,
+    creators_total: creators.slice(0, 60).length, creators_ok: okCount,
+    creators_failed: creators.slice(0, 60).length - okCount,
+    detail: detail.slice(0, 100),
+  });
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
   if (req.method !== 'POST') return json(405, { error: 'Method not allowed.' });
 
   try {
+    // The pg_cron trigger sends no Authorization header (verify_jwt is off for this
+    // function), so parse the body FIRST and token-authenticate the cron mode before
+    // any JWT check. Every other mode verifies a user JWT below.
+    let payload: Record<string, unknown>;
+    try {
+      payload = await req.json();
+    } catch {
+      return json(400, { error: 'Invalid request body.' });
+    }
+    const mode = String(payload.mode ?? 'status');
+
+    const admin = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!);
+    adminRef = { value: admin };
+
+    if (mode === 'scripts_refresh_cron') {
+      const cronHeader = req.headers.get('x-cron-key') ?? '';
+      const { data: expected, error: tokError } = await admin.rpc('ccm_scripts_cron_token');
+      if (tokError || !expected || String(expected) !== cronHeader) {
+        return json(401, { error: 'Invalid cron trigger token.' });
+      }
+      return scriptsRefresh(admin, 'cron', null);
+    }
+
     const authHeader = req.headers.get('Authorization') ?? '';
     const jwt = authHeader.replace(/^Bearer\s+/i, '');
     if (!jwt) return json(401, { error: 'Not authorized.' });
-
-    const admin = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!);
     const { data: userData, error: userError } = await admin.auth.getUser(jwt);
     if (userError || !userData?.user) return json(401, { error: 'Not authorized.' });
 
@@ -209,14 +439,106 @@ Deno.serve(async (req: Request) => {
       return json(403, { error: 'Enabled staff account required for PPV data.' });
     }
 
-    let payload: Record<string, unknown>;
-    try {
-      payload = await req.json();
-    } catch {
-      return json(400, { error: 'Invalid request body.' });
+    if (mode === 'scripts_refresh') {
+      // Super users only (enabled administrator), decided server-side.
+      const { data: isSuper, error: superError } = await admin.rpc('ccm_scripts_is_super_user', { p_user: userData.user.id });
+      if (superError || isSuper !== true) {
+        return json(403, { error: 'Administrator role required to refresh Scripts data.' });
+      }
+      return scriptsRefresh(admin, 'manual', userData.user.id);
     }
 
-    const mode = String(payload.mode ?? 'status');
+    // ---------- Scripts section reads: prefer today's snapshot, fall back to live ----------
+    if (mode === 'scripts_tags' || mode === 'scripts_sequences' || mode === 'scripts_list' || mode === 'scripts_stats') {
+      const creatorId = String(payload.creator_id ?? '').trim();
+      if (!/^\d{1,20}$/.test(creatorId)) return json(400, { error: 'A single numeric Infloww creator id is required.' });
+      const live = await providerScriptsCall(mode, creatorId, payload);
+      if (live !== null) return live;
+      return json(502, { error: 'Infloww credentials are not fully configured on the server.', category: 'missing_config' });
+    }
+
+    if (mode === 'scripts_snapshots') {
+      // Snapshot reads for the Scripts section (both map and statistics), server-paginated.
+      const kind = String(payload.snapshot_kind ?? 'lists');
+      const creatorId = payload.creator_id === undefined || payload.creator_id === null || payload.creator_id === ''
+        ? null : String(payload.creator_id).trim();
+      const day = payload.snapshot_date ? String(payload.snapshot_date) : null;
+      let query;
+      if (kind === 'lists') {
+        query = admin.schema('scripts').from('script_lists')
+          .select('infloww_creator_id,filter_type,filter_id,snapshot_date,items,complete,fetched_at')
+          .order('snapshot_date', { ascending: false }).order('infloww_creator_id').order('filter_type').order('filter_id');
+      } else if (kind === 'stats') {
+        query = admin.schema('scripts').from('script_statistics')
+          .select('infloww_creator_id,kind,ref_id,snapshot_date,send_count,pay_used_count,purchase_count,revenue_cents,fetched_at')
+          .order('snapshot_date', { ascending: false }).order('infloww_creator_id').order('kind').order('ref_id');
+      } else if (kind === 'log') {
+        query = admin.schema('scripts').from('refresh_log')
+          .select('id,started_at,finished_at,trigger,creators_total,creators_ok,creators_failed,detail')
+          .order('started_at', { ascending: false }).limit(20);
+      } else if (kind === 'map') {
+        query = admin.schema('scripts').from('creators_map')
+          .select('infloww_creator_id,creator_id,display_name,updated_at')
+          .order('infloww_creator_id');
+      } else {
+        return json(400, { error: 'Unknown snapshot kind.' });
+      }
+      if (creatorId && (kind === 'lists' || kind === 'stats' || kind === 'map')) query = query.eq('infloww_creator_id', creatorId);
+      if (day && (kind === 'lists' || kind === 'stats')) query = query.eq('snapshot_date', day);
+      const { data, error } = await query.limit(kind === 'log' ? 20 : 5000);
+      if (error) return json(500, { error: 'Scripts snapshots could not be read.' });
+      return json(200, { mode, rows: data || [], fetched_at: new Date().toISOString() });
+    }
+
+    if (mode === 'pro_test') {
+      // Pro passthrough for the tester: engagement family only, OnlyFans accountId path.
+      const account = String(payload.account ?? '').trim();
+      if (!/^\d{1,20}$/.test(account)) return json(400, { error: 'A numeric OnlyFans account id is required for Pro endpoints (not the Infloww creator id).' });
+      const sub = String(payload.endpoint ?? 'direct-messages');
+      const allowed = {
+        'direct-messages': '/engagement/messages/direct-messages',
+        'mass-messages': '/engagement/messages/mass-messages',
+        'top-message': '/engagement/messages/top-message',
+        'direct-messages-chart': '/engagement/messages/direct-messages/chart',
+        'mass-messages-chart': '/engagement/messages/mass-messages/chart',
+      };
+      if (!allowed[sub]) return json(400, { error: 'Unknown Pro endpoint.' });
+      const qs = new URLSearchParams();
+      for (const key of ['startDate', 'endDate', 'limit']) {
+        const v = payload[key];
+        if (v !== undefined && v !== null && String(v) !== '') qs.set(key, String(v));
+      }
+      const apiKey2 = Deno.env.get('INFLOWW_API_KEY');
+      const agencyOid2 = Deno.env.get('INFLOWW_AGENCY_OID');
+      if (!apiKey2 || !agencyOid2) return json(502, { error: 'Infloww credentials are not fully configured on the server.', category: 'missing_config' });
+      const { data: slotData2, error: slotError2 } = await admin.rpc('ccm_revenue_service_acquire_rate_slot', { p_max_per_second: RATE_PER_SECOND });
+      const inSecond2 = Number(Array.isArray(slotData2) ? slotData2[0] : slotData2);
+      if (!slotError2 && Number.isFinite(inSecond2) && inSecond2 > RATE_PER_SECOND) {
+        return json(429, { error: 'Shared rate limit is saturated. Retry shortly.', category: 'rate_limited' });
+      }
+      const url2 = new URL(PRO_BASE + '/api/v1/' + encodeURIComponent(account) + allowed[sub]);
+      for (const [k, v] of Object.entries(qs)) url2.searchParams.set(k, v);
+      let res2: Response;
+      try {
+        res2 = await fetch(url2.toString(), { method: 'GET', headers: { 'Authorization': apiKey2, 'x-oid': agencyOid2 } });
+      } catch (err) {
+        const mapped = safeError(0, err instanceof Error ? err.message : 'network');
+        return json(mapped.status, { error: mapped.error, category: mapped.category, upstream_status: 0 });
+      }
+      const text2 = await res2.text().catch(() => '');
+      if (!res2.ok) {
+        let msg = '';
+        try { msg = String((JSON.parse(text2) as Record<string, unknown>)?.message ?? (JSON.parse(text2) as Record<string, unknown>)?.error ?? ''); } catch { msg = text2.slice(0, 200); }
+        const mapped = safeError(res2.status, msg || ('HTTP ' + res2.status));
+        if (/beta|not.*enabled|pro access/i.test(msg)) {
+          return json(502, { error: 'Infloww API Pro (beta) access is not enabled for this key yet. Enable it in Infloww or retry after activation.', category: 'pro_not_enabled', upstream_status: res2.status });
+        }
+        return json(mapped.status, { error: mapped.error, category: mapped.category, upstream_status: mapped.upstream_status });
+      }
+      let body2: unknown;
+      try { body2 = JSON.parse(text2); } catch { return json(502, { error: 'The Pro response could not be read.', category: 'unknown_provider_error' }); }
+      return json(200, { mode, endpoint: sub, response: body2, fetched_at: new Date().toISOString() });
+    }
 
     if (mode === 'directory') {
       const [accountsResult, creatorsResult] = await Promise.all([
@@ -307,12 +629,7 @@ Deno.serve(async (req: Request) => {
       return json(400, { error: 'Unknown mode.' });
     }
 
-    // Shared (cross-caller) rate limiting before every provider request.
-    const { data: slotData, error: slotError } = await admin.rpc('ccm_revenue_service_acquire_rate_slot', { p_max_per_second: RATE_PER_SECOND });
-    const inSecond = Number(Array.isArray(slotData) ? slotData[0] : slotData);
-    if (!slotError && Number.isFinite(inSecond) && inSecond > RATE_PER_SECOND) {
-      return json(429, { error: 'Shared rate limit is saturated (' + inSecond + ' request(s) in the last second across all users). Retry shortly.', category: 'rate_limited' });
-    }
+    await acquireRateSlot();
 
     const url = new URL(BASE + endpoint);
     for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);

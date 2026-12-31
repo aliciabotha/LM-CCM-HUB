@@ -7,7 +7,7 @@ verify_jwt = true
 verify_jwt = true
 
 [functions.ccm-ppv-analytics]
-verify_jwt = true
+verify_jwt = false
 
 [functions.ccm-calendar-sync]
 verify_jwt = false

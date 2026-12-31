@@ -141,6 +141,29 @@ export function ppvTransactions(creatorId,startMs,endMs,limit,cursor){return ppv
 export function ppvTriggered(creatorId,startMs,endMs,limit,cursor,employeeIds){return ppvCreatorPage('automated',creatorId,startMs,endMs,limit,cursor,employeeIds)}
 export function ppvPriorityMass(creatorId,startMs,endMs,limit,cursor,employeeIds){return ppvCreatorPage('priority_mass',creatorId,startMs,endMs,limit,cursor,employeeIds)}
 export function ppvSalesAttribution(creatorId,startMs,endMs,limit,cursor){return ppvCreatorPage('sales_attribution',creatorId,startMs,endMs,limit,cursor)}
+// --- Scripts section (PPV): regular-API Scripts/Sequences reads + snapshot reads +
+// manual refresh (super user only, enforced server-side). Open to all enabled staff.
+export function ppvScriptsTags(creatorId,limit,cursor){
+ return ppvCall({mode:'scripts_tags',creator_id:String(creatorId),limit:limit||100,cursor:cursor||null});
+}
+export function ppvScriptsSequences(creatorId,limit,cursor){
+ return ppvCall({mode:'scripts_sequences',creator_id:String(creatorId),limit:limit||100,cursor:cursor||null});
+}
+export function ppvScriptsList(creatorId,filterType,filterId,limit,cursor){
+ return ppvCall({mode:'scripts_list',creator_id:String(creatorId),filter_type:filterType,filter_id:String(filterId),limit:limit||100,cursor:cursor||null});
+}
+export function ppvScriptsStats(creatorId,statsKind,refId){
+ return ppvCall({mode:'scripts_stats',creator_id:String(creatorId),stats_kind:statsKind,ref_id:String(refId)});
+}
+export function ppvScriptsSnapshots(snapshotKind,creatorId,snapshotDate){
+ return ppvCall({mode:'scripts_snapshots',snapshot_kind:snapshotKind,creator_id:creatorId||null,snapshot_date:snapshotDate||null});
+}
+export function ppvScriptsRefresh(){
+ return ppvCall({mode:'scripts_refresh'});
+}
+export function ppvProTest(account,endpoint,params){
+ return ppvCall({mode:'pro_test',account:String(account),endpoint,...(params||{})});
+}
 // Phase 7B: reviewed creator import staging. The caller always supplies a fresh batch UUID
 // (including for page 1); only page/cursor/limit travel — never creator records.
 export async function inflowwStage(batch_id,page,cursor,limit){
