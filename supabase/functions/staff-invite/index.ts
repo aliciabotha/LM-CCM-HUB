@@ -96,7 +96,7 @@ Deno.serve(async (req: Request) => {
       // Invite first; only persist the staff row when the invite succeeds.
       const { data: invited, error: inviteError } = await admin.auth.admin.inviteUserByEmail(email, {
         redirectTo,
-        data: display_name ? { display_name: displayName } : undefined,
+        data: displayName ? { display_name: displayName } : undefined,
       });
       if (inviteError) {
         const already = /already|exist/i.test(inviteError.message ?? '');
