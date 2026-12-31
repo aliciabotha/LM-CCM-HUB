@@ -46,7 +46,7 @@ const hubState={uid:null,access:null,busy:false,error:false,draft:null,role:'ccm
 function hubLevel(id){if(!signedIn())return 0;if(currentRole()==='admin')return 3;if(workspaceIds.has(id)||id==="workspace-profile")return 1;return hubState.uid===hubUid()?hubState.access?.levels?.[id]||0:0}
 function initHub(data){hubState.access=data;hubState.uid=hubUid();hubState.draft=data.config?structuredClone(data.config):null;hubState.error=false;hubState.weekly=null;hubState.preview=false}
 async function hubLoad(){if(hubState.busy||!signedIn())return;const uid=hubUid();hubState.busy=true;try{const a=await hubRpc('ccm_hub_access',{});if(!signedIn()||hubUid()!==uid)return;if(a.base!==currentRole())throw Error('Role changed');if(hubState.uid!==uid||a.revision!==hubState.access?.revision||JSON.stringify(a.levels)!==JSON.stringify(hubState.access?.levels)||hubState.error){initHub(a);if(!routeAllowed(page))page='overview';render()}}catch{if(signedIn()&&hubUid()===uid){hubState.error=true;hubState.access=null;hubState.uid=null;hubState.weekly=null;render()}}finally{hubState.busy=false}}
-document.addEventListener('ccm-signedout',()=>{Object.assign(hubState,{uid:null,access:null,draft:null,weekly:null,error:false,person:'',role:'ccm',preview:false});hubState.serial++});
+document.addEventListener('ccm-signedout',()=>{Object.assign(hubState,{uid:null,access:null,draft:null,weekly:null,week:'',weekFilter:'',weekFocus:null,error:false,person:'',role:'ccm',preview:false});hubState.serial++});
 setInterval(()=>{if(signedIn()&&!document.hidden)hubLoad()},60000);
 const hubOpt=(v,label,now)=>'<option value="'+esc(v)+'" '+(String(v)===String(now)?'selected':'')+'>'+esc(label)+'</option>';
 const hubName=k=>({ccm:'CCM',department:'Department',management:'Management',admin:'Super User'})[k]||k;
@@ -75,15 +75,126 @@ document.addEventListener('change',e=>{const el=e.target,d=el.dataset,c=hubState
  if(d.hubRule){if(user){const map=c.exceptions[user]??={};if(el.value==='')delete map[d.hubRule];else map[d.hubRule]={level:+el.value,until:map[d.hubRule]?.until||''};render()}else c.roles[hubState.role][d.hubRule]=+el.value}
  if(d.hubExp&&user)c.exceptions[user][d.hubExp].until=el.value;
 });
-function mondayHub(value){const dt=value?new Date(value+'T00:00:00Z'):new Date();dt.setUTCDate(dt.getUTCDate()-(dt.getUTCDay()+6)%7);return dt.toISOString().slice(0,10)}
-async function hubWeekLoad(id,data=null){const week=hubState.week,uid=hubUid(),serial=++hubState.serial;try{const res=await hubRpc('ccm_hub_week',{p_module:id,p_week:week,p_data:data});if(uid!==hubUid()||serial!==hubState.serial)return;hubState.weekly={id,week,res};if(data)toast('Saved');render()}catch{if(serial===hubState.serial){hubState.weekly={id,week,error:true};render();toast('Weekly records could not be loaded or saved. Check your access.')}}}
-function hubWeekly(id){if(!hubState.week)hubState.week=mondayHub();const week=hubState.week,entry=hubState.weekly,score=id==='ccm-scoring';let h=head(score?'CCM Scoring':'Quotas','Weekly records for your authorised creators.','<label>Week of <input type="date" data-hub-week value="'+week+'"></label>');
- if(entry?.id!==id||entry.week!==week){hubState.weekly={id,week};queueMicrotask(()=>hubWeekLoad(id));return h+'Loading weekly records…'}
- if(entry.error)return h+btn('Retry','data-hub="retry-week"');if(!entry.res)return h+'Loading weekly records…';const {creators,accounts,rows}=entry.res;
- if(hubLevel(id)>1&&creators.length&&(score||accounts.length))h+='<form class="panel" id="hub-week-form"><div class="inline" style="flex-wrap:wrap"><label>'+(score?'Creator':'Social account')+'<select name="subject" required>'+hubOpt('','Select…','')+(score?creators:accounts).map(r=>hubOpt(r.id,score?r.display_name:(creators.find(z=>z.id===r.creator_id)?.display_name||'')+' · '+r.platform+' · '+r.handle,'')).join('')+'</select></label>'+(score?'<label>Score / 10<input name="score" type="number" min="0" max="10" step="0.1" required></label><label>Notes<input name="notes" maxlength="2000"></label>':'<label>Content type<input name="kind" required maxlength="80"></label><label>Weekly target<input name="target" type="number" min="0" step="1" required></label>')+'<button class="primary" type="submit">Save</button></div></form>';
- return h+(rows.length?table(score?['Creator','Reviewer','Score / 10','Notes']:['Creator','Account','Type','Target'],rows.map(r=>'<tr><td>'+esc(creators.find(z=>z.id===r.creator_id)?.display_name)+'</td>'+(score?[r.author||'Staff',r.score,r.notes]:[r.handle,r.content_type,r.target]).map(v=>'<td>'+esc(v??'')+'</td>').join('')+'</tr>')):'<div class="panel">No '+(score?'scores':'quotas')+' recorded for this week.</div>');}
-document.addEventListener('change',e=>{if(e.target.hasAttribute('data-hub-week')&&e.target.value){hubState.week=mondayHub(e.target.value);render()}});
-document.addEventListener('submit',e=>{if(e.target.id!=='hub-week-form')return;e.preventDefault();const v=Object.fromEntries(new FormData(e.target));if(page==='ccm-scoring')v.creator=v.subject;else{v.account=v.subject;v.creator=hubState.weekly.res.accounts.find(x=>x.id===v.account)?.creator_id}hubWeekLoad(page,v)});
+
+ function mondayHub(value){const dt=value?new Date(value+'T00:00:00Z'):new Date();dt.setUTCDate(dt.getUTCDate()-(dt.getUTCDay()+6)%7);return dt.toISOString().slice(0,10)}
+ function wkShift(week,n){const d=new Date(week+'T00:00:00Z');d.setUTCDate(d.getUTCDate()+n);return d.toISOString().slice(0,10)}
+ function wkDate(d){return new Date(d+'T00:00:00Z').toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric',timeZone:'UTC'})}
+ const wkType=s=>String(s||'').trim().toLowerCase().replace(/\s+/g,' ');
+ const wkLabel=a=>a.platform+' · '+a.handle;
+ const wkMean=rows=>rows.length?(rows.reduce((n,r)=>n+Number(r.score),0)/rows.length).toFixed(1):'—';
+ function wkProgress(r){
+  const n=r.observed;
+  if(!n)return '<span class="muted">Unavailable</span>';
+  return esc(n)+' observed'+(r.target>0?' · '+Math.round(100*n/r.target)+'%':'');
+ }
+ async function hubWeekLoad(id,data=null,form=null){
+  const week=hubState.week,uid=hubUid(),serial=++hubState.serial;
+  const current=()=>signedIn()&&uid===hubUid()&&serial===hubState.serial&&week===hubState.week&&hubLevel(id)>0;
+  try{
+   const res=await hubRpc('ccm_hub_week',{p_module:id,p_week:week,p_data:data});
+   if(!current())return;
+   if(!Array.isArray(res?.creators)||!Array.isArray(res.rows)||(id==='quotas'&&!Array.isArray(res.accounts)))throw Error('Invalid weekly response');
+   const previous=hubState.weekly;
+   const entry={id,week,res,focus:previous?.focus,filter:previous?.filter||'',status:previous?.status||'',report:res.through?{through:res.through}:null};
+   hubState.weekly=entry;
+   if(data){if(form&&modal.contains(form))modal.close();toast(id==='quotas'?'Weekly quota saved.':'Weekly score saved.');entry.status=''}
+   if(page===id)render();
+  }catch(err){
+   if(!current())return;
+   if(data&&form&&modal.contains(form)){
+    const alert=form.querySelector('[role="alert"]');alert.textContent=/STALE_QUOTA/.test(err.message)?'This target changed. Close this window and refresh the list before editing.':/DENIED|permission/i.test(err.message)?'You no longer have access to edit this record. Ask a Super User to review your permissions.':'Save could not be confirmed. Check the weekly list before trying again.';
+    form.querySelector('button[type="submit"]').disabled=false;delete form.dataset.saving;return;
+   }
+   hubState.weekly={id,week,error:true};if(page===id)render();
+  }
+ }
+ function wkFilter(){
+  const root=document.querySelector('#wk-live'),entry=hubState.weekly;if(!root||!entry)return;
+  const q=root.querySelector('[data-wk-search]').value,stage=root.querySelector('[data-wk-status]').value;
+  if(q!==entry.filter)entry.focus=null;entry.filter=q;entry.status=stage;let shown=0;
+  for(const row of root.querySelectorAll('[data-wk-row]')){row.hidden=Boolean((entry.focus&&entry.focus!==row.dataset.wkCreator)||(stage&&stage!==row.dataset.wkRow)||!row.dataset.find.includes(q.trim().toLowerCase()));if(!row.hidden)shown++}
+  root.querySelector('[data-wk-empty]').hidden=shown>0;
+ }
+ function hubWeekly(id){
+  if(!hubState.week)hubState.week=mondayHub();const week=hubState.week,entry=hubState.weekly,score=id==='ccm-scoring',edit=hubLevel(id)>1;
+  const nav=btn('←','data-wk-step="-7" aria-label="Previous week"')+'<label>Week of <input type="date" data-wk-date value="'+week+'"></label>'+btn('→','data-wk-step="7" aria-label="Next week"')+btn('This week','data-wk-step="0"')+btn('Refresh','data-wk-step="refresh"');
+  let h=head(score?'CCM Scoring':'Quotas',wkDate(week)+' – '+wkDate(wkShift(week,6))+' · '+(edit?'View and edit':'View only'),nav);
+  if(entry?.id!==id||entry.week!==week){const pending={id,week,filter:hubState.weekFilter||'',focus:hubState.weekFocus};hubState.weekFilter='';hubState.weekFocus=null;hubState.weekly=pending;queueMicrotask(()=>{if(hubState.weekly===pending&&signedIn())hubWeekLoad(id)});return h+'<div role="status">Loading weekly records…</div>'}
+  if(entry.error)return h+'<div class="panel" role="alert">Unable to load weekly records. '+btn('Retry','data-hub="retry-week"')+'</div>';
+  if(!entry.res)return h+'<div role="status">Loading weekly records…</div>';
+  const {creators,accounts=[],rows}=entry.res;
+  if(!creators.length)return h+'<div class="panel">No creators are available in your current access. Ask a Super User to check your creator assignments and role.</div>';
+  const covered=new Set(rows.map(r=>r.creator_id)),mapped=new Set((accounts||[]).map(a=>a.creator_id)),pending=creators.filter(c=>!covered.has(c.id)&&(score||mapped.has(c.id))).length;
+  const stats=score?[kpi('Reviewed',covered.size+' / '+creators.length,'Creators with a score'),kpi('Awaiting review',pending,'No review this week'),kpi('Average score',wkMean(rows),'Out of 10 · recorded reviews'),kpi('My reviews',rows.filter(r=>r.ccm_user_id===hubUid()).length,'This week')]:[kpi('Creators with targets',covered.size+' / '+creators.length,'At least one quota'),kpi('Mapped accounts',accounts.length,mapped.size+' creators'),kpi('Weekly target',rows.reduce((n,r)=>n+Number(r.target),0),'Across all quotas'),kpi('Needs mapping',creators.length-mapped.size,'Creators without a social account')];
+  h+='<div class="kpis">'+stats.join('')+'</div>';
+  const hint=score?'Each reviewer saves one score per creator per week. You can edit your own reviews.':'Set targets by social account and content type. '+(entry.report?'Post reports through '+wkDate(entry.report.through)+'. Observed posts are a partial count. Missing data is unavailable.':'Post counts are unavailable in this view.');
+  const opts=[['','All creators'],['done',score?'Reviewed':'Has quotas'],['pending',score?'Awaiting review':'No quotas'],...(!score?[['mapping','Needs mapping']]:[])];
+  h+='<section id="wk-live" class="panel"><div class="inline" style="flex-wrap:wrap"><label>Search <input type="search" data-wk-search placeholder="'+(score?'Creator or reviewer':'Creator, platform or handle')+'" value="'+esc(entry.filter||'')+'"></label><label>Status <select data-wk-status>'+opts.map(o=>hubOpt(o[0],o[1],entry.status||'')).join('')+'</select></label></div><p class="muted">'+esc(hint)+'</p>';
+  const body=creators.map(c=>{
+   const records=rows.filter(r=>r.creator_id===c.id),socials=(accounts||[]).filter(a=>a.creator_id===c.id),mine=records.find(r=>r.ccm_user_id===hubUid());
+   const stage=records.length?'done':score||socials.length?'pending':'mapping';
+   const find=[c.display_name,...socials.map(wkLabel),...records.map(r=>r.author||r.content_type)].join(' ').toLowerCase();
+   const manage=(label,ix='')=>btn(label,'data-wk-edit="'+esc(c.id)+'" data-wk-index="'+ix+'"','small');
+   const summary=score?(records.length?'<strong>'+wkMean(records)+' / 10</strong>':'Awaiting review'):(stage==='mapping'?'Needs mapping':socials.length+' account'+(socials.length===1?'':'s'));
+   const details=records.map(r=>score?'<div><strong>'+esc(r.author||'Staff')+' · '+esc(r.score)+'/10</strong>'+(r.notes?'<details><summary>Notes</summary><p style="white-space:pre-wrap;overflow-wrap:anywhere">'+esc(r.notes)+'</p></details>':'')+'</div>':'<div style="padding:4px 0"><strong>'+esc(wkLabel(r))+'</strong> · '+esc(r.content_type)+' · Target '+esc(r.target)+' · '+wkProgress(r)+' '+(edit?manage('Edit',rows.indexOf(r)):'')+'</div>').join('');
+   const hidden=(entry.focus&&entry.focus!==c.id)||(entry.status&&entry.status!==stage)||!find.includes((entry.filter||'').trim().toLowerCase());
+   return '<tr data-wk-creator="'+esc(c.id)+'" data-wk-row="'+stage+'" data-find="'+esc(find)+'"'+(hidden?' hidden':'')+'><td><strong>'+esc(c.display_name)+'</strong></td><td>'+summary+'</td><td>'+(details||(score?'No score recorded':stage==='mapping'?'Link a social account in Creators.':'No targets set'))+'</td><td>'+(edit&&stage!=='mapping'?manage(score?(mine?'Edit my score':'Add score'):'Add quota'):'')+'</td></tr>';
+  });
+  return h+table(['Creator',score?'Average':'Social accounts',score?'Reviews':'Targets and observed posts',''],body)+'<p role="status" data-wk-empty '+(body.every(s=>s.includes(' hidden><td>'))?'':'hidden')+'>No creators match your filters.</p></section>';
+ }
+
+ function wkEdit(el){
+  const entry=hubState.weekly,cid=el.dataset.wkEdit,ix=el.dataset.wkIndex;
+  if(!entry?.res||entry.id!==page||hubLevel(entry.id)<2||!signedIn())return;
+  const {id,week,res}=entry,score=id==='ccm-scoring',creator=res.creators.find(c=>c.id===cid);if(!creator)return;
+  const choices=(res.accounts||[]).filter(a=>a.creator_id===cid).sort((a,b)=>wkLabel(a).localeCompare(wkLabel(b)));
+  const existing=score?res.rows.find(r=>r.creator_id===cid&&r.ccm_user_id===hubUid()):ix!==''?res.rows[Number(ix)]:null;
+  if(existing&&existing.creator_id!==cid||!score&&!choices.length)return;
+  const types=['reel','video','image','carousel_album','shorts','text','link','photo','album','story'];
+  const inputs=score?'<label class="full">Your score out of 10<input name="score" type="number" step="0.1" min="0" max="10" required value="'+esc(existing?.score??'')+'"></label><label class="full">Review notes<textarea name="notes" maxlength="2000" rows="4">'+esc(existing?.notes||'')+'</textarea></label><small class="full">Staff with scoring access can read your notes.</small>':
+   (existing?'<p class="full">'+esc(wkLabel(existing))+' · '+esc(existing.content_type)+'</p>':'<label class="full">Social account<select required name="account">'+hubOpt('','Choose an account','')+choices.map(a=>hubOpt(a.id,wkLabel(a),'')).join('')+'</select></label><label class="full">Content type<input name="kind" list="wk-types" required maxlength="80" placeholder="Choose or enter a type"><datalist id="wk-types">'+types.map(x=>'<option value="'+x+'"></option>').join('')+'</datalist></label>')+
+   '<label class="full">Weekly target<input name="target" required type="number" min="0" max="999999999" step="1" value="'+esc(existing?.target??'')+'"></label><small class="full">Use the exact report type to match observed posts. Everyone with quota access sees this target.</small>';
+  const title=(existing?'Edit ':'Add ')+(score?'score':'quota');
+  showModal(title,'<form id="wk-editor" class="fieldgrid"><p class="full"><strong>'+esc(creator.display_name)+'</strong> · Week of '+wkDate(week)+'</p>'+inputs+'<div class="full" role="alert" style="color:var(--danger)"></div><div class="full actions"><button type="button" data-act="close">Cancel</button><button type="submit" class="primary">Save '+(score?'score':'quota')+'</button></div></form>');
+  const f=modal.querySelector('#wk-editor');
+  f.onsubmit=e=>{
+   e.preventDefault();if(f.dataset.saving)return;
+   const alert=f.querySelector('[role="alert"]');
+   if(!signedIn()||entry!==hubState.weekly||page!==id||hubLevel(id)<2){alert.textContent='The selected week or access has changed. Close this window and refresh.';return}
+   const values=Object.fromEntries(new FormData(f));const payload={creator:cid};
+   if(score){payload.score=values.score;payload.notes=values.notes.trim()}
+   else{
+    payload.account=existing?.account_id||values.account;payload.kind=existing?.content_type||wkType(values.kind);payload.target=values.target;payload.previous=existing?.target??null;
+    if(!payload.kind||!choices.some(a=>a.id===payload.account)){alert.textContent='Choose an account and enter the content type.';return}
+    if(!existing&&res.rows.some(r=>r.account_id===payload.account&&wkType(r.content_type)===payload.kind)){alert.textContent='This account already has that quota. Use Edit on the existing target.';return}
+   }
+   f.dataset.saving='1';f.querySelector('button[type="submit"]').disabled=true;hubWeekLoad(id,payload,f);
+  };
+ }
+ function wkChange(week){
+  if(!['ccm-scoring','quotas'].includes(page)||!signedIn())return;
+  hubState.serial++;hubState.weekFocus=hubState.weekly?.focus;hubState.weekFilter=hubState.weekly?.filter||'';hubState.week=week;hubState.weekly=null;render();
+ }
+ document.addEventListener('input',e=>{if(e.target.matches?.('[data-wk-search]'))wkFilter()});
+ document.addEventListener('change',e=>{
+  if(e.target.matches?.('[data-wk-status]'))wkFilter();
+  if(e.target.matches?.('[data-wk-date]')&&e.target.value&&e.target.validity.valid)wkChange(mondayHub(e.target.value));
+ });
+ document.addEventListener('click',e=>{
+  const el=e.target.closest('[data-wk-step],[data-wk-edit],[data-wk-profile]');if(!el||!signedIn())return;
+  if(el.hasAttribute('data-wk-profile')){
+   const id=el.dataset.wkProfile;if(!['ccm-scoring','quotas'].includes(id)||hubLevel(id)<1)return;
+   hubState.serial++;hubState.week=mondayHub();hubState.weekly=null;hubState.weekFilter=el.dataset.wkName;hubState.weekFocus=el.dataset.wkId;go(id);return;
+  }
+  if(el.hasAttribute('data-wk-edit')){wkEdit(el);return}
+  const step=el.dataset.wkStep;wkChange(step==='refresh'?hubState.week:step==='0'?mondayHub():wkShift(hubState.week,Number(step)));
+ });
+ function wkProfile(c){
+  if(!signedIn())return '';
+  const buttons=[['ccm-scoring','Weekly scoring'],['quotas','Quotas']].filter(([id])=>hubLevel(id)>0).map(([id,label])=>btn(label,'data-wk-profile="'+id+'" data-wk-id="'+esc(c.id)+'" data-wk-name="'+esc(c.display_name)+'"','small'));
+  return buttons.length?'<div class="inline" style="flex-wrap:wrap;margin:12px 0"><strong>This week</strong>'+buttons.join('')+'</div>':'';
+ }
+
 function canCreateContent(){return signedIn()&&['ccm','admin'].includes(currentRole())&&hubLevel('content-requests')>1}
 function hubContent(creatorId=''){
  const s=liveTicketing.getState(),tpl=s.templates.find(t=>t.code==='content_request'&&t.enabled);
@@ -206,6 +317,7 @@ function go(p){
  else if(!routeAllowed(id))id="overview";
  page=id;
  if(signedIn())livePageCache.delete(hubUid()+"|"+id);
+ if(signedIn()&&['ccm-scoring','quotas'].includes(id)){hubState.serial++;hubState.weekly=null}
  try{localStorage.setItem("ccm-page",id)}catch{}
  try{if(history.state===null||history.state?.route!==id)history.replaceState({route:id},"","#"+id)}catch{}
  filters={};creatorId=null;detailId=null;
@@ -407,7 +519,7 @@ switch(d.ops){case"search":if(signedIn()){if(routeAllowed('global-search'))go('g
 document.addEventListener("change",e=>{let d=e.target.dataset;if(d.notifyPref){db.ops.prefs[d.notifyPref]=e.target.checked;persist();toast("Notification preference saved")}if(d.subtaskToggle!==undefined){let t=db.tickets.find(t=>t.id===detailId),s=t?.subtasks[+d.subtaskToggle];if(s){s.done=e.target.checked;audit(t,(s.done?"Completed":"Reopened")+" subtask: "+s.title);if(t.status==="Ready for Review"&&!s.done)update(t,{status:"In Progress",creatorApproved:false},"Checklist reopened");persist();showTicket(t.id)}}});
 
 const historical=createHistorical({render,head,button:btn,kpi,table,getPage:()=>page,getActor:()=>actor,toast});
-document.addEventListener("ccm-signedout",()=>{historical.setSignedOut();liveTicketing.attachments().cleanup();liveTicketing.reset();linkHealthLive.reset();collectionLive.reset();inflowwLive.reset();socialLive.reset();revenueLive.reset();modelCalendarLive.reset();ppvLive.reset();ppvScripts.reset();if(LIVE_PAGES.includes(page)||["my-tickets","all-tickets","approvals","notifications","link-health","link-dashboard","needs-attention","link-import","link-history","link-metrics","collection-targets","infloww-preview","infloww-revenue","revenue-performance","ppv","scripts"].includes(page))page="overview";render()});const creatorMaster=createCreatorMaster({contentPanel:id=>signedIn()&&hubLevel('content-requests')>0?hubContent(id):'',render,head,button:btn,kpi,table,toast,showModal,label,input,area,select,btn,modal});liveTicketing.setProfilePpv(creatorMaster.profilePpv);
+document.addEventListener("ccm-signedout",()=>{historical.setSignedOut();liveTicketing.attachments().cleanup();liveTicketing.reset();linkHealthLive.reset();collectionLive.reset();inflowwLive.reset();socialLive.reset();revenueLive.reset();modelCalendarLive.reset();ppvLive.reset();ppvScripts.reset();if(LIVE_PAGES.includes(page)||["my-tickets","all-tickets","approvals","notifications","link-health","link-dashboard","needs-attention","link-import","link-history","link-metrics","collection-targets","infloww-preview","infloww-revenue","revenue-performance","ppv","scripts"].includes(page))page="overview";render()});const creatorMaster=createCreatorMaster({weekPanel:wkProfile,contentPanel:id=>signedIn()&&hubLevel('content-requests')>0?hubContent(id):'',render,head,button:btn,kpi,table,toast,showModal,label,input,area,select,btn,modal});liveTicketing.setProfilePpv(creatorMaster.profilePpv);
 const socialIntelligence=createSocialIntelligence({getDb:()=>db,getActor:()=>actor,getPage:()=>page,persist,render,head,btn,kpi,table,select,label,input,area,showModal,toast,modal,download,newForm,notify,ccms,owners});
 const linkHealth=createLinkHealth({getDb:()=>db,getActor:()=>actor,getPage:()=>page,persist,render,head,btn,kpi,table,select,label,input,area,showModal,toast,modal,download,newForm,actorOptions,ccms});
 document.addEventListener("click",e=>{let x=e.target.closest("[data-si-creator]");if(x){socialIntelligence.showCreator(x.dataset.siCreator);go("Social Intelligence")}});
