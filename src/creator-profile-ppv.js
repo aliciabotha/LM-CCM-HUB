@@ -77,6 +77,7 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
 
  // ---------- Scripts: snapshot-first, live fallback ----------
  async function loadScripts(){
+  state.waitingForScriptAccounts=!state.accounts.length;
   const generation=state.generation,accounts=state.accounts;const groups=[],issues=[];const liveCache=new Map();let source='snapshot';
   state.scriptsState='loading';state.scriptsError=null;state.scripts={groups,source};renderScriptsBody();
   const active=()=>state.generation===generation;
@@ -330,9 +331,13 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
  }
  // Re-renders all three bodies into freshly mounted DOM (e.g. after the history panel
  // re-renders the whole profile) without refetching anything.
- function renderAll(){renderScriptsBody();renderTechBody();renderPpvBody()}
+ function renderAll(){
+  if(state.waitingForScriptAccounts&&state.accounts.length&&bodySel())loadScripts();
+  else renderScriptsBody();
+  renderTechBody();renderPpvBody()
+ }
  function resetFor(creatorId){
-  scriptViews.delete('profile-'+state.creatorId);state.generation++;state.creatorId=creatorId;state.accounts=[];
+  state.waitingForScriptAccounts=false;scriptViews.delete('profile-'+state.creatorId);state.generation++;state.creatorId=creatorId;state.accounts=[];
   state.scripts=null;state.scriptsState='idle';state.scriptsError=null;
   state.ppvMonths=[];state.ppvState='idle';state.ppvError=null;state.ppvLoadingMonth=null;state.ppvComplete=false;state.ppvPage={mass:0,unlock:0};
   state.month='all';state.search='';state.employee='';state.purchase='';state.priceMin='';state.priceMax='';state.from='';state.to='';
