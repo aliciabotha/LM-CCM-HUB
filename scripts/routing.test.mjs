@@ -287,7 +287,7 @@ test('Management dashboard respects active scope, periods, permissions and parti
   if(url.includes('/ccm_model_calendar_complaints?'))return json(200,[{model_name:'Sue',model_matched:true},{model_name:'Unknown',model_matched:false}]);
   if(url.includes('/rpc/ccm_hub_week')){
    const p=JSON.parse(opts.body||'{}');if(p.p_module==='ccm-scoring'){scoreReads++;return json(200,{creators:[creator],rows:[{creator_id:'live1',score:8}]})}
-   return json(200,{creators:[creator],accounts:[{id:'a1',creator_id:creator.id}],rows:[{account_id:'a1',creator_id:creator.id,target:5,observed:null}],counts:[]});
+   return json(200,{creators:[creator],accounts:[{id:'a1',creator_id:creator.id}],rows:[{account_id:'a1',creator_id:creator.id,target:5,observed:null}],counts:[{account:"a1",kind:"post",n:17}]});
   }
   if(url.includes('/rpc/ccm_performance_read')){
    revenueReads++;const {p_from:from,p_to:to}=JSON.parse(opts.body),n=(Date.parse(to)-Date.parse(from))/86400000,accounts=[{creator_id:creator.id,id:'a'},{creator_id:creator.id,id:'b'},{creator_id:'old',id:'c'}],days=[];
@@ -300,7 +300,7 @@ test('Management dashboard respects active scope, periods, permissions and parti
  };
  try{
   await signIn('admin');const h=html().replaceAll('\u00a0',' ');
-  for(const expected of ['Management dashboard','USD 140.00','USD 280.00','↓ -50.0%','8.0 / 10','Awaiting observations','1 active creators · 1 excluded','Alex &amp; Team','Review &lt;flag&gt;','data-tk-creator="live1"','Fixture priority','data-mg-select="currency"','CCM portfolios','Department performance'])assert.ok(h.includes(expected),'missing '+expected);
+  for(const expected of ['Management dashboard','USD 140.00','USD 280.00','↓ -50.0%','8.0 / 10','Awaiting observations','1 active creator · 1 excluded','Alex &amp; Team','Review &lt;flag&gt;','data-tk-creator="live1"','Fixture priority','<td>17</td>','data-mg-select="currency"','CCM portfolios','Department performance'])assert.ok(h.includes(expected),'missing '+expected);
   assert.ok(!h.includes('Unlisted past model')&&!h.includes('Review <flag>'),'archived or unescaped record');
   missing=true;clickNav('reports');await flush(340);assert.ok(html().includes('Incomplete comparison')&&!html().includes('↓ -50.0%'),'no growth for partial intervals');
   const before=[revenueReads,scoreReads];await signIn('management');assert.ok(html().includes('Management dashboard'));assert.ok(!html().includes('Infloww gross sales')&&!html().includes('Weekly score')&&!html().includes('Fixture priority'),'manager sees only granted sections');assert.deepEqual([revenueReads,scoreReads],before);
