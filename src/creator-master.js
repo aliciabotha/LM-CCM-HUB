@@ -16,7 +16,7 @@ const accountStatusLabels={unverified:"Unverified",active:"Active",restricted:"R
 const mappingKey=v=>String(v||"").toLowerCase().replace(/@/g," ").replace(/[^a-z0-9]+/g," ").trim();
 const mappingActionValue=(...parts)=>parts.map(v=>encodeURIComponent(String(v??""))).join("|");
 const parseMappingAction=value=>value.split("|").map(v=>decodeURIComponent(v));
-export function createCreatorMaster({archiveRole=()=>currentRole(),onArchiveChange=()=>{},weekPanel=()=>'',contentPanel=()=>'',ticketPanel=()=>'',teamPanel=()=>'',resetTeamPanel=()=>{},render:hostRender,head,button,kpi,table,toast,showModal,modal,label,input,area,select,btn}){
+export function createCreatorMaster({archiveRole=()=>currentRole(),onArchiveChange=()=>{},weekPanel=()=>'',contentPanel=()=>'',ticketPanel=()=>'',rosterActive=()=>true,teamPanel=()=>'',resetTeamPanel=()=>{},render:hostRender,head,button,kpi,table,toast,showModal,modal,label,input,area,select,btn}){
  let booted=false,mode=null,staff=[],creators=[],memberships=[],accounts=[],audit=[],directoryError="",loading=false,refreshing=false;
  let iwAccounts=[],iwAccountsError="";
  let tab="Creators",creatorFilter={q:"",status:"",archive:"active"},mappingFilter={q:"",platform:"",status:"",queue:"suggested"},selected=new Set(),confirmState=null,results=null,expandedCreator=null,histAccountId=null;
@@ -268,14 +268,14 @@ export function createCreatorMaster({archiveRole=()=>currentRole(),onArchiveChan
   }));
  }
  function rosterPanel(){
-  let h='<section class="panel"><h2>CCM names</h2><p class="muted">Named CCMs work before they have a login. Assign one name per model from the creator profile; when the person accepts their staff invitation, link their account here and every model assigned to them converts to a real login immediately.</p>';
+  let h='<section class="panel"><h2>CCM names</h2><p class="muted">Link only a confirmed CCM account. Linking grants access to the models assigned to this name.</p>';
   if(rosterError)h+='<div class="note warning"><strong>CCM name list could not be loaded.</strong><p>'+esc(rosterError)+'</p></div><button data-cm-action="rosterreload">Retry</button>';
   else if(!nameRoster.length)h+='<p class="muted">No CCM names yet. Add the first name.</p>';
-  else h+=table(["Name","Assigned models","Login",""],nameRoster.map(n=>{
+  else h+=table(["Name","Assigned models","Login",""],nameRoster.filter(n=>rosterActive(n.id)).map(n=>{
    const loginCell=n.user_id
     ?'<span class="badge green">Linked</span><br><small>'+esc(n.linked_display_name||n.linked_email||n.user_id.slice(0,8))+'</small>'
     :'<span class="badge amber">No account yet</span>';
-   const actions=(n.user_id?button("Unlink",'data-cm-roster="unlink|'+n.id+'"',"small"):(staffDir.some(s=>s.enabled&&!nameRoster.some(x=>x.user_id===s.user_id))?button("Link account",'data-cm-roster="link|'+n.id+'"',"small"):""))+button("Remove",'data-cm-roster="remove|'+n.id+'"',"small");
+   const actions=(n.user_id?button("Unlink",'data-cm-roster="unlink|'+n.id+'"',"small"):(staffDir.some(s=>s.enabled&&s.role==='ccm'&&!nameRoster.some(x=>x.user_id===s.user_id))?button("Link account",'data-cm-roster="link|'+n.id+'"',"small"):""));
    return '<tr><td><strong>'+esc(n.name)+'</strong></td><td>'+(n.assigned_creators||0)+'</td><td>'+loginCell+'</td><td class="si-actions">'+actions+'</td></tr>';
   }));
   return h+'</section>';
@@ -290,7 +290,7 @@ export function createCreatorMaster({archiveRole=()=>currentRole(),onArchiveChan
   openForm("Add CCM name",label("Name *",input("name","","text","required maxlength='80'"))+label("Reason *",area("reason","","required"),"full"),async d=>{
    if(!d.name.trim())return toast("A name is required.");
    if(!d.reason.trim())return toast("A reason is required.");
-   try{await ccmNameCommand('add',{name:d.name.trim(),reason:d.reason.trim()});await loadRoster();toast("Name added to the roster.")}
+   try{await ccmNameCommand('add',{name:d.name.trim(),reason:d.reason.trim()});resetTeamPanel();await loadRoster();toast("Name added to the roster.")}
    catch(e){toast(friendlyError(e))}
   });
  }
@@ -299,13 +299,13 @@ export function createCreatorMaster({archiveRole=()=>currentRole(),onArchiveChan
   if(action==="remove"){
    openForm("Remove CCM name · "+n.name,'<div class="note warning">'+(n.assigned_creators?'<strong>'+n.assigned_creators+' model(s) still use this name.</strong> Reassign those models first — nothing is removed while the name is in use.':"The name leaves the dropdown but stays in the history. No data is deleted.")+'</div>'+label("Reason *",area("reason","","required"),"full"),async d=>{
     if(!d.reason.trim())return toast("A reason is required.");
-    try{await ccmNameCommand('remove',{name_id:nameId,reason:d.reason.trim()});await loadRoster();toast("Name removed from the dropdown.")}
+    try{await ccmNameCommand('remove',{name_id:nameId,reason:d.reason.trim()});resetTeamPanel();await loadRoster();toast("Name removed from the dropdown.")}
     catch(e){toast(friendlyError(e))}
    });
    return;
   }
   if(action==="link"){
-   const candidates=staffDir.filter(s=>s.enabled&&!nameRoster.some(x=>x.user_id===s.user_id));
+   const candidates=staffDir.filter(s=>s.enabled&&s.role==='ccm'&&!nameRoster.some(x=>x.user_id===s.user_id));
    if(!candidates.length)return toast("No unlinked staff account is available. Invite the team member first.");
    openForm("Link account · "+n.name,
     '<div class="note"><strong>'+(n.assigned_creators||0)+'</strong> model(s) currently assigned to '+esc(n.name)+' will become live portfolio assignments for the linked account immediately.</div>'+
@@ -314,7 +314,7 @@ export function createCreatorMaster({archiveRole=()=>currentRole(),onArchiveChan
     label("Reason *",area("reason","","required"),"full"),async d=>{
      if(!d.confirm_link)return toast("Explicit confirmation is required.");
      if(!d.reason.trim())return toast("A reason is required.");
-     try{const r=await ccmNameCommand('link',{name_id:nameId,user_id:d.user_id,reason:d.reason.trim()});await Promise.all([loadRoster(),refreshCore()]);toast(r&&r.converted!=null?"Account linked. "+r.converted+" model(s) converted.":"Account linked.")}
+     try{const r=await ccmNameCommand('link',{name_id:nameId,user_id:d.user_id,reason:d.reason.trim()});resetTeamPanel();await Promise.all([loadRoster(),refreshCore()]);toast(r&&r.converted!=null?"Account linked. "+r.converted+" model(s) converted.":"Account linked.")}
      catch(e){toast(friendlyError(e))}
     });
    return;
@@ -322,7 +322,7 @@ export function createCreatorMaster({archiveRole=()=>currentRole(),onArchiveChan
   if(action==="unlink"){
    openForm("Unlink account · "+n.name,'<div class="note warning">The login detaches from the name. Portfolio assignments already converted stay in place.</div>'+label("Reason *",area("reason","","required"),"full"),async d=>{
     if(!d.reason.trim())return toast("A reason is required.");
-    try{await ccmNameCommand('unlink',{name_id:nameId,reason:d.reason.trim()});await Promise.all([loadRoster(),refreshCore()]);toast("Account unlinked.")}
+    try{await ccmNameCommand('unlink',{name_id:nameId,reason:d.reason.trim()});resetTeamPanel();await Promise.all([loadRoster(),refreshCore()]);toast("Account unlinked.")}
     catch(e){toast(friendlyError(e))}
    });
    return;
@@ -333,7 +333,7 @@ export function createCreatorMaster({archiveRole=()=>currentRole(),onArchiveChan
   if(!nameRoster.length&&!rosterError)loadRoster();
   const current=c?.ccm_name_id||"";
   const body=(nameRoster.length?'':'<div class="note warning">No CCM names available yet. Add names in the Staff tab.</div>')+
-   label("Named CCM",'<select name="name_id" required><option value="">— None —</option>'+nameRoster.map(n=>'<option value="'+n.id+'" '+(current===n.id?"selected":"")+'>'+esc(n.name)+(n.user_id?" (linked)":" (no account yet)")+'</option>').join("")+'</select>')+
+   label("Named CCM",'<select name="name_id" required><option value="">— None —</option>'+nameRoster.filter(n=>rosterActive(n.id)).map(n=>'<option value="'+n.id+'" '+(current===n.id?"selected":"")+'>'+esc(n.name)+(n.user_id?" (linked)":" (no account yet)")+'</option>').join("")+'</select>')+
    label("Reason * (recorded in the audit trail)",area("reason","","required"),"full");
   openForm("Assign named CCM · "+c.display_name,body,async d=>{
    if(!d.reason.trim())return toast("A reason is required.");
@@ -789,7 +789,7 @@ export function createCreatorMaster({archiveRole=()=>currentRole(),onArchiveChan
   if(d.cmStaffRole){staffRoleForm(d.cmStaffRole);return}
   if(d.cmStaffResend){const u=staffDir.find(s=>s.email===d.cmStaffResend);if(!u)return;openForm('New setup link','<p>Replace the previous setup link for '+esc(u.email)+'? Send the new link privately.</p>',()=>issueSetup({action:'replace_link',email:u.email,user_id:u.user_id}));return}
   if(d.cmStaffRevoke){const s=staffDir.find(x=>x.user_id===d.cmStaffRevoke);openForm("Revoke access",'<div class="note warning">Revoke access for <strong>'+esc(s?.display_name||s?.email||"this member")+'</strong>? They will immediately lose access to live data.</div>',async()=>{await staffAdmin({action:'revoke',user_id:d.cmStaffRevoke});await loadStaffDir();toast("Access revoked.")});return}
-  if(d.cmStaffReinstate){openForm("Reinstate staff member",label("Role",select("role",["admin","management","ccm"],(staffDir.find(x=>x.user_id===d.cmStaffReinstate)?.role)||"ccm")),async d2=>{await staffAdmin({action:'update',user_id:d.cmStaffReinstate,role:d2.role,});await staffAdmin({action:'reinstate',user_id:d.cmStaffReinstate});await loadStaffDir();toast("Access reinstated.")});return}
+  if(d.cmStaffReinstate){openForm("Reinstate staff member",label("Role",select("role",["admin","management","ccm","department"],(staffDir.find(x=>x.user_id===d.cmStaffReinstate)?.role)||"ccm")),async d2=>{await staffAdmin({action:'update',user_id:d.cmStaffReinstate,role:d2.role,});await staffAdmin({action:'reinstate',user_id:d.cmStaffReinstate});await loadStaffDir();toast("Access reinstated.")});return}
   if(d.cmAction==="newcreator"){creatorForm();return}
   if(d.cmEdit){creatorForm(d.cmEdit);return}
   if(d.cmArchive){archiveCreator(d.cmArchive);return}
@@ -818,5 +818,6 @@ export function createCreatorMaster({archiveRole=()=>currentRole(),onArchiveChan
   const key=e.target.dataset.cmCfilter;if(!['q','status','archive'].includes(key)||creatorFilter[key]===e.target.value)return;
   creatorFilter[key]=e.target.value;render();
  });
+ document.addEventListener('ccm-team-updated',()=>{if(!signedIn()||!isAdmin()||!booted)return;profilePpv.resetFor(null);refreshCore()});
  return {view,ticketView,isDemo:()=>mode==="demo",exitDemo(){mode=null;render()},profilePpv};
 }
