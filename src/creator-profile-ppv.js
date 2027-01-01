@@ -241,7 +241,8 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
  function renderPpvBody(){
   const node=ppvBody();if(!node)return;
   const summary=el('[data-cpp-visible]');
-  function pending(message){if(summary)summary.innerHTML=historyCards(null)+message;node.innerHTML=summary?'':message}
+  function publish(html){summary.innerHTML=html;const quick=summary.closest?.('[data-v360]')?.querySelector('[data-v360-ppv]');if(quick)quick.innerHTML=html}
+  function pending(message){if(summary)publish(historyCards(null)+message);node.innerHTML=summary?'':message}
   if(state.ppvState==='idle'){pending('<p class="muted">Loading PPV data…</p>');return}
   if(state.ppvState==='waiting'){pending('<p class="muted">Waiting for linked Infloww accounts. No sales history loaded.</p>');return}
   if(state.ppvState==='loading'&&!state.ppvMonths.some(m=>m.rows.length)){
@@ -262,7 +263,7 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
   let status='';
   if(state.ppvLoadingMonth)status+='<p class="muted">Loading '+esc(state.ppvLoadingMonth)+' ('+state.ppvMonths.length+'/'+monthWindows().length+' months) — totals are provisional.</p>';
   if(state.ppvError&&state.ppvMonths.length)status+='<div class="note warning"><strong>Partial PPV coverage — totals reflect retrieved records only.</strong><p>'+esc(state.ppvError)+'</p></div>'+btn('Retry PPV','data-cpp-retry-ppv="1"','small');
-  if(summary)summary.innerHTML=historyCards(k)+status;else h=historyCards(k)+status+h;
+  if(summary)publish(historyCards(k)+status);else h=historyCards(k)+status+h;
   if(!rows.length){
    h+='<p class="muted">No PPV records match these filters'+(state.ppvState==='loading'?' (more months still loading)':'')+'.</p>';
   }else{
@@ -336,7 +337,35 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
  }
 
  // ---------- public surface ----------
- function panels(creatorId,accounts,monthlyShown=false){
+ 
+ let active360='overview';
+ function dashboard(id,accounts,{header,calendar='',weekly='',requests='',tickets='',revenue='',team=''}){
+  if(state.creatorId!==id)resetFor(id);
+  const parts=panels(id,accounts,false,true);
+  const jump=(key,label)=>'<button type="button" class="v360-link" data-v360-tab="'+key+'">'+label+' <span aria-hidden="true">→</span></button>';
+  const card=(title,action,content)=>'<section class="panel v360-card"><div class="v360-title"><h2>'+title+'</h2>'+action+'</div>'+content+'</section>';
+  const sales=revenue?card('Combined revenue',jump('sales','By account'),'<div data-v360-revenue>Loading revenue…</div>'):'';
+  const ppv=card('PPV at a glance',jump('sales','View details'),'<div data-v360-ppv>'+historyCards(null)+'</div>');
+  const social=card('Social performance',jump('social','View history'),'<div data-v360-social>Loading weekly results…</div>');
+  const pair=(a,b)=>a&&b?'<div class="v360-pair">'+a+b+'</div>':a||b;
+  const overview=pair(sales,calendar?'<div class="v360-day">'+calendar+'</div>':'')+ppv+pair(weekly,social);
+  const pages=[['overview','Overview',overview],['sales','Revenue &amp; PPV',revenue+parts.months+parts.history],['social','Socials &amp; links',parts.social],['scripts','Scripts',parts.scripts],['requests','Requests &amp; tickets',requests+tickets],['team','Team &amp; history',team]].filter(p=>p[2]);
+  if(!pages.some(([key])=>key===active360))active360='overview';
+  const nav=pages.map(([key,label])=>'<button type="button" data-v360-tab="'+key+'" aria-pressed="'+(key===active360)+'">'+label+'</button>').join('');
+  const panes=pages.map(([key,label,html])=>'<section data-v360-pane="'+key+'" aria-label="'+label+'"'+(key===active360?'':' hidden')+'>'+html+'</section>').join('');
+  queueMicrotask(()=>{if(state.creatorId===id&&ppvBody()){renderAll();mount(id)}});
+  return '<div class="creator360" data-v360="'+esc(id)+'"><div class="panel v360-mast">'+header+'<nav class="v360-nav" aria-label="Creator profile">'+nav+'</nav></div>'+panes+'</div>';
+ }
+ function selectProfileTab(button){
+  const root=button.closest('[data-v360]');if(!root||root.dataset.v360!==String(state.creatorId))return;
+  active360=button.dataset.v360Tab;
+  root.querySelectorAll('[data-v360-pane]').forEach(p=>p.hidden=p.dataset.v360Pane!==active360);
+  root.querySelectorAll('.v360-nav [data-v360-tab]').forEach(b=>{
+   const on=b.dataset.v360Tab===active360;b.setAttribute('aria-pressed',String(on));
+   if(on&&button!==b){b.focus({preventScroll:true});b.scrollIntoView({block:'nearest'})}
+  });
+ }
+ function panels(creatorId,accounts,monthlyShown=false,split=false){
   state.creatorId=creatorId;state.accounts=(accounts||[]).filter(a=>a.external_account_id);
   queueMicrotask(()=>{if(state.creatorId!==creatorId||!ppvBody())return;
    if(state.ppvState==='waiting'&&state.accounts.length)loadPpv();
@@ -345,10 +374,10 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
   });
   let h='<section class="panel"><h2>Scripts (by tag)</h2><div data-cpp-scripts-body><p class="muted">Loading scripts by tag…</p></div></section>';
   h+='<section class="panel"><h2>PPV Tech</h2><div data-cpp-tech-body><p class="muted">Loading PPV Tech…</p></div></section>';
-  h=tracking.panel(creatorId)+'<ccm-social-weeks data-creator="'+esc(creatorId)+'"></ccm-social-weeks>'+h;
-  if(!monthlyShown)h=ppvMonthly(creatorId)+h;
-  h+='<section class="panel"><h2>PPV history</h2><div data-cpp-visible>'+historyCards(null)+'</div><details class="cpp-history"><summary style="font-size:14px;font-weight:650;cursor:pointer;padding:12px 0">Filters, purchases and sends</summary><div data-cpp-ppv-body></div></details></section>';
-  return h;
+  const social=tracking.panel(creatorId)+'<ccm-social-weeks data-creator="'+esc(creatorId)+'"></ccm-social-weeks>';
+  const months=monthlyShown?'':ppvMonthly(creatorId);
+  const history='<section class="panel"><h2>PPV history</h2><div data-cpp-visible>'+historyCards(null)+'</div><details class="cpp-history"><summary style="font-size:14px;font-weight:650;cursor:pointer;padding:12px 0">Filters, purchases and sends</summary><div data-cpp-ppv-body></div></details></section>';
+  return split?{social,months,history,scripts:h}:months+social+h+history;
  }
  function mount(creatorId){
   if(state.creatorId!==creatorId)return;
@@ -364,6 +393,7 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
   renderTechBody();if(state.ppvState==='waiting'&&state.accounts.length)loadPpv();else renderPpvBody()
  }
  function resetFor(creatorId){
+  active360='overview';
   tracking.reset();
   state.waitingForScriptAccounts=false;scriptViews.delete('profile-'+state.creatorId);state.generation++;state.creatorId=creatorId;state.accounts=[];
   state.scripts=null;state.scriptsState='idle';state.scriptsError=null;
@@ -374,6 +404,7 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
 
  // ---------- delegated events ----------
  document.addEventListener('click',e=>{
+  const tab=e.target.closest?.('[data-v360-tab]');if(tab){selectProfileTab(tab);return}
   const pg=e.target.closest('[data-cpp-page]');
   if(pg){const [kind,delta]=String(pg.dataset.cppPage).split(':');if(kind==='mass'||kind==='unlock'){state.ppvPage[kind]+=Number(delta);renderPpvBody()}return}
   const retryS=e.target.closest('[data-cpp-retry-scripts]');
@@ -405,7 +436,7 @@ export function createCreatorProfilePpv({render,toast,showModal,openForm,label,i
  const kpiCard=(l,v,s,i)=>kpi(l,v,s||'',i||'');
  function setHelpers({kpi:kk,table:tt}){kpi=kk;table=tt}
 
- return {panels,mount,resetFor,renderAll,setHelpers,state};
+ return {dashboard,panels,mount,resetFor,renderAll,setHelpers,state};
 }
 // Shared by profile and creator analytics. Only UI preferences survive a redraw.
 const scriptViews=new Map();
