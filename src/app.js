@@ -44,7 +44,7 @@ const workspaceIds=new Set(['overview','my-day','my-tickets','all-tickets','cale
 const sharedOps=['content-requests','ccm-scoring','quotas'];
 const hubState={uid:null,access:null,busy:false,error:false,draft:null,role:'ccm',person:'',preview:false,weekly:null,week:'',serial:0};
 function hubLevel(id){if(!signedIn())return 0;if(currentRole()==='admin')return 3;if(workspaceIds.has(id)||id==="workspace-profile")return 1;return hubState.uid===hubUid()?hubState.access?.levels?.[id]||0:0}
-function initHub(data){resetManagement();clearRequestHistory();livePageCache.delete(hubUid()+'|overview');hubState.access=data;hubState.uid=hubUid();hubState.draft=data.config?structuredClone(data.config):null;hubState.error=false;hubState.weekly=null;hubState.preview=false}
+function initHub(data){rehearsal=[];resetPlans();resetManagement();clearRequestHistory();livePageCache.delete(hubUid()+'|overview');hubState.access=data;hubState.uid=hubUid();hubState.draft=data.config?structuredClone(data.config):null;hubState.error=false;hubState.weekly=null;hubState.preview=false}
 async function hubLoad(){if(hubState.busy||!signedIn())return;const uid=hubUid();hubState.busy=true;try{const a=await hubRpc('ccm_hub_access',{});if(!signedIn()||hubUid()!==uid)return;if(a.base!==currentRole())throw Error('Role changed');if(hubState.uid!==uid||a.revision!==hubState.access?.revision||JSON.stringify(a.levels)!==JSON.stringify(hubState.access?.levels)||hubState.error){initHub(a);if(!routeAllowed(page))page='overview';render()}}catch{if(signedIn()&&hubUid()===uid){hubState.error=true;hubState.access=null;hubState.uid=null;hubState.weekly=null;render()}}finally{hubState.busy=false}}
 document.addEventListener('ccm-signedout',()=>{Object.assign(hubState,{uid:null,access:null,draft:null,weekly:null,week:'',weekFilter:'',weekFocus:null,error:false,person:'',role:'ccm',preview:false});hubState.serial++});
 setInterval(()=>{if(signedIn()&&!document.hidden)hubLoad()},60000);
@@ -515,6 +515,7 @@ function navGroups(){
 const LIVE_PAGES=["content-requests","live-tickets","sla-settings","department-setup","global-search","live-tickets-detail","integration-centre","collection-targets"];
 const liveTicketing=createLiveTicketing({canReadHistory:()=>canReadArchive(),canContent:canCreateContent,render,toast,navigate:p=>{go(p)}});
 function go(p){
+ planSearch='';planScope='open';
  if(signedIn())explicitPage=true;
  let id=LEGACY_IDS[p]||p;
  if(!ROUTES[id]){id="not-found"}
@@ -836,7 +837,7 @@ function directoryHealth(){
   const status=get(c);if(!status)return '';
   if(pending)return '<div class="ch-profile" role="status">Checking creator health…</div>';
   const period=(access.sales||access.calendar?'Last '+mg.days+' complete UTC days · ':'')+'Current tickets'+(access.quota?' · Last week’s social targets':'');
-  return '<section class="ch-profile" aria-label="Creator health"><div class="ch-line"><strong>Creator health</strong>'+badge(c)+'<span>'+esc(status.detail)+'</span></div><div class="ch-foot"><small>'+esc(period)+'</small>'+healthGuide()+'</div></section>';
+  return '<section class="ch-profile" aria-label="Creator health"><div class="ch-line"><strong>Creator health</strong>'+badge(c)+'<span>'+esc(status.detail)+'</span></div><div class="ch-foot"><small>'+esc(period)+'</small>'+healthGuide()+'</div></section>'+planPanel('profile',c);
  };
  return {options,badge,profile,level:c=>pending?'':get(c)?.level, pending};
 }
@@ -913,7 +914,7 @@ function mgCreatorTable(s,access,data){
  let visible=0;
  const body=rows.map(r=>{
   const key=(r.name+' '+r.ccm).toLowerCase(),hit=key.includes(mg.search.trim().toLowerCase());if(hit)visible++;
-  const title=btn(esc(r.name),'data-tk-creator="'+esc(r.id)+'"','ticket-title');
+  const title=btn(esc(r.name),'data-tk-creator="'+esc(r.id)+'"','ticket-title')+(planManager()&&r.reasons.length?planButton('+ Action','create',r.id,'small ap-quick'):'');
   const mark=r.reasons.length?r.reasons.map(v=>'<div class="mg-reason">'+esc(v)+'</div>').join(''):'—';
   const values=[title,healthPill(r.health),esc(r.ccm),...(access.sales?[mgAmount(r.rev?.now,s.currency),mgCompare(r.rev?.change)]:[]),String(r.open),...(access.calendar?[data.complaints?String(r.recorded):'—']:[]),...(access.quota?[r.posts?.toLocaleString()||'—',r.tracked?r.met+' / '+r.tracked+(r.tracked<r.targets?' tracked':''):'—']:[]),...(access.score?[r.score??'—']:[]),mark];
   return '<tr data-mg-row="'+esc(key)+'" '+(hit?'':'hidden')+'><td>'+values.join('</td><td>')+'</td></tr>';
@@ -946,10 +947,135 @@ function managementPaint(data,range,access){
  const weekly=access.quota?'<section class="panel mg-week">'+mgHeading('Weekly delivery',mgLink('quotas','Quotas'))+'<div>'+[[range.week,stats,'This week'],[range.next,next,'Next week']].map(([week,a,label],i)=>'<button data-ops-week="'+week+'"><strong>'+label+' · '+wkDate(week)+'</strong><span>'+(!a?'Unavailable':a.targets?a.targets.toLocaleString()+' targets · '+a.total.toLocaleString()+' planned posts':'No targets set')+'</span><small>'+(!a?'Try again later':i?a.creators+' creators · '+a.accounts+' accounts':(a.posts?a.posts.toLocaleString()+' verified posts':'No verified posts reported')+(a.through?' · Data through '+wkDate(a.through):''))+'</small></button>').join('')+'</div></section>':'';
  return warning+'<div class="mg-cards">'+cards+'</div><div class="mg-main '+(access.sales?'':'mg-single')+'">'+(access.sales?mgSales(s,range):'')+mgWork(s)+'</div>'+weekly+mgCreatorTable(s,access,data)+'<div class="mg-split">'+grid('CCM portfolios',['CCM','Creators','Open','Late','Review'],teamRows,'Select a CCM to see their creators. Counts follow creator allocations.')+grid('Department performance',['Team','Open','Unowned','Late','Closed'],deptRows,'Open work is current. Closed counts use the selected period.')+'</div><div class="mg-foot">Updated '+esc(new Date(data.loaded).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'}))+' · Review includes profile flags, critical or overdue work, complaints and sales declines of 10% or more. Comparisons require complete data.</div>';
 }
+// Offline rehearsal only. No database writes or cross-account storage.
+let rehearsal=[];
+async function planTransport(p){
+ if(!managementAllowed())return {actions:[],people:[],manage:false};
+ const uid=hubUid();
+ if(p.op==='read'){
+  const team=await hubRpc('ccm_team_roster',{p:{op:'read'}});
+  if(uid!==hubUid()||!managementAllowed()||!Array.isArray(team?.people))throw Error('Roster unavailable');
+  return {actions:rehearsal.filter(a=>a.user===uid),manage:true,people:team.people.filter(r=>!r.archived).map(r=>({...r,linked:!!r.staff}))};
+ }
+ const old=rehearsal.find(a=>a.id===p.id&&a.user===uid),existing=old||{};
+ if(p.op!=='create'&&(!old||p.revision!==old.revision)||p.op==='create'&&old)throw Error('Refresh actions');
+ const owner=plans.data.people.find(r=>r.id===(p.person||existing.person));
+ const c=liveTicketing.getState().creators.find(r=>r.id===(p.creator||existing.creator)&&r.status==='active'&&!r.archived_at);
+ if(!owner||!c)throw Error('Creator or owner unavailable');
+ const status=({create:'Open',reopen:'Open',complete:'Completed',cancel:'Cancelled',progress:p.status,edit:existing.status})[p.op];
+ const next={...existing,...p,status,user:uid,name:c.display_name,owner:owner.label,team:owner.team,linked:owner.linked,revision:(existing.revision||0)+1};
+ next.history=[...(existing.history||[]),{at:new Date().toISOString(),by:'You',status,owner:owner.label,due:next.due,follow:next.follow,title:next.title,detail:p.detail,note:p.note}];
+ rehearsal=[...rehearsal.filter(a=>a!==old),next];return {id:next.id};
+}
+document.addEventListener('ccm-signedout',()=>{rehearsal=[]});
+// Phase 6. Staff only see actions returned for their current session.
+let plans=null,planScope='open',planSearch='';
+function resetPlans(){plans=null;planScope='open';planSearch=''}
+document.addEventListener('ccm-signedout',resetPlans);
+function planDate(){return new Intl.DateTimeFormat('sv-SE',{timeZone:'Africa/Johannesburg',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date())}
+function planManager(){return !!(managementAllowed()&&plans?.data?.manage&&plans.user===hubUid())}
+function planClosed(a){return ['Completed','Cancelled'].includes(a.status)}
+function planUrgency(a){return planClosed(a)?'closed':a.due<planDate()?'overdue':a.follow<=planDate()?'follow':'open'}
+function planState(){
+ const user=hubUid();if(!signedIn()||!user||hubState.uid!==user)return null;
+ if(plans?.user===user&&(plans.loading||Date.now()-plans.at<120000||modal.open))return plans;
+ const entry={user,at:Date.now(),loading:true};plans=entry;
+ Promise.resolve().then(()=>planTransport({op:'read'})).then(r=>{
+  if(!Array.isArray(r?.actions)||!Array.isArray(r.people)||typeof r.manage!=='boolean')throw Error('Bad action response');entry.data=r;
+ }).catch(()=>{entry.error=true}).finally(()=>{
+  entry.loading=false;if(plans!==entry||!signedIn()||hubUid()!==user)return;
+  if(['creators','workspace-profile'].includes(page))creatorMaster.healthReady();else if(['overview','my-day'].includes(page))render();
+ });return entry;
+}
+function planButton(label,op,id='',style='small'){
+ return btn(label,'type="button" data-plan-op="'+op+'" data-plan-id="'+esc(id)+'"',style);
+}
+function planRow(a,profile){
+ const closed=planClosed(a),urgency=planUrgency(a),can=planManager();
+ const flag=urgency==='overdue'?'<span class="badge red">Overdue</span>':urgency==='follow'?'<span class="badge amber">Follow-up due</span>':'';
+ const tag='<span class="badge '+(a.status==='Completed'?'green':a.status==='Blocked'?'red':'gray')+'">'+esc(a.status)+'</span>';
+ const history=(a.history||[]).slice().reverse().map(e=>'<li><b>'+esc(e.by||'Staff')+' · '+esc(e.status)+'</b> · '+esc(new Date(e.at).toLocaleString('en-GB',{timeZone:'Africa/Johannesburg',dateStyle:'medium',timeStyle:'short'}))+' SAST<div>'+esc(e.owner)+' · Follow-up '+wkDate(e.follow)+' · Due '+wkDate(e.due)+'</div>'+(e.detail?'<div>'+esc(e.title)+' · '+esc(e.detail)+'</div>':'')+(e.note?'<p>'+esc(e.note)+'</p>':'')+'</li>').join('');
+ const buttons=closed?(can?planButton('Reopen','reopen',a.id):''):(planButton('Update progress','progress',a.id)+(can?planButton('Edit','edit',a.id)+planButton('Complete','complete',a.id)+planButton('Cancel action','cancel',a.id):''));
+ return '<details class="ap-row" data-plan-search="'+esc([a.name,a.title,a.owner,a.team,a.status].join(' ').toLowerCase())+'"><summary><span class="ap-main">'+(profile?'':'<small>'+esc(a.name)+'</small>')+'<strong>'+esc(a.title)+'</strong><small>'+esc(a.owner)+' · '+esc(a.team.toUpperCase())+(a.linked?'':' · No login')+'</small></span><span class="ap-dates">Follow-up '+wkDate(a.follow)+'<small>Due '+wkDate(a.due)+'</small></span><span class="ap-tools">'+tag+flag+'</span></summary><div class="ap-body"><p>'+esc(a.detail)+'</p><div class="ap-tools">'+buttons+'</div><details><summary>History ('+(a.history||[]).length+')</summary><ol>'+history+'</ol></details></div></details>';
+}
+function planPanel(mode,creator){
+ const st=planState(),profile=mode==='profile',mine=mode==='mine';
+ if(!st)return '';
+ if(st.loading)return '<div class="ap-status" role="status">Loading action plans…</div>';
+ if(st.error)return '<div class="ap-status" role="alert">Action plans unavailable. '+planButton('Retry','reload')+'</div>';
+ const can=planManager();
+ const rows=st.data.actions.filter(a=>profile?a.creator===creator.id:mine?a.mine||can:true);
+ if(!can&&!rows.length)return '';
+ const active=rows.filter(a=>!planClosed(a)),late=active.filter(a=>planUrgency(a)==='overdue'),follow=active.filter(a=>planUrgency(a)==='follow');
+ const scope=profile?'open':planScope;
+ const filtered=scope==='open'?active:scope==='overdue'?late:scope==='follow'?follow:scope==='review'?active.filter(a=>a.status==='For review'):scope==='closed'?rows.filter(planClosed):rows;
+ const header='<div class="ap-head"><h2>'+(profile?'Action plan':can?'Creator action plans':'My creator actions')+'</h2><div class="ap-tools">'+planButton('Refresh','reload')+(can?planButton('New action','create',profile?creator.id:'','primary small'):'')+'</div></div>';
+ const controls=profile?'':'<div class="ap-controls"><input type="search" data-plan-searchbox aria-label="Search actions" placeholder="Creator, action or owner" value="'+esc(planSearch)+'"><select data-plan-filter aria-label="Filter actions">'+[['open','Open · '+active.length],['follow','Follow-up due · '+follow.length],['overdue','Overdue · '+late.length],['review','For review'],['closed','Closed'],['all','All actions']].map(([k,label])=>'<option value="'+k+'" '+(scope===k?'selected':'')+'>'+label+'</option>').join('')+'</select></div>';
+ const closed=rows.filter(planClosed);
+ const matches=a=>profile||[a.name,a.title,a.owner,a.team,a.status].join(' ').toLowerCase().includes(planSearch.trim().toLowerCase());
+ const body=filtered.map(a=>matches(a)?planRow(a,profile):planRow(a,profile).replace('<details ','<details hidden ')).join('');
+ const past=profile&&closed.length?'<details class="ap-past"><summary>Closed actions ('+closed.length+')</summary>'+closed.map(a=>planRow(a,true)).join('')+'</details>':'';
+ return '<section class="panel ap-panel">'+header+'<p class="note warning">Sandbox rehearsal · Actions are private to this tab and clear on reload or sign-out. No assignments are sent.</p>'+controls+'<div class="ap-items">'+body+'</div><p class="muted" data-plan-empty '+(filtered.some(matches)?'hidden':'')+'>'+(profile?'No open actions.':'No actions match this view.')+'</p>'+past+'</section>';
+}
+function planForm(op,id){
+ const st=planState();if(!st?.data||st.user!==hubUid()){toast('Wait for action plans to load.');return}
+ const can=planManager(),a=op==='create'?null:st.data.actions.find(r=>r.id===id);
+ if(!can&&(op!=='progress'||!a?.mine)||op!=='create'&&!a)return;
+ const creator=a?.creator||id,editing=['create','edit','reopen'].includes(op),today=planDate();
+ const choices=(values,value)=>values.map(([k,v])=>'<option value="'+esc(k)+'" '+(k===value?'selected':'')+'>'+esc(v)+'</option>').join('');
+ const heading={create:'New creator action',edit:'Edit action',reopen:'Reopen action',progress:'Update progress',complete:'Complete action',cancel:'Cancel action'}[op];
+ if(!heading)return;
+ const creators=liveTicketing.getState().creators.filter(c=>!c.archived_at&&c.status==='active');
+ const people=st.data.people.map(r=>[r.id,r.label+' · '+r.team.toUpperCase()+(r.linked?'':' · No login')]);
+ const start=op==='create'?'<label>Creator<select name="creator" required><option value="">Select creator</option>'+choices(creators.map(c=>[c.id,c.display_name]),creator)+'</select></label>':'<strong>'+esc(a.name)+' · '+esc(a.title)+'</strong>';
+ let fields='';
+ if(editing){
+  const due=a?.due>=today?a.due:wkShift(today,7),follow=a?.follow>=today?a.follow:wkShift(today,Math.min(2,Math.round((Date.parse(due)-Date.parse(today))/86400000)));
+  fields='<label>Action<input name="title" maxlength="140" required value="'+esc(a?.title)+'" placeholder="What needs to change?"></label><label>Expected outcome<textarea name="detail" rows="3" maxlength="1600" required placeholder="Describe what success looks like.">'+esc(a?.detail)+'</textarea></label><label>Owner<select name="person" required><option value="">Choose a roster name</option>'+choices(people,a?.person)+'</select></label><small>Practice only. Roster names receive no assignments or invitations.</small><div class="ap-controls"><label>Follow-up<input type="date" name="follow" required min="'+today+'" value="'+follow+'"></label><label>Deadline<input type="date" name="due" required min="'+today+'" value="'+due+'"></label></div>';
+ }
+ if(op==='progress')fields='<label>Progress<select name="status">'+choices(['In progress','Blocked','For review'].map(v=>[v,v]),a.status)+'</select></label>';
+ if(op!=='create')fields+='<label>'+(op==='complete'?'Outcome':op==='progress'?'Progress note':'Reason for change')+'<textarea name="note" maxlength="800" rows="3" '+(op==='edit'?'':'required')+'></textarea></label>';
+ showModal(heading,'<form id="creator-action-form" class="ap-form">'+start+fields+'<small>Dates use South African time. Sandbox only. This action clears when you reload or sign out.</small><div class="note warning" role="alert" hidden></div></form>',btn('Back','type="button" data-act="close"')+btn(op==='create'?'Save in this tab':heading,'form="creator-action-form" type="submit"','primary'));
+ const f=modal.querySelector('#creator-action-form');if(!f)return;
+ const user=hubUid(),requestId=a?.id||crypto.randomUUID();
+ f.onsubmit=async e=>{
+  e.preventDefault();if(f.dataset.busy||user!==hubUid()||!signedIn())return;
+  const d=Object.fromEntries(new FormData(f)),warning=f.querySelector('[role=alert]'),submit=modal.querySelector('[form=creator-action-form]');
+  const warn=message=>{warning.hidden=false;warning.textContent=message};
+  if(editing&&(!d.title.trim()||!d.detail.trim()||d.follow>d.due||d.follow<planDate()))return warn('Enter an action and outcome. Choose a follow-up from today through the deadline.');
+  if(!['create','edit'].includes(op)&&!d.note.trim())return warn('Enter a note before saving.');
+  f.dataset.busy='1';submit.disabled=true;
+  try{
+   const result=await planTransport({...d,op,id:requestId,revision:a?.revision});
+   if(!result?.id)throw Error('Invalid response');
+   if(user!==hubUid()||!signedIn())return;
+   if(modal.querySelector('#creator-action-form')===f)modal.close();
+   plans=null;planScope=['complete','cancel'].includes(op)?'closed':'open';planSearch='';render();toast('Action added to this sandbox session.');
+  }catch{warn('Save not confirmed. Refresh the action list and check for changes before trying again.');delete f.dataset.busy;submit.disabled=false}
+ };
+}
+document.addEventListener('click',e=>{
+ const b=e.target.closest?.('[data-plan-op]');if(!b||!signedIn())return;
+ const {planOp:op,planId:id}=b.dataset;
+ if(op==='reload'){plans=null;render();return}
+ planForm(op,id);
+});
+document.addEventListener('change',e=>{
+ if(!e.target.matches?.('[data-plan-filter]')||!signedIn())return;planScope=e.target.value;planSearch='';render();
+});
+document.addEventListener('input',e=>{
+ if(!e.target.matches?.('[data-plan-searchbox]')||!signedIn())return;
+ const root=e.target.closest('.ap-panel');planSearch=e.target.value;let n=0;
+ for(const row of root.querySelectorAll('[data-plan-search]')){row.hidden=!row.dataset.planSearch.includes(planSearch.toLowerCase().trim());if(!row.hidden)n++}
+ root.querySelector('[data-plan-empty]').hidden=n>0;
+});
+
 function managementOverview(){
+ planState();
  const range=managementRange(),access=mgAccess(),uid=hubUid();
  const tab=(key,label)=>btn(label,'data-mg-tab="'+key+'" aria-pressed="'+(mg.tab===key)+'"',mg.tab===key?'selected':'');
- const nav='<div class="kan-scope" role="group" aria-label="Overview sections">'+tab('summary','Management')+tab('board','Ticket board')+'</div>';
+ const nav='<div class="kan-scope" role="group" aria-label="Overview sections">'+tab('summary','Management')+tab('plans','Action plans')+tab('board','Ticket board')+'</div>';
+ if(mg.tab==='plans')return nav+planPanel('all');
  if(mg.tab==='board')return nav+liveTicketing.overview(overviewQuotas());
  const period='<div class="mg-actions"><select aria-label="Management reporting period" data-mg-select="days">'+[7,14,30].map(n=>'<option value="'+n+'" '+(mg.days===n?'selected':'')+'>Last '+n+' days</option>').join('')+'</select>'+btn('Refresh','data-mg-refresh','small')+(currentRole()==='admin'?btn('New request','data-tk-new','primary'):'')+'</div>';
  const key=JSON.stringify([range,access,currentRole(),hubState.access?.revision]);
@@ -972,8 +1098,8 @@ document.addEventListener('click',e=>{
  const b=e.target.closest?.('[data-mg-tab],[data-mg-health],[data-mg-team],[data-mg-focus],[data-mg-reset],[data-mg-refresh]');if(!b||!onManagement())return;
  const d=b.dataset;
  if(d.mgHealth){mg.scope=mg.scope===d.mgHealth?'all':d.mgHealth;mgFocus();return}
- if(d.mgRefresh!==undefined){clearManagementData();livePageCache.delete(hubUid()+'|overview');liveTicketing.retry();return}
- if(d.mgTab){if(['summary','board'].includes(d.mgTab)){mg.tab=d.mgTab;render()}return}
+ if(d.mgRefresh!==undefined){plans=null;clearManagementData();livePageCache.delete(hubUid()+'|overview');liveTicketing.retry();return}
+ if(d.mgTab){if(['summary','board','plans'].includes(d.mgTab)){mg.tab=d.mgTab;render()}return}
  Object.assign(mg,{scope:d.mgFocus||'all',ccm:d.mgTeam||'',search:'',sort:'sales'});mgFocus();
 });
 
@@ -1002,7 +1128,7 @@ function marketingCoverage(){
 const DISPATCH={
  hubAccess:()=>accessView(),workspaceProfile:()=>liveCreatorProfile?(creatorMaster.ticketView(liveCreatorProfile)||liveTicketing.creatorProfile(liveCreatorProfile)):creatorMaster.view(),
  overview:()=>signedIn()?hubOverview():overview(),
- myDay:()=>signedIn()?liveTicketing.myDay():myDay(),
+ myDay:()=>signedIn()?liveTicketing.myDay()+planPanel('mine'):myDay(),
  myTickets:()=>signedIn()?liveTicketing.myTicketsPage():tickets(),
  allTickets:()=>signedIn()?liveTicketing.ticketsPage():tickets(),
  calendarView:()=>calendarView(),
@@ -1081,7 +1207,7 @@ document.addEventListener("change",e=>{let d=e.target.dataset;if(d.notifyPref){d
 const historical=createHistorical({render,head,button:btn,kpi,table,getPage:()=>page,getActor:()=>actor,toast});
 document.addEventListener("ccm-signedout",()=>{bootPage=true;explicitPage=false;liveCreatorProfile=null;page='overview';
  try{localStorage.setItem('ccm-page','overview');history.replaceState({route:'overview'},'','#overview')}catch{}
- if(modal.open)modal.close();historical.setSignedOut();liveTicketing.attachments().cleanup();liveTicketing.reset();linkHealthLive.reset();collectionLive.reset();inflowwLive.reset();socialLive.reset();revenueLive.reset();modelCalendarLive.reset();ppvLive.reset();ppvScripts.reset();render()});const creatorMaster=createCreatorMaster({directoryHealth,refreshHealth:()=>{clearManagementData();liveTicketing.retry()},rosterActive:id=>liveTicketing.rosterActive(id),teamPanel:()=>liveTicketing.teamPanel(true),resetTeamPanel:()=>liveTicketing.clearTeamPanel(),archiveRole:()=>hubState.access?.role||currentRole(),onArchiveChange:()=>{healthBatch=null;liveTicketing.retry();hubState.serial++;hubState.weekly=null;pendingProfileWeeks.clear();livePageCache.clear();liveCreatorProfile=null},weekPanel:wkProfile,ticketPanel:id=>liveTicketing.profileTickets(id),contentPanel:id=>signedIn()&&hubLevel('content-requests')>0?combinedContent(id):'',render,head,button:btn,kpi,table,toast,showModal,label,input,area,select,btn,modal});liveTicketing.setProfilePpv(creatorMaster.profilePpv);
+ if(modal.open)modal.close();historical.setSignedOut();liveTicketing.attachments().cleanup();liveTicketing.reset();linkHealthLive.reset();collectionLive.reset();inflowwLive.reset();socialLive.reset();revenueLive.reset();modelCalendarLive.reset();ppvLive.reset();ppvScripts.reset();render()});const creatorMaster=createCreatorMaster({directoryHealth,refreshHealth:()=>{clearManagementData();liveTicketing.retry()},rosterActive:id=>liveTicketing.rosterActive(id),teamPanel:()=>liveTicketing.teamPanel(true),resetTeamPanel:()=>liveTicketing.clearTeamPanel(),archiveRole:()=>hubState.access?.role||currentRole(),onArchiveChange:()=>{resetPlans();healthBatch=null;liveTicketing.retry();hubState.serial++;hubState.weekly=null;pendingProfileWeeks.clear();livePageCache.clear();liveCreatorProfile=null},weekPanel:wkProfile,ticketPanel:id=>liveTicketing.profileTickets(id),contentPanel:id=>signedIn()&&hubLevel('content-requests')>0?combinedContent(id):'',render,head,button:btn,kpi,table,toast,showModal,label,input,area,select,btn,modal});liveTicketing.setProfilePpv(creatorMaster.profilePpv);
 const socialIntelligence=createSocialIntelligence({getDb:()=>db,getActor:()=>actor,getPage:()=>page,persist,render,head,btn,kpi,table,select,label,input,area,showModal,toast,modal,download,newForm,notify,ccms,owners});
 const linkHealth=createLinkHealth({getDb:()=>db,getActor:()=>actor,getPage:()=>page,persist,render,head,btn,kpi,table,select,label,input,area,showModal,toast,modal,download,newForm,actorOptions,ccms});
 document.addEventListener("click",e=>{let x=e.target.closest("[data-si-creator]");if(x){socialIntelligence.showCreator(x.dataset.siCreator);go("Social Intelligence")}});
