@@ -80,6 +80,7 @@ const transport=await import(pathToFileURL(path.resolve(root,'src','supabase-his
 
 function fire(type,ev){for(const fn of listeners[type]||[])fn(ev)}
 function clickNav(routeId){fire('click',{target:{closest:sel=>String(sel).startsWith('[data-page]')?{dataset:{page:routeId}}:null}})}
+function clickOverviewTab(tab){fire('click',{target:{closest:s=>String(s).startsWith('[data-mg-tab]')?{dataset:{mgTab:tab}}:null}})}
 const html=()=>appEl.innerHTML;
 const flush=ms=>new Promise(r=>setTimeout(r,ms||150));
 
@@ -112,9 +113,20 @@ test('T-R03 sidebar, topbar heading and content all correspond to the route',()=
 
 test('Daily workspace shows real empty states, weekly planning and no demo tickets',async()=>{
  clickNav('overview');await flush();
+ assert.ok(html().includes('<strong>Overview</strong>'));
+ assert.ok(html().includes('<h1>Management dashboard</h1>'));
+ assert.match(html(),/data-mg-tab="summary" aria-pressed="true"/);
+ assert.match(html(),/data-tk-new/);
+ assert.ok(!html().includes('<span>Management dashboard</span>'),'only one management destination');
+ clickOverviewTab('board');await flush();
+ assert.match(html(),/data-mg-tab="board" aria-pressed="true"/);
  assert.ok(html().includes('Weekly quotas'),'weekly planning visible to admin');
  assert.ok(html().includes('No targets set'),'missing goals stay distinct from zero activity');
  assert.ok(html().includes('View request history'),'history is available separately');
+ clickOverviewTab('summary');await flush();assert.match(html(),/Management dashboard/);assert.doesNotMatch(html(),/Operations overview/);
+ clickOverviewTab('board');await flush();clickNav('reports');await flush();
+ assert.match(html(),/Department workload/);assert.doesNotMatch(html(),/mg-dashboard/);
+ clickNav('overview');await flush();assert.match(html(),/data-mg-tab="summary" aria-pressed="true"/);
  clickNav('my-day');assert.ok(html().includes('No open tickets in this view'),'empty personal queue');
  clickNav('my-tickets');assert.ok(html().includes('No tickets involve you yet'),'personal tickets stay separate');
  clickNav('all-tickets');assert.ok(html().includes('No tickets are visible yet'),'no sample tickets');
@@ -166,6 +178,7 @@ test('T-R09 management can view status but never sees balance buttons',async()=>
  await transport.logout();fire('ccm-signedout',{});await flush();
  staffRows=[{user_id:'uid-1',role:'management',enabled:true,display_name:'Morgan Reed'}];
  await transport.login('a@b.c','pw');clickNav('overview');await flush();
+ assert.ok(html().includes('Operations overview')&&!html().includes('mg-dashboard'),'managers need Reports permission for management overview');
  clickNav('integration-centre');await flush(300);
  const h=html();
  assert.ok(h.includes('HikerAPI'),'management can view provider status');
@@ -274,7 +287,7 @@ test('Department and CCM staff see queues without staff management',async()=>{
 test('Management dashboard respects active scope, periods, permissions and partial data',async()=>{
  const original=globalThis.fetch;let revenueReads=0,scoreReads=0,missing=false;
  const signOut=async()=>{if(transport.signedIn()){await transport.logout();fire('ccm-signedout',{});await flush()}};
- const signIn=async role=>{await signOut();staffRows=[{user_id:'uid-1',role,enabled:true,display_name:'Test staff'}];await transport.login('a@b.c','pw');clickNav('overview');await flush();clickNav('reports');await flush(320)};
+ const signIn=async role=>{await signOut();staffRows=[{user_id:'uid-1',role,enabled:true,display_name:'Test staff'}];await transport.login('a@b.c','pw');clickNav('overview');await flush(320)};
  const creator={id:'live1',display_name:'Sue Lien MAIN',status:'active',ccm_name_id:'ccm1'};
  const dt=(day,n)=>new Date(Date.parse(day)+n*86400000).toISOString().slice(0,10);
  globalThis.fetch=async(url,opts={})=>{
@@ -302,9 +315,13 @@ test('Management dashboard respects active scope, periods, permissions and parti
   await signIn('admin');const h=html().replaceAll('\u00a0',' ');
   for(const expected of ['Management dashboard','USD 140.00','USD 280.00','↓ -50.0%','8.0 / 10','Awaiting observations','1 active creator · 1 excluded','Alex &amp; Team','Review &lt;flag&gt;','data-tk-creator="live1"','Fixture priority','<td>17</td>','data-mg-select="currency"','CCM portfolios','Department performance'])assert.ok(h.includes(expected),'missing '+expected);
   assert.ok(!h.includes('Unlisted past model')&&!h.includes('Review <flag>'),'archived or unescaped record');
-  missing=true;clickNav('reports');await flush(340);assert.ok(html().includes('Incomplete comparison')&&!html().includes('↓ -50.0%'),'no growth for partial intervals');
+  missing=true;clickNav('overview');await flush(340);assert.ok(html().includes('Incomplete comparison')&&!html().includes('↓ -50.0%'),'no growth for partial intervals');
   const before=[revenueReads,scoreReads];await signIn('management');assert.ok(html().includes('Management dashboard'));assert.ok(!html().includes('Infloww gross sales')&&!html().includes('Weekly score')&&!html().includes('Fixture priority'),'manager sees only granted sections');assert.deepEqual([revenueReads,scoreReads],before);
-  await signIn('ccm');assert.ok(!html().includes('Management dashboard')&&!html().includes('mg-dashboard'));assert.equal(revenueReads,before[0]);
+  for(const role of ['ccm','department']){
+   await signIn(role);assert.ok(html().includes('Operations overview'),'regular staff keep existing overview');
+   assert.ok(!html().includes('Management dashboard')&&!html().includes('mg-dashboard'));clickOverviewTab('summary');await flush();
+   assert.equal(revenueReads,before[0]);assert.ok(!html().includes('mg-dashboard'));
+  }
   await signOut();assert.ok(!html().includes('mg-dashboard'));
  }finally{globalThis.fetch=original}
 });
