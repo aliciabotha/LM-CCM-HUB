@@ -309,3 +309,12 @@ dialog.hq{width:min(960px,96vw);overscroll-behavior:contain}
 .dept-row[open]>summary,.dept-row>summary:hover{background:var(--bg)}.dept-title{font-weight:650;overflow-wrap:anywhere}.dept-numbers{display:flex;flex-wrap:wrap;justify-content:flex-end;align-items:center;gap:8px;font-size:13px;font-variant-numeric:tabular-nums}
 .dept-body{padding:8px 20px 16px;border-left:3px solid var(--accent)}.dept-body h3{font-size:14px;margin:10px 0}.dept-line{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:9px;padding:10px 0;border-top:1px solid var(--line)}.dept-line>div{min-width:0;overflow-wrap:anywhere}.dept-line .muted{margin-top:4px;font-size:13px}.dept-hub>[data-dept-none]{padding:0 16px 10px}
 @container dept (max-width:700px){.dept-row>summary{grid-template-columns:10px minmax(0,1fr);padding:14px;gap:9px}.dept-row>summary>.actions,.dept-numbers{grid-column:2;justify-content:flex-start}.dept-row>summary>.actions:empty{display:none}.dept-hub>.actions select{flex:1 1 170px}.dept-body{padding:6px 12px 10px}.dept-line .ticket-title{white-space:normal;text-align:left}}
+
+/* Name-only planning, separate from authenticated department membership. */
+.plan-roster{container:roster / inline-size;margin:0 0 16px}
+.plan-roster .day-panel-title{flex-wrap:wrap}.plan-roster p{line-height:1.5}
+.plan-groups{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:12px 24px}
+.plan-team h3{display:flex;align-items:center;gap:8px;font-size:14px;margin:6px 0 10px}
+.plan-person{display:flex;align-items:baseline;justify-content:space-between;gap:6px;flex-wrap:wrap;border-top:1px solid var(--line);padding:8px 0;font-size:13px;overflow-wrap:anywhere}
+.plan-person span{font-size:12px;color:var(--muted)}.plan-review{border-top:1px solid var(--line);margin-top:12px;padding-top:14px}.plan-review summary{cursor:pointer;color:var(--accent);font-weight:600;font-size:13px}.plan-review table{white-space:normal}.plan-review td{overflow-wrap:anywhere}
+@container roster (min-width:470px) and (max-width:710px){.plan-team:nth-child(3){grid-column:1/-1}}
