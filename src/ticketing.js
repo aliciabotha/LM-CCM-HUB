@@ -342,23 +342,18 @@ function notificationsView(){
   '<section class="panel"><h2>Unread ('+(state.notifFilter?mineFiltered.length+" of "+mine.length:mine.length)+')</h2>'+(mineFiltered.length?mineFiltered.map(notificationItem).join(""):'<p class="muted">Nothing unread'+(state.notifFilter?" in this category":"")+'.</p>')+'</section>'+
   '<section class="panel" style="margin-top:16px"><h2>Recently read</h2>'+(read.length?read.map(notificationItem).join(""):'<p class="muted">No recently read notifications.</p>')+'</section>';
 }
+function profileTickets(cid){
+ if(state.error)return '<div class="note warning">Unable to load ticket history.</div>';
+ if(!state.loaded)return '<div role="status">Loading ticket activity…</div>';
+ const ts=state.tickets.filter(x=>x.creator_id===cid);
+ return '<div class="kpis">'+kpi("Open requests",ts.filter(x=>x.status!=="Completed").length,"Portfolio")+kpi("Overdue",ts.filter(isOverdue).length,"Needs attention")+kpi("Completed",ts.filter(x=>x.status==="Completed").length,"Verified")+kpi("Recurring patterns",state.recurring.filter(r=>r.creator_id===cid).length,"Detected")+'</div>'+ticketTable(ts,"Creator ticket history");
+}
 function creatorProfile(cid){
- let ts=state.tickets.filter(x=>x.creator_id===cid);
- let c=state.creators.find(x=>x.id===cid);
- let h=mainProfileHeader(c,btn("Back to Creators",'data-tk-back',""))+profileCalendar(c)+
-  '<div class="kpis">'+kpi("Open requests",ts.filter(x=>x.status!=="Completed").length,"Portfolio")+kpi("Overdue",ts.filter(isOverdue).length,"Needs attention")+kpi("Completed",ts.filter(x=>x.status==="Completed").length,"Verified")+kpi("Recurring patterns",state.recurring.filter(r=>r.creator_id===cid).length,"Detected")+'</div>'+ticketTable(ts,"Creator ticket history");
- h+=revenuePanel(cid);
- const ppv=hooks.profilePpv;
- if(ppv){
-  if(String(ppv.state.creatorId)!==String(cid))ppv.resetFor(cid);
-  const iws=(state.iwAccounts||[]).filter(a=>a.creator_id===cid&&!a.archived_at&&a.external_account_id)
-   .map(a=>({external_account_id:a.external_account_id,account_type:a.account_type,source_name:a.source_name}));
-  ppv.state.accounts=iws;
-  h+=ppv.panels(cid,iws);
-  // Mount after the caller inserts this HTML so the section bodies repaint and load.
-  queueMicrotask(()=>{ppv.renderAll();ppv.mount(cid)});
- }
- return h;
+ const c=state.creators.find(x=>x.id===cid),back=btn("Back to tickets",'data-tk-back',""),ppv=hooks.profilePpv;
+ if(!c||!ppv)return back+profileTickets(cid);
+ const iws=(state.iwAccounts||[]).filter(a=>a.creator_id===cid&&!a.archived_at&&a.external_account_id)
+  .map(a=>({external_account_id:a.external_account_id,account_type:a.account_type,source_name:a.source_name}));
+ return ppv.dashboard(cid,iws,{header:mainProfileHeader(c,back),calendar:profileCalendar(c),revenue:revenuePanel(cid),tickets:profileTickets(cid)});
 }
 function ticketActions(tk){
  const uid=t.currentUserId(),role=t.currentRole(),admin=role==='admin',member=isOwnerDepartment(tk.department_id),hod=isHod(tk.department_id),own=tk.owner_id===uid,reviewer=role==='ccm'&&(tk.requester_id===uid||covering(tk)),work=member&&(own||hod||!tk.owner_id),out=[];
@@ -611,7 +606,7 @@ export function createLiveTicketing(ctx){
   setProfilePpv:p=>{hooks.profilePpv=p},
   refreshResults,
   setFilterQuiet:(k,v)=>{state.filters[k]=v;refreshResults()},
-  departmentsView,addDepartmentMemberForm,toggleMember,notificationsView,creatorProfile,detail,newTicketForm,whatsappForm,
+  departmentsView,addDepartmentMemberForm,toggleMember,notificationsView,profileTickets,creatorProfile,detail,newTicketForm,whatsappForm,
   openTicket:loadDetail,clearDetail:()=>{detailNo++;state.detailId=null;state.people=[];state.history=[]},
   setFilter:(k,v)=>{state.filters[k]=v;R()},
   setOverviewMode:m=>{state.overviewMode=m;R()},
