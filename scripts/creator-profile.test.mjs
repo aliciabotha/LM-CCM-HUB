@@ -135,11 +135,21 @@ const flush=ms=>new Promise(r=>setTimeout(r,ms||200));
 const html=()=>appEl.innerHTML+contentEl.innerHTML+scriptBodyEl.innerHTML+ppvBodyEl.innerHTML+techBodyEl.innerHTML;
 
 function fire(type,ev){
- ev.target=Object.assign({hasAttribute:()=>false,closest:()=>null,dataset:{}},ev.target||{});
+ ev.target=Object.assign({hasAttribute:()=>false,matches:()=>false,closest:()=>null,dataset:{}},ev.target||{});
  for(const fn of listeners[type]||[])fn(ev)
 }
 function fireClick(attr,value){const key=attr.replace(/^\[data-/,'').replace(/\]$/,'').replace(/-([a-z])/g,(m,c)=>c.toUpperCase());for(const fn of listeners.click||[])fn({target:{closest:sel=>String(sel).includes('['+attr.replace(/^\[|\]$/g,'')+']')?{dataset:{[key]:value}}:null}})}
 
+
+// The compact view creates the child rows only when the user requests them.
+function expandScripts(){
+ const sheet=makeEl();sheet.dataset.sg='profile-'+CREATOR;
+ sheet.replaceWith=box=>{scriptBodyEl.innerHTML=box.innerHTML};
+ const button={dataset:{sgAction:'all'},closest:()=>sheet};
+ const create=document.createElement;
+ document.createElement=()=>{const node=makeEl();node.firstElementChild=node;return node};
+ try{fire('click',{type:'click',target:{closest:sel=>sel==='[data-sg-field],[data-sg-action]'?button:null}})}finally{document.createElement=create}
+}
 async function signIn(){
  await transport.logout().catch(()=>{});await flush();
  await transport.login('alex@example.com','pw');await flush();
@@ -171,9 +181,12 @@ test('T-CP02 Scripts snapshot-first: grouped by tag with totals and description 
  const open=html().match(/data-cm-open="([^"]+)"/)[1];
  fireClick('[data-cm-open]',open);
  await flush(2500);
+ assert.ok(scriptBodyEl.innerHTML.includes('data-sg-action="all"'),'scripts can be expanded');
+ assert.ok(!scriptBodyEl.innerHTML.includes('Welcome script'),'compact by default');
+ expandScripts();
  const p=html();
  assert.ok(p.includes('Tag 41'),'tag name rendered from snapshot');
- assert.ok(p.includes('No description provided'),'missing description fallback');
+ assert.ok(p.includes('class="sgmeta"')&&!p.includes('No description provided'),'empty description uses compact account metadata');
  assert.ok(p.includes('Welcome script')&&p.includes('Re Engage'),'both scripts listed under their tag');
  assert.ok(p.includes('latest daily snapshot'),'snapshot source note shown');
  const seg=p.slice(p.indexOf('Welcome script'));
@@ -187,6 +200,7 @@ test('T-CP03 Scripts live fallback runs when no snapshot exists',async()=>{
  const open=html().match(/data-cm-open="([^"]+)"/)[1];
  fireClick('[data-cm-open]',open);
  await flush(2500);
+ expandScripts();
  const p=html();
  assert.ok(p.includes('Win-back'),'live tag name rendered');
  assert.ok(p.includes('Bring fans back'),'live tag description rendered');
