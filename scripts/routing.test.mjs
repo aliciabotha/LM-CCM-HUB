@@ -40,7 +40,11 @@ globalThis.history={replaceState:(st,t,h)=>{if(h)globalThis.location.hash=h},pus
 globalThis.confirm=()=>true;
 globalThis.setInterval=()=>1;
 globalThis.clearInterval=()=>{};
-globalThis.requestAnimationFrame=fn=>fn();
+globalThis.requestAnimationFrame=fn=>setTimeout(fn,0);
+globalThis.MutationObserver=class {observe(){} disconnect(){}};
+document.getElementById=id=>document.querySelector('#'+id);
+window.addEventListener=()=>{};
+window.removeEventListener=()=>{};
 globalThis.matchMedia=()=>({matches:false,addListener(){},removeListener(){}});
 
 const configMod=await import(pathToFileURL(path.resolve(root,'src','supabase-config.js')).href);
@@ -55,7 +59,13 @@ let staffRows=[{user_id:'uid-1',role:'admin',enabled:true,display_name:'Alex Riv
 let statusBody={providers:[{provider:'hikerapi',credential_status:'missing'},{provider:'scrapecreators',credential_status:'missing'}],enabled:false,worker_ready:false,version:1,collection_released:false};
 const PROVIDER_ROWS=[{provider:'hikerapi',enabled:false,worker_ready:false,version:1,daily_units:0,monthly_units:0,unit_cost_microusd:0,daily_cost_microusd:0,monthly_cost_microusd:0,updated_at:null},{provider:'scrapecreators',enabled:false,worker_ready:false,version:1,daily_units:0,monthly_units:0,unit_cost_microusd:0,daily_cost_microusd:0,monthly_cost_microusd:0,updated_at:null}];
 globalThis.fetch=async(url)=>{
- if(url.includes('/auth/v1/token?grant_type=password'))return json(200,{access_token:'h.'+Buffer.from(JSON.stringify({sub:'uid-1',role:'authenticated'})).toString('base64url')+'.s',refresh_token:'r'});
+ if(url.includes('/auth/v1/token?grant_type=password'))return json(200,{access_token:'h.'+Buffer.from(JSON.stringify({sub:'uid-1',role:'authenticated'})).toString('base64url')+'.s',refresh_token:'r',user:{id:'uid-1'}});
+ if(url.includes('/rest/v1/rpc/ccm_hub_access')){
+  const base=staffRows[0].role;
+  const levels=base==='management'?{'integration-centre':1,'infloww-revenue':1}:base==='ccm'?{'infloww-revenue':1}:{};
+  return json(200,{base,levels,revision:1});
+ }
+ if(url.includes('/rest/v1/rpc/ccm_hub_week'))return json(200,{rows:[],accounts:[],creators:[],counts:[]});
  if(url.includes('/rest/v1/ccm_staff?select=role,enabled,display_name'))return json(200,staffRows);
  if(url.includes('/functions/v1/ccm-provider-status'))return json(200,statusBody);
  if(url.includes('/rest/v1/ccm_collection_providers'))return json(200,PROVIDER_ROWS);
@@ -77,7 +87,7 @@ test('T-R01 signed-out visitors see the sign-in gate, never live routes',()=>{
 });
 
 test('T-R02 Integration Centre renders provider cards and admin balance buttons',async()=>{
- await transport.login('a@b.c','pw');
+ await transport.login('a@b.c','pw');clickNav('overview');
  await flush();
  clickNav('integration-centre');
  await flush(400);
@@ -133,9 +143,9 @@ test('T-R08 stored demo identity grants nothing on live routes',async()=>{
 });
 
 test('T-R09 management can view status but never sees balance buttons',async()=>{
- await transport.logout();await flush();
+ await transport.logout();fire('ccm-signedout',{});await flush();
  staffRows=[{user_id:'uid-1',role:'management',enabled:true,display_name:'Morgan Reed'}];
- await transport.login('a@b.c','pw');await flush();
+ await transport.login('a@b.c','pw');clickNav('overview');await flush();
  clickNav('integration-centre');await flush(300);
  const h=html();
  assert.ok(h.includes('HikerAPI'),'management can view provider status');
@@ -143,9 +153,9 @@ test('T-R09 management can view status but never sees balance buttons',async()=>
 });
 
 test('T-R10 CCM role cannot open the Integration Centre',async()=>{
- await transport.logout();await flush();
+ await transport.logout();fire('ccm-signedout',{});await flush();
  staffRows=[{user_id:'uid-1',role:'ccm',enabled:true,display_name:'Casey Lin'}];
- await transport.login('a@b.c','pw');await flush();
+ await transport.login('a@b.c','pw');clickNav('overview');await flush();
  clickNav('integration-centre');
  const h=html();
  assert.ok(!h.includes('Check balance'),'ccm gets no centre');
@@ -153,7 +163,7 @@ test('T-R10 CCM role cannot open the Integration Centre',async()=>{
 });
 
 test('T-R11 signed-out users are routed off live pages',async()=>{
- await transport.logout();await flush();
+ await transport.logout();fire('ccm-signedout',{});await flush();
  clickNav('integration-centre');
  assert.ok(!html().includes('HikerAPI'),'live centre unreachable signed out');
 });
@@ -161,7 +171,7 @@ test('T-R11 signed-out users are routed off live pages',async()=>{
 test('T-R12 Infloww Creator Import stays admin-only, renames in the sidebar and clears on sign-out',async()=>{
  // admin: page reachable under the new label
  staffRows=[{user_id:'uid-1',role:'admin',enabled:true,display_name:'Alex Rivera'}];
- await transport.login('a@b.c','pw');await flush();
+ await transport.login('a@b.c','pw');clickNav('overview');await flush();
  clickNav('overview');
  const nav=html();
  assert.ok(nav.includes('data-page="infloww-preview"'),'sidebar item present');
@@ -172,13 +182,13 @@ test('T-R12 Infloww Creator Import stays admin-only, renames in the sidebar and 
  clickNav('overview');
  assert.ok(true,'legacy name accepted without error');
  // ccm cannot reach it
- await transport.logout();await flush();
+ await transport.logout();fire('ccm-signedout',{});await flush();
  staffRows=[{user_id:'uid-1',role:'ccm',enabled:true,display_name:'Casey Lin'}];
- await transport.login('a@b.c','pw');await flush();
+ await transport.login('a@b.c','pw');clickNav('overview');await flush();
  clickNav('infloww-preview');
  assert.ok(!html().includes('Review staged accounts'),'ccm never sees the import workspace');
  // signed-out cleanup
- await transport.logout();await flush();
+ await transport.logout();fire('ccm-signedout',{});await flush();
  clickNav('infloww-preview');
  assert.ok(!html().includes('Review staged accounts'),'signed-out users never see staged data');
 });
@@ -186,7 +196,7 @@ test('T-R12 Infloww Creator Import stays admin-only, renames in the sidebar and 
 test('T-R13 Infloww Revenue renders under Creator Operations for admin, management and ccm',async()=>{
  // admin: nav item inside the Creator operations group, full workspace with preview
  staffRows=[{user_id:'uid-1',role:'admin',enabled:true,display_name:'Alex Rivera'}];
- await transport.login('a@b.c','pw');await flush();
+ await transport.login('a@b.c','pw');clickNav('overview');await flush();
  clickNav('overview');
  const nav=html();
  assert.ok(nav.includes('data-page="infloww-revenue"'),'sidebar item present');
@@ -204,18 +214,18 @@ test('T-R13 Infloww Revenue renders under Creator Operations for admin, manageme
  assert.ok(h.includes('Import Centre'),'import centre tab present');
  assert.ok(h.includes('disabled'),'import confirmation disabled');
  // management: sync history yes, admin preview no
- await transport.logout();await flush();
+ await transport.logout();fire('ccm-signedout',{});await flush();
  staffRows=[{user_id:'uid-1',role:'management',enabled:true,display_name:'Morgan Reed'}];
- await transport.login('a@b.c','pw');await flush();
+ await transport.login('a@b.c','pw');clickNav('overview');await flush();
  clickNav('infloww-revenue');await flush(300);
  h=html();
  assert.ok(h.includes('data-page="infloww-revenue"'),'management sees the nav item');
  assert.ok(h.includes('Sync History'),'management sees sync history tab');
  assert.ok(!h.includes('Run preview'),'management cannot run previews');
  // ccm: portfolio aggregates only
- await transport.logout();await flush();
+ await transport.logout();fire('ccm-signedout',{});await flush();
  staffRows=[{user_id:'uid-1',role:'ccm',enabled:true,display_name:'Casey Lin'}];
- await transport.login('a@b.c','pw');await flush();
+ await transport.login('a@b.c','pw');clickNav('overview');await flush();
  clickNav('infloww-revenue');await flush(300);
  h=html();
  assert.ok(h.includes('data-page="infloww-revenue"'),'ccm sees the nav item');
@@ -223,7 +233,7 @@ test('T-R13 Infloww Revenue renders under Creator Operations for admin, manageme
  assert.ok(!h.includes('Run preview'),'ccm cannot run previews');
  assert.ok(!h.includes('Sync History'),'ccm never sees sync history');
  // signed-out: item and page disappear entirely
- await transport.logout();await flush();
+ await transport.logout();fire('ccm-signedout',{});await flush();
  clickNav('infloww-revenue');
  assert.ok(!html().includes('data-page="infloww-revenue"'),'signed-out users never see the item');
 });
