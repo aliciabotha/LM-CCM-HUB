@@ -318,80 +318,131 @@ async function approveSla(priority){
 }
 
 
-function prepareRoster(ccm,people,creators,headers){
- const active=creators.filter(c=>c.status==='active'&&!c.archived_at),byId=new Map(ccm.map(n=>[n.id,n]));
- const counts=new Map(),review=[],missing=[];
- const labels=new Map(headers.map(h=>[h.creator_id,h.ccm?.trim()]));
- for(const c of active){
-  const name=byId.get(c.ccm_name_id)?.name,header=labels.get(c.id);
-  if(name)counts.set(c.ccm_name_id,(counts.get(c.ccm_name_id)||0)+1);
-  if(!header){missing.push(c.display_name);continue}
-  if(name?.toLowerCase()!==header.toLowerCase())review.push({model:c.display_name,header,assigned:name||'Unassigned'});
- }
- const groups=[
-  ['CCM',ccm.filter(n=>!n.user_id).map(n=>({display_name:n.name,source:'ccm',source_count:counts.get(n.id)||0}))],
-  ['Content managers',people.filter(n=>!n.linked_user_id&&n.department_id==='content')],
-  ['PPV techs',people.filter(n=>!n.linked_user_id&&n.department_id==='ppv')]
- ];
- for(const [,list] of groups)list.sort((a,b)=>a.display_name.localeCompare(b.display_name));
- return {groups,review,missing};
+
+const teamTitles={ccm:'CCM',content:'Content',ppv:'PPV'};
+let teamCache=null,teamView={tab:'people',q:'',team:''};
+const teamAdmin=()=>canManageDepartments()&&t.signedIn();
+function currentRoster(){return teamAdmin()&&teamCache?.user===t.currentUserId()?teamCache.plan:null}
+function rosterBtn(label,op,id='',key='',cls='small'){
+ return btn(esc(label),'data-team-op="'+op+'" data-team-id="'+esc(id)+'" data-team-key="'+esc(key)+'"',cls);
+}
+function plannedPeople(dept){return (currentRoster()?.people||[]).filter(x=>x.team===dept&&!x.archived&&!x.staff).map(x=>x.label)}
+function ticketPlan(tk){
+ const plan=currentRoster();if(!plan||tk.owner_id||!['ppv','content'].includes(tk.department_id))return '';
+ const person=plan.people.find(p=>p.id===plan.plans?.[tk.id]);
+ return rosterBtn(person?'Planned · '+person.label:'Plan work','plan',tk.id,tk.department_id);
 }
 function drawRoster(plan,staffPage=false){
- const {groups,review,missing}=plan;
- const visible=staffPage?groups.slice(1):groups;
- const count=visible.reduce((n,[,names])=>n+names.length,0);
- if(!count&&!review.length)return '';
- const caption=n=>{
-  const total=Number(n.source_count),label=n.source==='calendar'?'calendar event':n.source==='ccm'?'active assignment':'profile';
-  return total+' '+label+(total===1?'':'s')+(n.source==='profile_ppv'&&n.calendar_events?' · '+Number(n.calendar_events)+' events':'');
- };
- const teams=visible.map(([title,names])=>'<div class="plan-team"><h3>'+title+' <span class="lane-count">'+names.length+'</span></h3>'+names.map(n=>'<div class="plan-person"><strong>'+esc(n.display_name)+'</strong><span>'+esc(caption(n))+'</span></div>').join('')+(!names.length?'<p class="muted">No unlinked names</p>':'')+'</div>').join('');
- const differences=staffPage||!review.length&&!missing.length?'':'<details class="plan-review"><summary>Review CCM names · '+review.length+' differences · '+missing.length+' missing from headers</summary><p class="muted">The existing CCM roster determines assignments. A different spelling or header entry has no effect on ownership.</p>'+table(['Creator','Header','Assigned CCM'],review.map(r=>'<tr><td>'+esc(r.model)+'</td><td>'+esc(r.header)+'</td><td>'+esc(r.assigned)+'</td></tr>'))+(missing.length?'<p class="muted">Missing CCM in the header for '+missing.map(esc).join(', ')+'.</p>':'')+'</details>';
- return '<section class="panel plan-roster"><div class="day-panel-title"><h2>'+(staffPage?'Department roster':'Team roster')+' · '+count+'</h2>'+badge('No login access','gray')+'</div><p class="muted">Names only. These entries cannot sign in or own tickets. Calendar counts show past work. Profile counts include active creators only.</p><div class="plan-groups">'+teams+'</div>'+differences+'</section>';
-}
-
-function planFromSources(creators,headers,techs,calendar){
- const active=new Set(creators.filter(c=>c.status==='active'&&!c.archived_at).map(c=>c.id)),names=new Map();
- function record(dept,raw,source){
-  const name=String(raw||'').trim().replace(/\s+/g,' ');if(!name)return;
-  const key=dept+'|'+name.toLowerCase();let n=names.get(key);
-  if(!n){n={department_id:dept,display_name:source==='calendar'?name.toLowerCase().replace(/\b\w/g,v=>v.toUpperCase()):name,source,source_count:0,calendar_events:0};names.set(key,n)}
-  if(source==='calendar')n.calendar_events++;
-  if(n.source===source)n.source_count++;
+ const {people,creators,history}=plan,keys=Object.keys(teamTitles),active=people.filter(p=>!p.archived);
+ const byId=id=>people.find(p=>p.id===id),name=id=>byId(id)?.label||'';
+ const mismatch=c=>!!c.ccm&&(c.header||'').trim().toLowerCase()!==name(c.ccm).toLowerCase();
+ const gaps=c=>keys.filter(k=>!c[k]||byId(c[k])?.archived);
+ const review=creators.filter(c=>mismatch(c));
+ const tab=teamView.tab;
+ const tabs=[['people','Roster',active.length],['creators','Allocations',creators.length],['review','CCM review',review.length],['archived','Archived',people.length-active.length],['history','History',null]];
+ const summary=keys.map(k=>teamTitles[k]+' '+creators.filter(c=>!!c[k]&&!byId(c[k])?.archived).length+'/'+creators.length).join(' · ');
+ let html='<section class="panel plan-roster" data-team-panel><div class="day-panel-title"><h2>Team and allocations</h2><div class="actions">'+rosterBtn('Refresh','reload')+rosterBtn('Add name','add','','','primary')+'</div></div><p class="muted">'+esc(summary)+' · '+active.filter(p=>!p.staff).length+' names without a linked account</p>';
+ html+='<div class="kan-scope" role="group" aria-label="Team views">'+tabs.map(([k,title,n])=>btn(title+(n===null?'':' · '+n),'data-team-op="tab" data-team-id="'+k+'" aria-pressed="'+(k===tab)+'"',tab===k?'selected':'')).join('')+'</div>';
+ html+='<div class="actions team-search"><input type="search" aria-label="Search team records" placeholder="Search people, creators or history" data-team-find value="'+esc(teamView.q)+'">'+(['people','archived','creators'].includes(tab)?'<select aria-label="Team filter" data-team-scope><option value="">'+(tab==='creators'?'All creators':'All teams')+'</option>'+keys.map(k=>'<option value="'+k+'" '+(teamView.team===k?'selected':'')+'>'+(tab==='creators'?'Missing ':'')+teamTitles[k]+'</option>').join('')+'</select>':'')+'</div>';
+ const row=(terms,groups,cells)=>'<tr data-team-row="'+esc(terms.filter(Boolean).join(' ').toLowerCase())+'" data-team-groups="'+groups.join(' ')+'"><td>'+cells.join('</td><td>')+'</td></tr>';
+ let rows=[],cols=[];
+ if(tab==='people'||tab==='archived'){
+  cols=['Name','Team','Creators','Account',''];
+  rows=people.filter(p=>!!p.archived===(tab==='archived')).sort((a,b)=>a.team.localeCompare(b.team)||a.label.localeCompare(b.label)).map(p=>{
+   const models=creators.filter(c=>c[p.team]===p.id).map(c=>c.name);
+   const actions=p.archived?rosterBtn('Restore','restore',p.id):rosterBtn('Edit','rename',p.id)+(p.team==='ccm'?'':rosterBtn(p.staff?'Account':'Link','link',p.id))+rosterBtn('Archive','archive',p.id);
+   return row([p.label,p.source,p.team,...models],[p.team],['<strong>'+esc(p.label)+'</strong>'+(p.source==='Calendar'?'<small>Calendar source</small>':''),teamTitles[p.team],models.length?'<details><summary>'+models.length+' assigned</summary><div class="team-models">'+models.map(esc).join(' · ')+'</div></details>':'—',p.staff?badge('Linked','green'):badge('No login','gray'),'<div class="actions">'+actions+'</div>']);
+  });
+  html+='<p class="muted">Adding a name grants no access. Link CCM accounts in Creators → Staff. Calendar entries alone do not assign a creator.</p>';
+ }else if(tab==='creators'){
+  cols=['Creator','CCM','Content manager','PPV tech'];
+  rows=creators.map(c=>row([c.name,...keys.map(k=>name(c[k]))],gaps(c),['<strong>'+esc(c.name)+'</strong>',...keys.map(k=>rosterBtn(name(c[k])||'＋ Assign','assign',c.id,k,'team-cell'+(!c[k]?' vacant':''))+(byId(c[k])?.archived?badge('Archived','amber'):''))]));
+  html+='<p class="muted">Select a name to change the assignment. The filter shows creators with an open role.</p>';
+ }else if(tab==='review'){
+  cols=['Creator','Profile header','Assigned CCM',''];
+  rows=review.map(c=>row([c.name,c.header,name(c.ccm)],[],[esc(c.name),esc(c.header||'Missing'),esc(name(c.ccm)),'<div class="actions">'+rosterBtn('Use assigned CCM','align',c.id,'ccm')+rosterBtn('Change assignment','assign',c.id,'ccm')+'</div>']));
+  html+='<p class="muted">Review each difference before changing the Hub header. FIN stays unchanged.</p>';
+ }else{
+  cols=['When','Change','Previous','New','Reason'];
+  rows=history.map(h=>row([h.author,h.subject,h.action,h.was,h.became,h.reason],[],[esc(new Date(h.happened).toLocaleDateString('en-GB'))+'<small>'+esc(h.author||'Hub')+'</small>',esc(h.subject)+'<small>'+esc(h.action)+'</small>',esc(h.was||'—'),esc(h.became||'—'),esc(h.reason||'—')]));
+  html+='<p class="muted">Latest 200 changes. Older entries remain in the Hub.</p>';
  }
- for(const h of headers)if(active.has(h.creator_id))record('content',h.content_manager,'profile_header');
- for(const p of techs)if(active.has(p.creator_id))record('ppv',p.tech_name,'profile_ppv');
- for(const e of calendar)if(['bojan','gary','lav','neecs','zaksye'].includes(String(e.ppv_tech||'').trim().toLowerCase()))record('ppv',e.ppv_tech,'calendar');
- return Array.from(names.values());
+ return html+'<div class="team-table">'+(rows.length?table(cols,rows):'')+'</div><p class="muted" data-team-empty '+(rows.length?'hidden':'')+'>No matching records.</p></section>';
 }
-async function fetchRoster(){
- const [ccm,creators,headers,techs,calendar]=await Promise.all([
-  t.mcAll('ccm_ccm_names','id,name,user_id','name'),
-  t.mcAll('ccm_creators','id,display_name,status,archived_at,ccm_name_id','display_name,id',{archived_at:'is.null',status:'eq.active'}),
-  t.mcAll('ccm_profile_headers','creator_id,ccm,content_manager','creator_id'),
-  t.mcAll('ccm_creator_ppv_tech','creator_id,tech_name','creator_id'),
-  t.mcAll('ccm_model_calendar_events','id,ppv_tech','id',{ppv_tech:'not.is.null'})
- ]);
- return prepareRoster(ccm,planFromSources(creators,headers,techs,calendar),creators,headers);
+function filterRoster(){
+ const root=document.querySelector('[data-team-panel]');if(!root||!teamAdmin())return;
+ const q=root.querySelector('[data-team-find]')?.value||'',scope=root.querySelector('[data-team-scope]')?.value||'';
+ teamView.q=q;teamView.team=scope;let count=0;
+ for(const el of root.querySelectorAll('[data-team-row]')){el.hidden=!el.dataset.teamRow.includes(q.trim().toLowerCase())||!!scope&&!el.dataset.teamGroups.split(' ').includes(scope);if(!el.hidden)count++}
+ root.querySelector('[data-team-empty]').hidden=count>0;
 }
-
-let teamCache=null;
 function teamPanel(staffPage=false){
- if(!canManageDepartments()||!t.signedIn())return '';
+ if(!teamAdmin())return '';
  const user=t.currentUserId();
  if(!teamCache||teamCache.user!==user||Date.now()-teamCache.start>300000){
   const item=teamCache={user,start:Date.now()};
-  fetchRoster().then(plan=>{item.plan=plan}).catch(()=>{item.failed=true}).finally(()=>{
-   if(teamCache===item&&t.signedIn()&&t.currentUserId()===user&&canManageDepartments()&&document.querySelector('[data-plan-pending]'))R();
+  t.rpc('ccm_team_roster',{p:{op:'read'}}).then(plan=>{if(!Array.isArray(plan?.people)||!Array.isArray(plan?.creators)||!Array.isArray(plan?.history))throw Error();item.plan=plan}).catch(()=>{item.failed=true}).finally(()=>{
+   if(teamCache===item&&teamAdmin()&&t.currentUserId()===user&&document.querySelector('[data-plan-pending]'))R();
   });
  }
- if(teamCache.failed)return '<p role="alert" class="note warning">Team roster unavailable. '+btn('Retry','data-tk-retry','small')+'</p>';
- return teamCache.plan?drawRoster(teamCache.plan,staffPage):'<div class="panel" data-plan-pending role="status">Loading team roster…</div>';
+ if(teamCache.failed)return '<p class="note warning" role="alert">Team roster unavailable. '+rosterBtn('Retry','reload')+'</p>';
+ if(!teamCache.plan)return '<div class="panel" data-plan-pending role="status">Loading team roster…</div>';
+ if(teamView.q||teamView.team)queueMicrotask(filterRoster);
+ return drawRoster(teamCache.plan,staffPage);
 }
-function plannedPeople(dept){
- if(!canManageDepartments()||teamCache?.user!==t.currentUserId()||!teamCache?.plan)return [];
- const group=dept==='content'?1:dept==='ppv'?2:0;
- return group?teamCache.plan.groups[group][1].map(n=>n.display_name):[];
+
+function teamAction(op,id='',key=''){
+ if(!teamAdmin())return;
+ if(op==='reload'){teamCache=null;R();return}
+ const plan=currentRoster();if(!plan)return;
+ if(op==='tab'){teamView={tab:id,q:'',team:''};R();return}
+ const user=t.currentUserId(),person=plan.people.find(p=>p.id===id),creator=plan.creators.find(c=>c.id===id),ticket=state.tickets.find(x=>x.id===id);
+ const modal=document.querySelector('#modal'),payload={op,version:plan.version};
+ const option=(value,label,active=false)=>'<option value="'+esc(value)+'" '+(active?'selected':'')+'>'+esc(label)+'</option>';
+ const pick=(field,label,options)=>'<label class="full">'+esc(label)+'<select name="'+field+'">'+options+'</select></label>';
+ const input=label=>'<label class="full">Name<input name="label" required maxlength="80" value="'+esc(label)+'"></label>';
+ const people=(team,selected)=>option('','Unassigned',!selected)+plan.people.filter(p=>p.team===team&&!p.archived).map(p=>option(p.id,p.label,p.id===selected)).join('');
+ let title='',fields='',hint='';
+ if(op==='add'){
+  title='Add roster name';fields=pick('team','Team',Object.keys(teamTitles).map(k=>option(k,teamTitles[k])).join(''))+input('');hint='This saves a name only. No email, invite or account is created.';
+ }else if(op==='assign'||op==='align'){
+  if(!creator||!teamTitles[key])return;payload.creator=id;payload.team=key;payload.header=creator.header;
+  title=creator.name+' · '+teamTitles[key];
+  if(op==='align'){payload.person=creator.ccm;hint='Replace the header CCM '+(creator.header||'(blank)')+' with '+plan.people.find(p=>p.id===creator.ccm)?.label+'. The assigned CCM stays the same.'}
+  else{fields=pick('person','Assigned person',people(key,creator[key]));hint=key==='ccm'?'Updates the named CCM and the Hub profile header. Current header is '+(creator.header||'blank')+'.':'Updates the Hub profile. No changes are sent to external systems.'}
+ }else if(op==='plan'){
+  if(!ticket||ticket.department_id!==key||ticket.owner_id||ticket.status==='Completed')return;
+  title='Plan work · #'+ticket.ticket_no;payload.ticket=id;fields=pick('person','Planned for',people(key,plan.plans[id]));hint='This records planned work only. The ticket remains unassigned until an eligible owner takes it.';
+ }else{
+  if(!person)return;payload.person=person.id;
+  if(op==='rename'){title='Edit name · '+teamTitles[person.team];fields=input(person.label);hint='Active Hub profiles with this assignment will reflect the new name.'}
+  else if(op==='link'&&person.team!=='ccm'){
+   const eligible=deptStats({id:person.team}).active;title='Link account · '+person.label;
+   fields=pick('staff','Enabled team member',option('','No linked account')+eligible.map(m=>option(m.user_id,staffName(m.user_id),person.staff===m.user_id)).join(''));
+   hint=eligible.length?'Links an existing account to this name. Permissions and ticket ownership stay unchanged.':'Add an enabled member to this department before linking an account.';
+  }else if(op==='archive'||op==='restore'){
+   title=(op==='archive'?'Archive ':'Restore ')+person.label;hint=op==='archive'?'Reassign creators and planned tickets and unlink the account first. History will be kept.':'This name will be available for new allocations. No access is granted.';
+  }else return;
+ }
+ modal.innerHTML='<div class="modalhead"><h2>'+esc(title)+'</h2><button data-act="close" aria-label="Close">×</button></div><div class="modalbody"><form class="fieldgrid" id="team-edit">'+fields+'<p class="note full">'+esc(hint)+'</p><label class="full">Reason for change<input name="reason" maxlength="350" required></label><div role="alert" class="danger full"></div><div class="actions full"><button type="button" data-act="close">Cancel</button><button type="submit" class="primary">Save change</button></div></form></div>';
+ if(!modal.open)modal.showModal();const f=modal.querySelector('#team-edit');
+ f.onsubmit=async e=>{
+  e.preventDefault();if(f.dataset.saving)return;
+  const submit=f.querySelector('button[type="submit"]'),fail=msg=>{f.querySelector('[role="alert"]').textContent=msg};
+  if(user!==t.currentUserId()||currentRoster()!==plan)return fail('The roster changed. Close this form and refresh.');
+  const data={...payload};for(const [k,v] of new FormData(f))if(['team','label','person','staff','reason'].includes(k))data[k]=v.trim()||null;
+  if(!data.reason||(['add','rename'].includes(op)&&!data.label))return fail('Complete the required fields.');
+  submit.disabled=true;f.dataset.saving='1';let next;
+  try{next=await t.rpc('ccm_team_roster',{p:data})}catch(error){
+   const msg=String(error.message||'');
+   fail(/STALE_PLAN|no rows/.test(msg)?'The record changed. Close and refresh before saving.':/REASSIGN_FIRST/.test(msg)?'Reassign active work and unlink the account before archiving.':/LINKED_CCM/.test(msg)?'Use the creator’s membership controls for a linked CCM.':/23505|duplicate/.test(msg)?'This name or account is already on the team.':/MISSING_HEADER/.test(msg)?'A profile header is required for this creator.':'Unable to save. Refresh and check the roster before retrying.');
+   submit.disabled=false;delete f.dataset.saving;return;
+  }
+  if(user!==t.currentUserId()||!teamAdmin())return;
+  teamCache={user,start:Date.now(),plan:next};if(modal.contains(f))modal.close();
+  if(op==='add'||op==='restore')teamView={tab:'people',q:'',team:''};
+  R();toastMsg('Roster change saved.');document.dispatchEvent(new CustomEvent('ccm-team-updated'));
+ };
 }
 function deptPeople(){return state.staff.filter(s=>s.enabled&&s.role==='department')}
 function deptLabel(role){return role==='hod'?'Head of department':'Member'}
@@ -423,7 +474,7 @@ function deptRow(row,admin){
  const {d,open,active,waiting,late,needsOwner}=row;
  const coverage=!admin||state.membersError?'':active.length?badge(active.length+(active.length===1?' member':' members'),'green')+(active.some(m=>m.role==='hod')?'':badge('No head','gray')):badge('Unstaffed','amber');
  const jobs=open.slice().sort((a,b)=>Number(needsOwner(b))-Number(needsOwner(a))||Number(isOverdue(b))-Number(isOverdue(a))||Date.parse(a.due_at)-Date.parse(b.due_at));
- const cards=jobs.map(x=>'<div class="dept-line"><div>'+btn('#'+esc(x.ticket_no)+' · '+esc(x.title),'data-tk="'+esc(x.id)+'"','ticket-title')+'<div class="muted">'+esc(x.creator_name)+' · '+esc(staffName(x.owner_id))+' · Due '+fmt(x.due_at)+'</div></div><div class="actions">'+statusBadge(x.status)+overdueBadge(x)+(needsOwner(x)?badge(x.owner_id?'Reassign':'Unassigned','amber'):'')+((admin||isHod(d.id))?btn(x.owner_id?'Reassign':'Assign','data-tk-owner="'+esc(x.id)+'"','small'):'')+'</div></div>').join('');
+ const cards=jobs.map(x=>'<div class="dept-line"><div>'+btn('#'+esc(x.ticket_no)+' · '+esc(x.title),'data-tk="'+esc(x.id)+'"','ticket-title')+'<div class="muted">'+esc(x.creator_name)+' · '+esc(staffName(x.owner_id))+' · Due '+fmt(x.due_at)+'</div></div><div class="actions">'+statusBadge(x.status)+overdueBadge(x)+(needsOwner(x)?badge(x.owner_id?'Reassign':'Unassigned','amber'):'')+(admin?ticketPlan(x):'')+((admin||isHod(d.id))?btn(x.owner_id?'Reassign':'Assign','data-tk-owner="'+esc(x.id)+'"','small'):'')+'</div></div>').join('');
  return '<details class="dept-row" data-dept-row="'+esc(d.id)+'" data-dept-search="'+esc([d.name,...(admin?[...row.members.map(m=>staffName(m.user_id)),...plannedPeople(d.id)]:[]),...jobs.flatMap(x=>[x.title,x.creator_name,'#'+x.ticket_no])].join(' ').toLowerCase())+'" data-dept-flags="'+[open.length?'open':'',waiting?'owner':'',late?'late':'',!active.length?'empty':''].join(' ')+'" '+(state.expandedDepartments?.has(d.id)?'open':'')+'><summary><span class="dept-title">'+esc(d.name)+'</span><span class="actions">'+coverage+'</span><span class="dept-numbers"><span>'+open.length+' open</span>'+(waiting?badge(waiting+' need ownership','amber'):'')+(late?badge(late+' overdue','red'):'')+'</span></summary><div class="dept-body"><h3>Open tickets</h3>'+(cards||'<p class="muted">No open tickets visible here.</p>')+(admin?deptMemberList(row):'')+'</div></details>';
 }
 function departmentsView(){
@@ -595,7 +646,7 @@ function detail(){
  body+='<div class="inline">'+(tk.status==="Completed"?badge("Completed","green"):"")+(tk.approval_required?badge(tk.creator_approved_at?"Creator approval recorded":"Creator approval required",tk.creator_approved_at?"green":"amber"):"")+(tk.verified_at?badge("Verified "+fmt(tk.verified_at),"green"):"")+'</div>';
  if(isAdmin&&tk.status!=='Completed'&&!tk.owner_id&&!state.membersError&&!isStaffed(tk.department_id))body+='<div class="note warning">No active department member can take this ticket yet. '+btn('Manage departments','data-page="departments"','small')+'</div>';
  if(isAdmin&&isRequester&&tk.status!=='Completed')body+='<p class="muted">Hand this ticket over to a CCM for independent verification before closure.</p>';
- body+=ticketActions(tk)+ticketHistory();
+ body+=ticketActions(tk)+(isAdmin?ticketPlan(tk):'')+ticketHistory();
  if(state.detailError)body+='<div class="note warning">'+esc(state.detailError)+'</div>';
  body+='<h3>People on this ticket</h3>'+(state.people.length?'<div class="taglinks">'+state.people.map(p=>'<span>'+esc(p.display_name||p.user_id)+' · '+esc(p.staff_role)+'</span>').join(" · ")+'</div>':'<p class="muted">No participant records returned.</p>');
  return head("Ticket #"+tk.ticket_no,"Live record · version "+tk.version+" · every action is validated by the database.",btn("All tickets",'data-tk-back',"")+btn("Refresh",'data-tk-retry',"small"))+'<section class="panel">'+body+'</section>';
@@ -799,7 +850,7 @@ export function createLiveTicketing(ctx){
   setProfilePpv:p=>{hooks.profilePpv=p},
   refreshResults,
   setFilterQuiet:(k,v)=>{setQueueFilter(k,v);refreshResults()},
-  teamPanel,clearTeamPanel:()=>{teamCache=null},departmentsView,addDepartmentMemberForm,toggleMember,notificationsView,profileTickets,creatorProfile,detail,newTicketForm,whatsappForm,
+  teamPanel,teamAction,filterRoster,rosterActive:id=>!currentRoster()?.people.some(p=>p.id===id&&p.archived),clearTeamPanel:()=>{teamCache=null},departmentsView,addDepartmentMemberForm,toggleMember,notificationsView,profileTickets,creatorProfile,detail,newTicketForm,whatsappForm,
   openTicket:loadDetail,clearDetail:()=>{detailNo++;state.detailId=null;state.people=[];state.history=[]},
   setFilter:(k,v)=>{setQueueFilter(k,v);R()},
   setOverviewMode:m=>{state.overviewMode=m;R()},
@@ -838,7 +889,7 @@ export function createLiveTicketing(ctx){
   handleCommand,
   attachments:()=>att(),
   reset(){
-   teamCache=null;loadNo++;detailNo++;Object.assign(state,{expandedDepartments:new Set(),memberBusy:false,deptQuery:'',deptScope:'',history:[],calendar:null,delegates:[],coverage:[],coverageError:false,membersError:false,iwAccounts:[],myDayScope:'My work',personalSearch:'',personalStage:'all',refreshedAt:0});
+   teamView={tab:'people',q:'',team:''};teamCache=null;loadNo++;detailNo++;Object.assign(state,{expandedDepartments:new Set(),memberBusy:false,deptQuery:'',deptScope:'',history:[],calendar:null,delegates:[],coverage:[],coverageError:false,membersError:false,iwAccounts:[],myDayScope:'My work',personalSearch:'',personalStage:'all',refreshedAt:0});
    state.loaded=false;state.loading=false;state.error=null;
    state.tickets=[];state.templates=[];state.departments=[];state.slaRules=[];state.members=[];state.staff=[];state.creators=[];
    state.notifications=[];state.portfolio=[];state.workload=[];state.recurring=[];
