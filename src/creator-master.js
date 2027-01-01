@@ -16,7 +16,7 @@ const accountStatusLabels={unverified:"Unverified",active:"Active",restricted:"R
 const mappingKey=v=>String(v||"").toLowerCase().replace(/@/g," ").replace(/[^a-z0-9]+/g," ").trim();
 const mappingActionValue=(...parts)=>parts.map(v=>encodeURIComponent(String(v??""))).join("|");
 const parseMappingAction=value=>value.split("|").map(v=>decodeURIComponent(v));
-export function createCreatorMaster({weekPanel=()=>'',contentPanel=()=>'',render:hostRender,head,button,kpi,table,toast,showModal,modal,label,input,area,select,btn}){
+export function createCreatorMaster({weekPanel=()=>'',contentPanel=()=>'',ticketPanel=()=>'',render:hostRender,head,button,kpi,table,toast,showModal,modal,label,input,area,select,btn}){
  let booted=false,mode=null,staff=[],creators=[],memberships=[],accounts=[],audit=[],directoryError="",loading=false,refreshing=false;
  let iwAccounts=[],iwAccountsError="";
  let tab="Creators",creatorFilter={q:"",status:"",archive:"active"},mappingFilter={q:"",platform:"",status:"",queue:"suggested"},selected=new Set(),confirmState=null,results=null,expandedCreator=null,histAccountId=null;
@@ -99,9 +99,10 @@ export function createCreatorMaster({weekPanel=()=>'',contentPanel=()=>'',render
   if(!tabs.includes(tab))tab=tabs[0];
   let h=head("Creator Master Database","Live Supabase records · "+roleLabel()+" view",button("Sign out",'data-cm-action="signout"'));
   h+='<div class="tabs">'+tabs.map(t=>button(t,'data-cm-tab="'+t+'" aria-pressed="'+(tab===t)+'"',tab===t?"active":"")).join("")+'</div>';
+  if(tab==='Creators'&&expandedCreator&&creator(expandedCreator))h='';
   if(refreshing)h+='<div class="cm-updating">Updating live records…</div>';
   if(directoryError&&hasData)h+='<div class="note warning"><strong>Could not refresh — showing the last successful data.</strong><p>'+esc(directoryError)+'</p></div><button data-cm-action="reload">Retry</button>';
-  if(tab==="Creators"){if(expandedCreator&&creator(expandedCreator))return h+creatorProfile(expandedCreator)+(histAccountId?histPanel(histAccountId):'');return h+creatorsView()}
+  if(tab==="Creators"){if(expandedCreator&&creator(expandedCreator))return h+creatorProfile(expandedCreator);return h+creatorsView()}
   if(tab==="Account mapping")return h+mappingView();
   if(tab==="My portfolio")return h+portfolioView();
   if(tab==="Staff")return h+staffView();
@@ -133,22 +134,23 @@ export function createCreatorMaster({weekPanel=()=>'',contentPanel=()=>'',render
    return '<tr data-cm-expand="'+c.id+'"><td><span class="inline">'+creatorPhoto(c.id,c.display_name)+'<strong>'+esc(c.display_name)+'</strong></span>'+(c.archived_at?' <span class="badge gray">Archived '+dayOnly(c.archived_at)+'</span>':"")+'</td><td>'+statusPill(c.status)+'</td><td>'+esc(c.fin_creator_id||"—")+'</td><td>'+esc(c.infloww_creator_id||"—")+'</td><td>'+iwFor(c.id).length+'</td><td>'+accountsFor(c.id).length+'</td><td>'+ccmCell(c)+'</td><td class="si-actions">'+button("Open profile",'data-cm-open="'+c.id+'"',"small")+'</td></tr>';
   }));
  }
- function creatorProfile(id){
+ function ticketView(id){
+  if(!signedIn())return '';
+  if(!booted)boot();
+  if(loading&&!creators.length)return '<div role="status">Loading profile…</div>';
+  return creator(id)?creatorProfile(id,true):'';
+ }
+ function creatorProfile(id,fromTicket=false){
   const c=creator(id);if(!c)return creatorsView();
   const ms=membershipsFor(id),acs=accountsFor(id),iws=iwFor(id),events=audit.filter(e=>e.entity_type==='creator'&&e.entity_id===id||e.entity_type==='membership'&&JSON.stringify(e.detail||{}).creator_id===id||e.entity_type==='account'&&acs.some(a=>a.id===e.entity_id));
-  expandedCreator=id;
+  if(!fromTicket)expandedCreator=id;
+  if(profilePpv.state.creatorId!==id)profilePpv.resetFor(id);
   profilePpv.state.accounts=iws.filter(a=>!a.archived_at&&a.external_account_id).map(a=>({external_account_id:a.external_account_id,account_type:a.account_type,source_name:a.source_name}));
   const ccmsActive=ms.filter(m=>!m.ended_at);
   const primaryPrimary=ccmsActive.filter(m=>m.is_primary).length;
-  let h=mainProfileHeader(c,button("Back to creators",'data-cm-action="back"'));
-  h='<div class="creator360"><style>.creator360{min-width:0;max-width:100%;container-type:inline-size}.creator360 :is(.panel,.split>*,.header>*,.inline>*,.kpis>*){min-width:0;max-width:100%}.creator360 .split{grid-template-columns:repeat(2,minmax(0,1fr))}.creator360 .header{flex-wrap:wrap}.creator360 .header p,.creator360 .audit-detail{overflow-wrap:anywhere;white-space:normal}.creator360 .tablewrap{max-width:100%;overflow:auto}.creator360 .panel{margin-bottom:14px}.creator360 .admin360>summary{cursor:pointer;padding:12px 0;font-weight:650}.creator360 .admin360{margin-block:10px;border-top:1px solid #8295ab44}.creator360 .actions{flex-wrap:wrap}@container(max-width:900px){.creator360 .split{grid-template-columns:minmax(0,1fr)}.creator360 .kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}</style>'+h;
-  h+=profileCalendar(c);
-  h+=weekPanel(c);
-  h+=contentPanel(id);
-  h+=ppvMonthly(id);
-  h+=revenuePanel(id);
-  h+='<div class="kpis">'+kpi("Infloww accounts",iws.length,iws.filter(a=>!a.archived_at).length+" active · "+iws.filter(a=>a.archived_at).length+" archived")+kpi("Social accounts",acs.length,acs.filter(a=>a.mapping_role==="primary").length+" primary · "+acs.filter(a=>a.mapping_role==="secondary").length+" secondary")+kpi("Assigned CCMs",ccmsActive.length,currentNamedCcm(id)?currentNamedCcm(id)+(rosterLinked(creator(id).ccm_name_id)?" · linked":" · awaiting login"):primaryPrimary+" primary")+'</div>';
-  h+=profilePpv.panels(id,profilePpv.state.accounts,true);
+  const back=fromTicket?button("Back to tickets",'data-tk-back'):button("Back to creators",'data-cm-action="back"')+button("Sign out",'data-cm-action="signout"');
+  let h='<div class="kpis">'+kpi("Infloww accounts",iws.length,iws.filter(a=>!a.archived_at).length+" active · "+iws.filter(a=>a.archived_at).length+" archived")+kpi("Social accounts",acs.length,acs.filter(a=>a.mapping_role==="primary").length+" primary · "+acs.filter(a=>a.mapping_role==="secondary").length+" secondary")+kpi("Assigned CCMs",ccmsActive.length,currentNamedCcm(id)?currentNamedCcm(id)+(rosterLinked(creator(id).ccm_name_id)?" · linked":" · awaiting login"):primaryPrimary+" primary")+'</div>';
+
   h+='<details class="admin360"><summary>Creator settings, CCM assignments &amp; linked accounts</summary><p class="muted" style="overflow-wrap:anywhere">FIN '+esc(c.fin_creator_id||'—')+' · Infloww '+esc(c.infloww_creator_id||'—')+'</p>';
   if(isAdmin())h+='<div class="actions">'+button("Edit creator",'data-cm-edit="'+c.id+'"')+button(c.archived_at?"Restore":"Archive",'data-cm-archive="'+c.id+'"')+(c.archived_at?"":button("Assign CCM",'data-cm-assign="'+c.id+'"')+button("Assign named CCM",'data-cm-nameassign="'+c.id+'"',"primary")+button("Transfer primary",'data-cm-transfer="'+c.id+'"')+button("Map accounts",'data-cm-map="'+c.id+'"'))+'</div>';
   if(currentNamedCcm(id))h+='<div class="note">Named CCM: <strong>'+esc(currentNamedCcm(id))+'</strong>'+(rosterLinked(creator(id).ccm_name_id)?' <span class="badge green">linked to '+esc(rosterLinked(creator(id).ccm_name_id).email||rosterLinked(creator(id).ccm_name_id).displayName||"a staff login")+'</span>':' <span class="badge amber">no account yet</span>')+(creator(id).ccm_name_assigned_at?' · assigned '+dayOnly(creator(id).ccm_name_assigned_at):"")+'. When this person sets their password, link their account from the Staff tab and every model assigned to them converts to a real login automatically.</div>';
@@ -158,7 +160,11 @@ export function createCreatorMaster({weekPanel=()=>'',contentPanel=()=>'',render
   h+=iwPanel(id);
   h+='</details><details class="admin360"><summary>Audit history</summary>';
   h+='<section class="panel"><h2>Audit history (recorded by the database)</h2>'+(events.length?table(["When","Event","Detail"],events.slice(0,50).map(e=>'<tr><td>'+fmt(e.occurred_at)+'</td><td>'+esc(e.event_type)+'</td><td class="audit-detail">'+esc(JSON.stringify(e.detail||{}).slice(0,180))+'</td></tr>')):'<p class="muted">No recorded changes yet.</p>')+'</section>';
-  return h+'</details></div>';
+  const history=histAccountId&&acs.some(a=>a.id===histAccountId)?histPanel(histAccountId):'';
+  return profilePpv.dashboard(id,profilePpv.state.accounts,{
+   header:mainProfileHeader(c,back),calendar:profileCalendar(c),weekly:weekPanel(c),
+   requests:contentPanel(id),tickets:ticketPanel(id),revenue:revenuePanel(id),team:h+'</details>'+history
+  });
  }
  function obsFor(accountId){return accountObservations.filter(o=>o.account_id===accountId)}
  function histSummary(accountId){
@@ -746,5 +752,5 @@ export function createCreatorMaster({weekPanel=()=>'',contentPanel=()=>'',render
   const key=e.target.dataset.cmCfilter;if(!['q','status','archive'].includes(key)||creatorFilter[key]===e.target.value)return;
   creatorFilter[key]=e.target.value;render();
  });
- return {view,isDemo:()=>mode==="demo",exitDemo(){mode=null;render()},profilePpv};
+ return {view,ticketView,isDemo:()=>mode==="demo",exitDemo(){mode=null;render()},profilePpv};
 }
