@@ -67,7 +67,7 @@ Deno.serve(async (req: Request) => {
       return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s) ? s : null;
     };
     const roleOf = (v: unknown) =>
-      ['admin', 'management', 'ccm'].includes(String(v)) ? String(v) : null;
+      typeof v === 'string' && ['admin', 'management', 'ccm', 'department'].includes(v) ? v : null;
 
     if (action === 'list') {
       const { data: staff, error } = await admin
