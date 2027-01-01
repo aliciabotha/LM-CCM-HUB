@@ -422,7 +422,13 @@ export async function departmentMemberUpdate(departmentId,userId,patch){
  return rows[0];
 }
 export async function loadTicketNotifications(){
- return all('ccm_ticket_notifications','id,ticket_id,recipient_id,event_id,created_at,read_at','id.desc');
+ const fields='id,ticket_id,recipient_id,event_id,created_at,read_at';
+ const user=currentUserId();
+ try{return await all('ccm_ticket_notifications',fields+',events:ccm_ticket_events(event_type,detail)','created_at.desc,id.desc')}
+ catch(error){
+  if(user!==currentUserId()||!signedIn())throw error;
+  return all('ccm_ticket_notifications',fields,'created_at.desc,id.desc');
+ }
 }
 export async function markNotificationRead(id){
  return restUpdate('ccm_ticket_notifications',id,{read_at:new Date().toISOString()});
