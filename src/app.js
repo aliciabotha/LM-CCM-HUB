@@ -953,6 +953,7 @@ async function planTransport(p){
  if(!managementAllowed())return {actions:[],people:[],manage:false};
  const uid=hubUid();
  if(p.op==='read'){
+  if(currentRole()!=='admin')return {actions:rehearsal.filter(a=>a.user===uid),manage:true,people:[{id:uid,label:'Myself',team:'management',linked:true}]};
   const team=await hubRpc('ccm_team_roster',{p:{op:'read'}});
   if(uid!==hubUid()||!managementAllowed()||!Array.isArray(team?.people))throw Error('Roster unavailable');
   return {actions:rehearsal.filter(a=>a.user===uid),manage:true,people:team.people.filter(r=>!r.archived).map(r=>({...r,linked:!!r.staff}))};
@@ -1031,7 +1032,7 @@ function planForm(op,id){
  let fields='';
  if(editing){
   const due=a?.due>=today?a.due:wkShift(today,7),follow=a?.follow>=today?a.follow:wkShift(today,Math.min(2,Math.round((Date.parse(due)-Date.parse(today))/86400000)));
-  fields='<label>Action<input name="title" maxlength="140" required value="'+esc(a?.title)+'" placeholder="What needs to change?"></label><label>Expected outcome<textarea name="detail" rows="3" maxlength="1600" required placeholder="Describe what success looks like.">'+esc(a?.detail)+'</textarea></label><label>Owner<select name="person" required><option value="">Choose a roster name</option>'+choices(people,a?.person)+'</select></label><small>Practice only. Roster names receive no assignments or invitations.</small><div class="ap-controls"><label>Follow-up<input type="date" name="follow" required min="'+today+'" value="'+follow+'"></label><label>Deadline<input type="date" name="due" required min="'+today+'" value="'+due+'"></label></div>';
+  fields='<label>Action<input name="title" maxlength="140" required value="'+esc(a?.title)+'" placeholder="What needs to change?"></label><label>Expected outcome<textarea name="detail" rows="3" maxlength="1600" required placeholder="Describe what success looks like.">'+esc(a?.detail)+'</textarea></label><label>Owner<select name="person" required><option value="">Choose a roster name</option>'+choices(people,a?.person)+'</select></label><small>'+(currentRole()==='admin'?'Practice only. Roster names receive no assignments or invitations.':'Practice with yourself as owner. The staff roster is restricted to Super Users.')+'</small><div class="ap-controls"><label>Follow-up<input type="date" name="follow" required min="'+today+'" value="'+follow+'"></label><label>Deadline<input type="date" name="due" required min="'+today+'" value="'+due+'"></label></div>';
  }
  if(op==='progress')fields='<label>Progress<select name="status">'+choices(['In progress','Blocked','For review'].map(v=>[v,v]),a.status)+'</select></label>';
  if(op!=='create')fields+='<label>'+(op==='complete'?'Outcome':op==='progress'?'Progress note':'Reason for change')+'<textarea name="note" maxlength="800" rows="3" '+(op==='edit'?'':'required')+'></textarea></label>';
