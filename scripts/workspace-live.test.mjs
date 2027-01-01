@@ -8,18 +8,29 @@ const ticket={id:'t1',ticket_no:10,title:'Real brief',creator_id:'c',creator_nam
 const transport={currentRole:()=>role,currentUserId:()=>uid,signedIn:()=>!!uid,loadTicketMetrics:async()=>records,loadTicketTemplates:async()=>[{id:'tpl',code:'general',department_id:'content',name:'General',enabled:true}],loadDepartments:async()=>[{id:'content',name:'Content',enabled:true}],loadStaffDirectory:async()=>staff,loadMasterCreators:async()=>[{id:'c',display_name:'Name',status:'active'}],loadDepartmentMembers:async()=>members,ticketPeople:async()=>[],ticketDepartmentRoster:async()=>[staff[1]],ticketCommand:async(...args)=>sent.push(args),mcAll:async table=>table==='ccm_ticket_handovers'?delegations:table==='ccm_model_calendar_events'?[{model_name:'Name',event_name:'Event A'}]:table==='ccm_ticket_notes'?[{body:'<unsafe>',author_id:'reviewer'}]:[]};
 for(const name of ['loadInflowwAccounts','loadSlaRules','loadTicketNotifications','loadTicketPortfolio','loadTicketWorkload','loadTicketRecurring'])transport[name]=async()=>[];
 let form={},alert={},submit={};const modal={showModal(){this.open=true},close(){this.open=false},contains:()=>true,querySelector:()=>form};
-const document={querySelector:()=>modal};function FormData(){return Object.entries(inputs)}
-const mod=Function('t','creatorPhoto','document','FormData','createAttachments', 'confirm',src+';return {createLiveTicketing,ticketActions,covering,prepareRoster,drawRoster,planFromSources}')(transport,()=>'',document,FormData,()=>({load:async()=>{},panel:()=>''}),()=>true);
+const document={querySelector:()=>modal,dispatchEvent(){}};function FormData(){return Object.entries(inputs)}
+const mod=Function('t','creatorPhoto','document','FormData','createAttachments', 'confirm','CustomEvent',src+';return {createLiveTicketing,ticketActions,covering,drawRoster}')(transport,()=>'',document,FormData,()=>({load:async()=>{},panel:()=>''}),()=>true,class{});
 const api=mod.createLiveTicketing({toast:()=>{},render:()=>{},canContent:()=>true,canReadHistory:()=>role==='admin'}),s=api.getState();
 await api.boot();assert.equal(s.loaded,true);assert.match(api.overview(),/Event A/);assert.match(api.overview(),/no active owner/);assert.match(api.ticketsPage(),/data-tk-new/);assert.match(api.myTicketsPage(),/data-tk-new/);
 
 
-// A planning record is neither an authenticated user nor a ticket owner.
-const plan=mod.prepareRoster([{id:'p',name:'Planned CCM'},{id:'linked',name:'Existing CCM',user_id:'uid'}],[{department_id:'content',display_name:'<Planner>',source:'profile_header',source_count:2},{department_id:'ppv',display_name:'Calendar tech',source:'calendar',source_count:8},{department_id:'content',display_name:'Existing user',linked_user_id:'uid'}],[{id:'active',display_name:'Creator A',status:'active',ccm_name_id:'p'},{id:'gone',display_name:'Archived creator',status:'active',archived_at:'date',ccm_name_id:'p'}],[{creator_id:'active',ccm:'Different name'}]);
-const html=mod.drawRoster(plan);assert.match(html,/Team roster · 3/);assert.match(html,/No login access/);assert.match(html,/1 active assignment/);assert.match(html,/8 calendar events/);assert.match(html,/&lt;Planner&gt;/);assert.match(html,/Different name/);assert.match(html,/Creator A/);assert.doesNotMatch(html,/Archived creator|Existing user|Existing CCM|<Planner>|data-tk-owner|data-tk-dept-add|data-cm-action/);
-assert.doesNotMatch(mod.drawRoster(plan,true),/Planned CCM/);
 
-const derived=mod.planFromSources([{id:'a',status:'active'},{id:'gone',status:'active',archived_at:'y'}],[{creator_id:'a',content_manager:'Planner'},{creator_id:'gone',content_manager:'Archived only'}],[{creator_id:'a',tech_name:'Neecs'}],[{ppv_tech:'NEECS'},{ppv_tech:'LAV'}]);assert.equal(derived.length,3);assert.equal(derived.find(r=>r.display_name==='Neecs').calendar_events,1);assert.equal(derived.find(r=>r.display_name==='Lav').source,'calendar');
+// Planning is separate from authenticated roles and ticket ownership.
+const plan={version:88,people:[{id:'p',label:'Planned CCM',team:'ccm'},{id:'m',label:'<Planner>',team:'content'},{id:'t',label:'Past technician',team:'ppv',source:'Calendar'},{id:'gone',label:'Old member',team:'content',archived:true}],creators:[{id:'a',name:'Creator A',ccm:'p',content:'m',header:'Different name'}],plans:{},history:[{action:'Initial allocation',subject:'Creator A',became:'Planned CCM',happened:'2027-01-01',reason:'Header'}]};
+let planReads=0,planWrites=[];
+transport.rpc=async(name,{p})=>{assert.equal(name,'ccm_team_roster');if(p.op==='read')planReads++;else planWrites.push(p);return plan};
+assert.match(api.teamPanel(),/Loading team/);await Promise.resolve();await Promise.resolve();
+const html=api.teamPanel();assert.match(html,/Planned CCM/);assert.match(html,/3 names without a linked account/);assert.match(html,/Calendar source/);assert.match(html,/&lt;Planner&gt;/);assert.doesNotMatch(html,/Old member|<Planner>|data-tk-owner|data-tk-dept-add|data-cm-action/);
+api.teamAction('tab','creators');assert.match(api.teamPanel(),/Creator A/);assert.match(api.teamPanel(),/data-team-key="ppv"/);assert.doesNotMatch(api.teamPanel(),/Past technician/);
+api.teamAction('tab','review');assert.match(api.teamPanel(),/Different name/);assert.match(api.teamPanel(),/Use assigned CCM/);
+api.teamAction('tab','archived');assert.match(api.teamPanel(),/Old member/);assert.match(api.teamPanel(),/Restore/);
+api.teamAction('tab','history');assert.match(api.teamPanel(),/Initial allocation/);
+api.teamAction('tab','people');role='ccm';assert.equal(api.teamPanel(),'');api.teamAction('assign','a','ccm');assert.equal(planReads,1);assert.equal(planWrites.length,0);role='admin';
+form={dataset:{},querySelector:q=>q.startsWith('button')?submit:alert};api.teamAction('assign','a','ppv');assert.match(modal.innerHTML,/Past technician/);assert.doesNotMatch(modal.innerHTML,/Old member|Planned CCM/);
+inputs={person:'t',reason:' '};await form.onsubmit({preventDefault(){}});assert.equal(planWrites.length,0);
+inputs={person:'t',reason:'Confirmed team change'};await Promise.all([form.onsubmit({preventDefault(){}}),form.onsubmit({preventDefault(){}})]);assert.equal(planWrites.length,1);assert.deepEqual(planWrites[0],{op:'assign',version:88,creator:'a',team:'ppv',header:'Different name',person:'t',reason:'Confirmed team change'});
+console.log('Permanent roster, account separation, review, history and confirmed allocation passed');
+
 // Daily operations use isolated fixtures only.
 assert.match(api.overview('Quota panel'),/Quota panel/);
 assert.match(api.overview(),/View request history/);
