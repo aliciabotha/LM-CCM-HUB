@@ -966,7 +966,8 @@ try{const h=String(location.hash||"").replace(/^#/,"");if(h){const id=LEGACY_IDS
 scan();render();
 setInterval(async()=>{
  if(!signedIn()||document.hidden||modal.open)return;
- if(['overview','my-day','my-tickets','all-tickets','approvals'].includes(page)){
+ if(['overview','my-day','my-tickets','all-tickets','approvals','notifications','departments','department-setup'].includes(page)){
+  if(document.querySelector('.hub-alert-more[open],.work-person[open]'))return;
   if(!document.activeElement?.closest('input,textarea,select,[contenteditable],.kanban-scroll'))await liveTicketing.updateQueue();
   return;
  }
