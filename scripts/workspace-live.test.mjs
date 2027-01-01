@@ -9,7 +9,7 @@ const transport={currentRole:()=>role,currentUserId:()=>uid,signedIn:()=>!!uid,l
 for(const name of ['loadInflowwAccounts','loadSlaRules','loadTicketNotifications','loadTicketPortfolio','loadTicketWorkload','loadTicketRecurring'])transport[name]=async()=>[];
 let form={},alert={},submit={};const modal={showModal(){this.open=true},close(){this.open=false},contains:()=>true,querySelector:()=>form};
 const document={querySelector:()=>modal};function FormData(){return Object.entries(inputs)}
-const mod=Function('t','creatorPhoto','document','FormData','createAttachments',src+';return {createLiveTicketing,ticketActions,covering}')(transport,()=>'',document,FormData,()=>({load:async()=>{},panel:()=>''}));
+const mod=Function('t','creatorPhoto','document','FormData','createAttachments', 'confirm',src+';return {createLiveTicketing,ticketActions,covering}')(transport,()=>'',document,FormData,()=>({load:async()=>{},panel:()=>''}),()=>true);
 const api=mod.createLiveTicketing({toast:()=>{},render:()=>{},canContent:()=>true,canReadHistory:()=>role==='admin'}),s=api.getState();
 await api.boot();assert.equal(s.loaded,true);assert.match(api.overview(),/Event A/);assert.match(api.overview(),/no active owner/);assert.match(api.ticketsPage(),/data-tk-new/);assert.match(api.myTicketsPage(),/data-tk-new/);
 
@@ -46,6 +46,30 @@ const actions=()=>mod.ticketActions(ticket);
 assert.match(actions(),/Assign owner/);assert.doesNotMatch(actions(),/Acknowledge|Verify and close/);
 await api.openTicket(ticket.id);assert.match(api.detail(),/&lt;unsafe&gt;/);assert.doesNotMatch(api.detail(),/<unsafe>/);
 await api.handleCommand('assign');assert.match(modal.innerHTML,/Worker/);
+
+// Department membership and action checks use in-memory staff only.
+const changes=[];
+transport.departmentMemberInsert=async record=>{changes.push({...record});members.push({...record})};
+transport.departmentMemberUpdate=async(id,user,patch)=>{changes.push({...patch});Object.assign(members.find(m=>m.department_id===id&&m.user_id===user),patch)};
+const teamForm=(d='content',u='worker',r='agent')=>{submit={};alert={};form={dataset:{},elements:{department_id:{value:d},user_id:{value:u},role:{value:r}},querySelector:q=>q.startsWith('button')?submit:alert}};
+const sendTeam=async()=>{const submit=()=>form.onsubmit({preventDefault(){}});await Promise.all([submit(),submit()])};
+assert.match(api.departmentsView(),/Unstaffed/);assert.match(api.departmentsView(),/data-tk-owner="t1"/);
+staff[1].enabled=false;assert.match(api.departmentsView(),/Set up your first department/);assert.doesNotMatch(api.departmentsView(),/data-tk-dept-add/);staff[1].enabled=true;
+teamForm('content','reviewer');api.addDepartmentMemberForm('content');assert.match(modal.innerHTML,/value="agent"/);assert.doesNotMatch(modal.innerHTML,/value="member"|value="reviewer"/);await sendTeam();assert.equal(changes.length,0);
+teamForm();api.addDepartmentMemberForm('content');await sendTeam();assert.deepEqual(changes,[{department_id:'content',user_id:'worker',role:'agent',enabled:true}]);
+assert.match(api.departmentsView(),/1 member/);assert.doesNotMatch(api.departmentsView(),/data-tk-dept-add/);
+teamForm('content','worker','hod');api.addDepartmentMemberForm('content','worker');await sendTeam();assert.deepEqual(changes[1],{role:'hod'});
+ticket.owner_id='worker';await api.toggleMember('content','worker','0');assert.equal(changes.length,2);
+ticket.owner_id=null;await api.toggleMember('content','worker','0');assert.deepEqual(changes[2],{enabled:false});assert.match(api.departmentsView(),/Reinstate/);await api.toggleMember('content','worker','1');assert.deepEqual(changes[3],{enabled:true});
+const dispatch=async(action,payload,id)=>{form={dataset:{},querySelector:q=>q.startsWith('button')?submit:alert};inputs=payload;await api.handleCommand(action,id);assert.equal(typeof form.onsubmit,'function');await sendTeam()};
+await dispatch('assign',{owner_id:'reviewer'},ticket.id);assert.equal(sent.length,0);
+await dispatch('assign',{owner_id:'worker'},ticket.id);assert.deepEqual(sent.pop(),['t1',1,'assign',{owner_id:'worker'}]);
+role='department';uid='worker';assert.match(api.departmentsView(),/data-tk-owner/);assert.doesNotMatch(api.departmentsView(),/data-tk-dept-edit|data-tk-dept-add|Open Staff/);
+members[0].role='agent';assert.doesNotMatch(api.departmentsView(),/data-tk-owner/);assert.match(actions(),/Assign to me/);await dispatch('claim',{});assert.deepEqual(sent.pop(),['t1',1,'assign',{owner_id:'worker'}]);
+role='ccm';uid='reviewer';assert.doesNotMatch(api.departmentsView(),/data-tk-owner|Open Staff|data-tk-dept-add|data-tk-member-toggle/);await api.toggleMember('content','worker','0');assert.equal(changes.length,4);
+const cmSource=readFileSync('src/creator-master.js','utf8');assert.match(cmSource,/select\('role',\[[^\]]*'department'/);assert.match(cmSource,/select\("role",\[[^\]]*"department"/);
+console.log('Department setup, owner eligibility, reassignment controls, self-claim and role checks passed');
+
 role='ccm';uid='other';delegations=[{ticket_id:'t1',to_user_id:uid,starts_at:iso(-15),ends_at:iso(10)}];await api.retry();
 assert.equal(api.myDay().split('Real brief').length,2);assert.match(api.myTicketsPage(),/Real brief/);assert.match(actions(),/Set follow-up/);
 delegations[0].ends_at=iso(-1);assert.doesNotMatch(api.myDay(),/Real brief/);assert.equal(actions().includes('Set follow-up'),false);
