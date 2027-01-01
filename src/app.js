@@ -33,7 +33,7 @@ const toast=msg=>{let t=document.querySelector("#toast");t.textContent=msg;t.sty
 function notify(text,kind){kind??=/SLA|Escalated/.test(text)?"sla":/assigned|Assigned/.test(text)?"assignment":"status";if(db.ops.prefs[kind]===false)return;db.notifications.unshift({text,kind,at:iso(),read:false});persist()}
 function audit(t,text){t.audit.unshift({at:iso(),by:actor,text});}
 function update(t,changes,reason){for(let [k,v] of Object.entries(changes)){if(JSON.stringify(t[k])!==JSON.stringify(v)){audit(t,k+": "+(auditValue(k,t[k]))+" → "+(auditValue(k,v)));t[k]=v}}if(reason)audit(t,reason);persist();if(changes.status||changes.owner)notify(t.id+" · "+(changes.status||"Assigned to "+changes.owner));}
-function scan(){processRecurring();followupReminders();for(let t of openTickets()){let breached=sla(t,db.settings).find(x=>!x.met&&!x.done);let overdue=isOverdue(t);let level=overdue||breached?1:0;if(level){let elapsed=hours(t.due,iso());if(overdue&&elapsed>=24)level=3;else if(overdue&&elapsed>=4)level=2;if(level>t.escalation){t.escalation=level;audit(t,"SLA escalation "+["","Owner / CCM","Department HOD","Senior management"][level]);notify(t.id+" · "+["","SLA breach — owner & CCM","Escalated to HOD","Escalated to management"][level])}}}persist()}
+function scan(){if(signedIn()||!creatorMaster.isDemo())return;processRecurring();followupReminders();for(let t of openTickets()){let breached=sla(t,db.settings).find(x=>!x.met&&!x.done);let overdue=isOverdue(t);let level=overdue||breached?1:0;if(level){let elapsed=hours(t.due,iso());if(overdue&&elapsed>=24)level=3;else if(overdue&&elapsed>=4)level=2;if(level>t.escalation){t.escalation=level;audit(t,"SLA escalation "+["","Owner / CCM","Department HOD","Senior management"][level]);notify(t.id+" · "+["","SLA breach — owner & CCM","Escalated to HOD","Escalated to management"][level])}}}persist()}
 const groups=[["Workspace",["Overview","My Day","My Tickets","All Tickets","Calendar","Model Calendar","Creators","Departments","Approvals","Handovers"]],["Creator operations",["Marketing","Social Intelligence","Historical Data","Infloww Revenue","PPV","Scripts","Content Requests","CCM Scoring","Quotas","Tracking Links","Link Health","Link Dashboard","Needs Attention","Link Import","Trial Reels"]],["Administration",["Live Tickets","Reports","Recurring Requests","Notifications","SLA Settings","Department Setup","Global Search","Settings","Integrations"]]];
 // Central route registry: id = stable internal identifier (never renamed), label = sidebar
 // text, render = view name, roles = live-mode access ("*" = any signed-in staff). The
@@ -947,7 +947,7 @@ setInterval(async()=>{
  }
  const changed=await liveTicketing.refreshNotifications();if(changed&&(page==='notifications'||LIVE_PAGES.includes(page)))render();
 },60000);
-setInterval(()=>{scan();if(!modal.open&&page==="notifications")render()},60000);
+setInterval(()=>{if(signedIn()||!creatorMaster.isDemo())return;scan();if(!modal.open&&page==="notifications")render()},60000);
 
 
 // SS Data is a separate post snapshot. It must never be added to link clicks or sales.
