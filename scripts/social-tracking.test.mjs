@@ -34,3 +34,33 @@ panel.reset();empty=true;panel.panel(id);await tick();assert.ok(root.innerHTML.i
  assert.match(code,/ccm-social-weeks data-creator/);assert.match(readFileSync('src/link-health-live.js','utf8'),/<ccm-social-weeks>/);
  console.log('Weekly social history, labels, detail safety and creator isolation passed');
 }
+
+// Creator 360 integration with isolated session, calendar and revenue fixtures.
+{
+ const source=file=>readFileSync('src/'+file+'.js','utf8').replace(/^import .*$/gm,'').replace(/^export /gm,'');
+ const photos=source('creator-photos'),map=new Map(),handlers=[];
+ const renderPhoto=new Function('headerMap','headerError','headerTime','currentRole',photos.slice(0,photos.indexOf('function validUrl'))+photos.slice(photos.indexOf('function profileBody'),photos.indexOf('function mainProfileHeader'))+';return profileBody')(map,false,0,()=> 'ccm');
+ assert.ok(renderPhoto(id,'Test').includes('data-creator-photo="'+id+'"'));
+ map.set(id,{name:'A <Sample>',handle:'test',subscription_price:10,photo_jpeg:'fixture',ccm:'Assigned'});
+ const header=renderPhoto(id,'Test');assert.match(header,/data-creator-photo=/);assert.match(header,/width:68px/);assert.match(header,/&lt;Sample&gt;/);assert.doesNotMatch(header,/data-header-edit/);
+ const dom={addEventListener(k,f){if(k==='click')handlers.push(f)},querySelector:()=>null};
+ const factory=new Function('document','t','ppvMonthly','queueMicrotask',source('creator-profile-ppv')+';return createCreatorProfilePpv')(dom,{signedIn:()=>true},()=>'<div>Monthly</div>',()=>{});
+ const ui=factory({});ui.setHelpers({kpi:(label,value)=>label+' '+value,table:()=>''});
+ const parts={header,calendar:'Calendar contents',weekly:'Week contents',requests:'Request contents',tickets:'Ticket contents',revenue:'Sales contents',team:'Team contents'};
+ const html=ui.dashboard(id,[],parts);assert.equal((html.match(/data-v360-pane=/g)||[]).length,6);
+ for(const tag of ['data-creator-photo','Calendar contents','Week contents','Request contents','Ticket contents','Sales contents','Team contents','data-cpp-tech-body','data-cpp-scripts-body','ccm-social-weeks','data-cpp-ppv-body'])assert.ok(html.includes(tag),tag);
+ const overview=html.split('data-v360-pane="overview"')[1].split('data-v360-pane="sales"')[0];
+ for(const name of ['Revenue (unlock events)','Purchases','Mass messages','Sends'])assert.ok(overview.includes(name),name);
+ const panes=['overview','scripts'].map(v360Pane=>({dataset:{v360Pane}}));
+ const panel={dataset:{v360:id},querySelectorAll:sel=>sel.includes('pane')?panes:[]};
+ const button={dataset:{v360Tab:'scripts'},closest:()=>panel};
+ ui.state.search='filter';handlers[0]({target:{closest:()=>button}});assert.equal(panes[0].hidden,true);assert.equal(panes[1].hidden,false);
+ assert.match(ui.dashboard(id,[],parts),/data-v360-tab="scripts" aria-pressed="true"/);assert.equal(ui.state.search,'filter');
+ const other=ui.dashboard('22222222-2222-2222-2222-222222222222',[],{header:'Second'});assert.equal(ui.state.search,'');assert.match(other,/data-v360-tab="overview" aria-pressed="true"/);assert.doesNotMatch(other,/data-v360-revenue|data-v360-pane="team"|data-v360-pane="requests"/);
+ const rev=source('revenue-performance');const summary=new Function(rev.slice(0,rev.indexOf('function draw('))+';return profileRevenueSummary')();
+ const accounts=[{id:1,source_name:'Main'},{id:2,source_name:'Other'}];
+ const days=accounts.flatMap(a=>[1,2,3,4].map(n=>({account_id:a.id,day:'2026-12-0'+n,endpoint:'transactions',summary:{sales_basis:'booked_v2',currencies:{USD:{gross:100*n}}}})));
+ const report=()=>summary({accounts,days,from:'2026-12-03',to:'2026-12-05',previous_from:'2026-12-01'},{currency:'USD'});
+ assert.match(report(),/14\.00/);assert.match(report(),/v360-chart/);assert.match(report(),/Main/);assert.match(report(),/Other/);days.pop();assert.doesNotMatch(report(),/v360-chart/);assert.match(report(),/Partial/);
+ console.log('Creator 360 photos, six tabs, PPV, filters, creator isolation and revenue coverage passed');
+}
