@@ -16,7 +16,7 @@ function dateKey(d){return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2
 
 // Calendar names come from V2, whose IDs are not Hub creator IDs.
 const calendarAliases=new Map([['danielle denicola','danielle'],['helena graves','helena'],['holly w','holly'],['joanie jobro','joanie'],['miss fluffy','ms fluffy'],['sue','sue lien'],['vera banks','vera']]);
-function calendarName(name){const key=String(name||'').trim().toLowerCase().replace(/\s+/g,' ').replace(/ main(?: of)?$/,'');return calendarAliases.get(key)||key}
+export function calendarName(name){const key=String(name||'').trim().toLowerCase().replace(/\s+/g,' ').replace(/ main(?: of)?$/,'');return calendarAliases.get(key)||key}
 export function profileCalendar(creator){return creator&&t.signedIn()&&hooks.day?hooks.day(creator):''}
 export function creatorDaySummary(name){
  if(!t.signedIn()||!hooks.summary)return '';
