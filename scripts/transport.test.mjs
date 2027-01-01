@@ -133,28 +133,22 @@ test('T12 legacy anon JWT key is accepted, secret keys rejected',async()=>{
  assert.equal(t.configured(),true);
 });
 
-test('T13 invite acceptance exchanges refresh token for session and loads role',async()=>{
- reset();const t=await importTransport();
- when(()=>json(200,{user:{id:'uid-9'},access_token:jwtWith({sub:'uid-9',role:'authenticated'}),refresh_token:'r2'}));
- when(()=>json(200,[{user_id:'uid-9',role:'ccm',enabled:true,display_name:'N'}]));
- await t.acceptInvite('r1');
- assert.equal(t.signedIn(),true);
- assert.ok(calls[0].url.includes('/auth/v1/token?grant_type=refresh_token'),'first call is refresh-token grant, got '+calls[0].url);
- assert.deepEqual(calls[0].body,{refresh_token:'r1'});
-});
 
-test('T14 password set sends PUT /auth/v1/user with bearer token',async()=>{
- reset();loginDefault();when(()=>json(200,{}));
- const t=await importTransport();await t.login('a@b.c','pw');
- await t.setPassword('newpass123');
- assert.equal(last().method,'PUT');assert.match(last().url,/\/auth\/v1\/user/);
- assert.equal(last().body.password,'newpass123');
- assert.ok(last().headers.Authorization.startsWith('Bearer '));
- // a rejected password change surfaces a short error
- when(()=>json(422,{message:'Password too weak'}));
- await assert.rejects(()=>t.setPassword('weak'),/Password too weak/);
-});
-
+ test('T13 invite verification opens password setup without granting access',async()=>{
+  reset();const t=await importTransport();when(()=>okAuth());await t.acceptInvite('fixture-invite');
+  assert.equal(t.signedIn(),false);assert.match(last().url,/\/auth\/v1\/verify$/);assert.equal(last().method,'POST');
+  assert.deepEqual(last().body,{token_hash:'fixture-invite',type:'invite'});
+  await assert.rejects(()=>t.loadTicketNotifications(),/Sign in/);
+ });
+ test('T14 setup checks staff, PUTs the password and grants access only after success',async()=>{
+  reset();const t=await importTransport();when(()=>okAuth());await t.acceptInvite('fixture-invite');
+  when(()=>staffOk());when(()=>json(422,{message:'Password too weak'}));
+  await assert.rejects(()=>t.setPassword('weak'),/Password was not saved/);assert.equal(t.signedIn(),false);
+  when(()=>staffOk());when(()=>json(200,{}));when(()=>staffOk());await t.setPassword('newpass123');
+  const put=calls.filter(c=>c.method==='PUT').at(-1);assert.match(put.url,/\/auth\/v1\/user$/);
+  assert.equal(put.body.password,'newpass123');assert.ok(put.headers.Authorization.startsWith('Bearer '));
+  assert.equal(t.signedIn(),true);assert.equal(t.currentRole(),'admin');
+ });
 test('T15 staffAdmin posts to functions/v1/staff-invite with bearer and parses error',async()=>{
  reset();loginDefault();
  const t=await importTransport();await t.login('a@b.c','pw');
@@ -168,21 +162,21 @@ test('T15 staffAdmin posts to functions/v1/staff-invite with bearer and parses e
  assert.ok(last().headers.Authorization.startsWith('Bearer '));
 });
 
-test('T16 invite token is read from URL hash and cleared afterwards',async()=>{
- const t=await importTransport();
- // no location in Node: helpers must not throw
- assert.equal(t.inviteRefFromHash(),null);
- t.clearInviteRef();
-});
 
-test('T17 disallowed role after invite acceptance clears session',async()=>{
- reset();when(()=>json(200,{user:{id:'uid-9'},access_token:jwtWith({sub:'uid-9',role:'authenticated'})}));
- when(()=>json(200,[]));
- const t=await importTransport();
- await assert.rejects(()=>t.acceptInvite('r1'),/not on the approved staff list/);
- assert.equal(t.signedIn(),false);
-});
-
+ test('T16 private setup hash is validated and cleared without dropping the current query',async()=>{
+  const t=await importTransport(),code='a'.repeat(40);let path;const loc=globalThis.location,hist=globalThis.history;
+  try{
+   globalThis.location={pathname:'/hub',search:'?test=1',hash:'#staff_setup='+code};globalThis.history={replaceState:(_a,_b,url)=>{path=url}};
+   assert.equal(t.inviteRefFromHash(),code);assert.equal(t.inviteRefFromHash('#staff_setup=invalid'),null);
+   assert.equal(t.inviteRefFromHash(''),null);t.clearInviteRef();assert.equal(path,'/hub?test=1');
+  }finally{if(loc===undefined)delete globalThis.location;else globalThis.location=loc;if(hist===undefined)delete globalThis.history;else globalThis.history=hist}
+ });
+ test('T17 disabled staff cannot set a password and a revoked role cannot open a session',async()=>{
+  reset();when(()=>okAuth());when(()=>json(200,[]));const t=await importTransport();await t.acceptInvite('fixture-invite');
+  await assert.rejects(()=>t.setPassword('fixture-password'),/Staff access is unavailable/);assert.equal(t.signedIn(),false);assert.equal(calls.some(c=>c.method==='PUT'),false);
+  when(()=>staffOk());when(()=>json(200,{}));when(()=>json(200,[]));await assert.rejects(()=>t.setPassword('fixture-password'),/Reload to sign in/);
+  assert.equal(t.signedIn(),false);
+ });
 // --- Phase 3 live ticketing transport tests ---
 test('T18 department role is recognized during sign-in role detection',async()=>{
  reset();when(()=>okAuth());
