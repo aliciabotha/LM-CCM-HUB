@@ -67,6 +67,7 @@ function editProfileHeader(row){
 }
 if(typeof document!=='undefined'){
  document.addEventListener('ccm-signedout',resetHeaders);
+document.addEventListener('ccm-team-updated',resetHeaders);
  document.addEventListener('click',e=>{if(e.target.closest('[data-header-refresh]')){resetHeaders();loadHeaders();return}const b=e.target.closest('[data-header-edit]');if(b&&currentRole()==='admin'&&headerMap.has(b.dataset.headerEdit))editProfileHeader(headerMap.get(b.dataset.headerEdit))});
 }
 
