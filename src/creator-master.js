@@ -16,7 +16,7 @@ const accountStatusLabels={unverified:"Unverified",active:"Active",restricted:"R
 const mappingKey=v=>String(v||"").toLowerCase().replace(/@/g," ").replace(/[^a-z0-9]+/g," ").trim();
 const mappingActionValue=(...parts)=>parts.map(v=>encodeURIComponent(String(v??""))).join("|");
 const parseMappingAction=value=>value.split("|").map(v=>decodeURIComponent(v));
-export function createCreatorMaster({archiveRole=()=>currentRole(),onArchiveChange=()=>{},weekPanel=()=>'',contentPanel=()=>'',ticketPanel=()=>'',teamPanel=()=>'',render:hostRender,head,button,kpi,table,toast,showModal,modal,label,input,area,select,btn}){
+export function createCreatorMaster({archiveRole=()=>currentRole(),onArchiveChange=()=>{},weekPanel=()=>'',contentPanel=()=>'',ticketPanel=()=>'',teamPanel=()=>'',resetTeamPanel=()=>{},render:hostRender,head,button,kpi,table,toast,showModal,modal,label,input,area,select,btn}){
  let booted=false,mode=null,staff=[],creators=[],memberships=[],accounts=[],audit=[],directoryError="",loading=false,refreshing=false;
  let iwAccounts=[],iwAccountsError="";
  let tab="Creators",creatorFilter={q:"",status:"",archive:"active"},mappingFilter={q:"",platform:"",status:"",queue:"suggested"},selected=new Set(),confirmState=null,results=null,expandedCreator=null,histAccountId=null;
@@ -782,7 +782,7 @@ export function createCreatorMaster({archiveRole=()=>currentRole(),onArchiveChan
   if(d.cmAction==="reload"){refreshData();return}
   if(d.cmAction==="back"){expandedCreator=null;histAccountId=null;profilePpv.resetFor(null);render();return}
   if(!signedIn())return;
-  if(d.cmAction==="staffreload"){loadStaffDir();return}
+  if(d.cmAction==="staffreload"){resetTeamPanel();loadStaffDir();loadRoster();return}
   if(d.cmAction==="rosterreload"){loadRoster();return}
   if(d.cmAction==="rosteradd"){rosterAddForm();return}
   if(d.cmAction==="invite"){inviteForm();return}
