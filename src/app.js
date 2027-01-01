@@ -743,37 +743,102 @@ function hubOverview(){
 const managementAllowed=()=>signedIn()&&['admin','management'].includes(currentRole())&&routeAllowed('reports');
 const initialManagement=()=>({days:7,currency:'USD',scope:'all',sort:'sales',search:'',ccm:'',tab:'summary'});
 let mg=initialManagement();
-function clearManagementData(){livePageCache.delete(hubUid()+'|management-overview')}
+function clearManagementData(){healthBatch=null;livePageCache.delete(hubUid()+'|management-overview')}
 function resetManagement(){mg=initialManagement();clearManagementData()}
-document.addEventListener('ccm-signedout',()=>{mg=initialManagement()});
+document.addEventListener( 'ccm-signedout',()=>{healthBatch=null;mg=initialManagement()});
 function managementRange(){
  const end=new Date().toISOString().slice(0,10),week=mondayHub();
  return {start:wkShift(end,-mg.days),end,week,next:wkShift(week,7),prior:wkShift(end,-2*mg.days)};
 }
 function mgAccess(){return {sales:routeAllowed('revenue-performance'),score:routeAllowed('ccm-scoring'),quota:routeAllowed('quotas'),requests:routeAllowed('content-requests'),calendar:routeAllowed('model-calendar')}}
-async function managementRead(range,access,uid){
- if(!managementAllowed()||hubUid()!==uid)throw Error('Scope changed');
- const jobs={ccms:()=>readReportNames(),flags:()=>readHubRows('ccm_profile_headers','creator_id,watch_label','creator_id',{watch_label:'not.is.null'})};
+// Shared, session-scoped reads. Directory access never grants report permissions.
+let healthBatch=null;
+function healthSources(range,access,uid){
+ const key=JSON.stringify([uid,currentRole(),hubState.access?.revision,range,access]);
+ if(healthBatch?.key===key&&Date.now()-healthBatch.start<300000)return healthBatch;
+ const jobs={flags:()=>readHubRows('ccm_profile_headers','creator_id,watch_label','creator_id',{watch_label:'not.is.null'})};
  if(access.sales)jobs.sales=()=>hubRpc('ccm_performance_read',{p_from:range.start,p_to:range.end,p_creator:null});
  if(access.calendar)jobs.complaints=()=>readHubRows('ccm_model_calendar_complaints','id,model_name,model_matched,complaint_at','complaint_at.desc,id',{and:'(complaint_at.gte.'+range.start+'T00:00:00Z,complaint_at.lt.'+range.end+'T00:00:00Z)'});
- const weekly=(p_module,p_week)=>hubRpc('ccm_hub_week',{p_module,p_week,p_data:null});
- if(access.quota){jobs.quota=()=>weekly('quotas',range.week);jobs.next=()=>weekly('quotas',range.next)}
- if(access.score)jobs.score=()=>weekly('ccm-scoring',range.week);
+ if(access.quota)jobs.closedWeek=()=>hubRpc('ccm_hub_week',{p_module:'quotas',p_week:wkShift(range.week,-7),p_data:null});
+ const batch={key,start:Date.now()};healthBatch=batch;
+ batch.ready=readDashboardSources(jobs,range).then(data=>{
+  batch.data=data;
+  if(healthBatch===batch&&uid===hubUid()&&signedIn()&&['creators','workspace-profile'].includes(page))creatorMaster.healthReady();
+  return data;
+ });
+ return batch;
+}
+async function readDashboardSources(jobs,range){
  const output={failed:[],loaded:0};
  await Promise.all(Object.entries(jobs).map(async([key,read])=>{
   try{
    const value=await read();
    if(key==='sales'){
     if(!Array.isArray(value?.days)||!Array.isArray(value.accounts)||value.from!==range.start||value.to!==range.end||value.previous_from!==range.prior)throw Error('Invalid period');
-   }else if(['quota','next','score'].includes(key)){
+   }else if(['quota','next','score','closedWeek'].includes(key)){
     if(!Array.isArray(value?.rows))throw Error('Invalid week');
     if(key!=='score')summarizeWorkWeek(value);
    }else if(!Array.isArray(value))throw Error('Unavailable');
    output[key]=value;
   }catch{output.failed.push(key)}
  }));
- if(!managementAllowed()||hubUid()!==uid)throw Error('Scope changed');
  output.loaded=Date.now();return output;
+}
+async function managementRead(range,access,uid){
+ if(!managementAllowed()||hubUid()!==uid)throw Error('Scope changed');
+ const jobs={ccms:()=>readReportNames()};
+ const weekly=(p_module,p_week)=>hubRpc('ccm_hub_week',{p_module,p_week,p_data:null});
+ if(access.quota){jobs.quota=()=>weekly('quotas',range.week);jobs.next=()=>weekly('quotas',range.next)}
+ if(access.score)jobs.score=()=>weekly('ccm-scoring',range.week);
+ const [base,extra]=await Promise.all([healthSources(range,access,uid).ready,readDashboardSources(jobs,range)]);
+ if(!managementAllowed()||hubUid()!==uid)throw Error('Scope changed');
+ return {...base,...extra,failed:[...base.failed,...extra.failed]};
+}
+const healthLevels={critical:['Critical','red'],attention:['Attention','amber'],healthy:['Healthy','green'],unknown:['Insufficient data','gray']};
+function evaluateHealth({critical,overdue,lateContent,flag,recorded,rev,currency,targets,closed,failed}){
+ const reasons=[],evidence=[],gaps=[];
+ if(critical)reasons.push(critical+' open critical ticket'+(critical===1?'':'s'));
+ if(lateContent)reasons.push(lateContent+' overdue content request'+(lateContent===1?'':'s'));
+ if(overdue>lateContent)reasons.push((overdue-lateContent)+' overdue ticket'+(overdue-lateContent===1?'':'s'));
+ if(flag)reasons.push('Profile flag · '+flag);
+ if(recorded)reasons.push(recorded+' complaint'+(recorded===1?'':'s')+' recorded');
+ const comparable=rev?.now.full&&rev?.before.full&&Number.isFinite(rev.change.percent);
+ if(comparable){
+  const text=currency+' sales '+rev.change.text;
+  (rev.change.percent<=-10?reasons:evidence).push(text);
+ }else if(rev&&(!rev.now.full||!rev.before.full))gaps.push('Incomplete sales comparison');
+ else if(rev&&rev.now.full&&rev.now.gross>0&&rev.before.gross===0)evidence.push('New sales in '+currency);
+ const known=closed?targets.filter(q=>Number(q.observed)>0):[];
+ const missed=known.filter(q=>Number(q.observed)<Number(q.target)).length;
+ if(missed)reasons.push(missed+' social target'+(missed===1?'':'s')+' below goal last week');
+ if(known.length<targets.length)gaps.push('Last week’s results incomplete');
+ else if(known.length&&!missed)evidence.push('All '+known.length+' social target'+(known.length===1?'':'s')+' met last week');
+ if(failed)gaps.push('Some sources unavailable');
+ if(!evidence.length&&!reasons.length&&!gaps.length)gaps.push('No comparable sales or verified weekly targets in your view');
+ const level=critical?'critical':reasons.length?'attention':gaps.length||!evidence.length?'unknown':'healthy';
+ return {level,reasons,detail:[...reasons,...evidence,...gaps].join(' · ')};
+}
+function healthPill(result){
+ const [label,color]=healthLevels[result.level];
+ return '<span class="badge '+color+' ch-pill" data-health="'+result.level+'" title="'+esc(result.detail)+'">'+label+'</span>';
+}
+function healthGuide(){return '<details class="ch-guide"><summary>How health is assessed</summary><p>Critical means an open critical ticket. Attention means overdue work, a profile flag, a recorded complaint, a sales decline of at least 10% or a missed social target. Complaints are events, regardless of resolution.</p><p>Healthy requires a sales comparison or verified delivery with no warnings or known gaps. Missing or zero post observations are unconfirmed. Only your accessible records are considered.</p></details>'}
+function directoryHealth(){
+ const state=liveTicketing.getState(),access=mgAccess(),range=managementRange();
+ const batch=healthSources(range,access,hubUid());
+ const options=Object.entries(healthLevels).map(([id,[label]])=>[id,label]);
+ const stats=batch.data&&state.loaded&&!state.error?managementStats(batch.data,range,access):null;
+ const byId=new Map((stats?.rows||[]).map(row=>[row.id,row.health]));
+ const get=c=>c.status!=='active'||c.archived_at?null:byId.get(c.id)||{level:'unknown',detail:'Health data unavailable for this creator'};
+ const pending=!state.error&&(!state.loaded||!batch.data);
+ const badge=c=>c.status!=='active'||c.archived_at?'':pending?'<small role="status">Checking…</small>':healthPill(get(c));
+ const profile=c=>{
+  const status=get(c);if(!status)return '';
+  if(pending)return '<div class="ch-profile" role="status">Checking creator health…</div>';
+  const period=(access.sales||access.calendar?'Last '+mg.days+' complete UTC days · ':'')+'Current tickets'+(access.quota?' · Last week’s social targets':'');
+  return '<section class="ch-profile" aria-label="Creator health"><div class="ch-line"><strong>Creator health</strong>'+badge(c)+'<span>'+esc(status.detail)+'</span></div><div class="ch-foot"><small>'+esc(period)+'</small>'+healthGuide()+'</div></section>';
+ };
+ return {options,badge,profile,level:c=>pending?'':get(c)?.level, pending};
 }
 function managementStats(data,range,access){
  const state=liveTicketing.getState(),active=state.creators.filter(c=>!c.archived_at&&c.status==='active'),ids=new Set(active.map(c=>c.id));
@@ -798,13 +863,18 @@ function managementStats(data,range,access){
  const mean=rows=>rows.length?(rows.reduce((sum,r)=>sum+Number(r.score),0)/rows.length).toFixed(1):null;
  const quotaOwner=new Map((data.quota?.accounts||[]).map(a=>[a.id,a.creator_id])),postCounts=new Map();
  for(const v of data.quota?.counts||[]){const id=quotaOwner.get(v.account);if(ids.has(id)&&Number(v.n)>0)postCounts.set(id,(postCounts.get(id)||0)+Number(v.n))}
+ const closedWeek=data.closedWeek,owners=new Map((closedWeek?.accounts||[]).map(a=>[a.id,a.creator_id]));
+ const through=String(closedWeek?.through||'').slice(0,10),closed=/^\d{4}-\d{2}-\d{2}$/.test(through)&&through>=wkShift(range.week,-1);
  const rows=active.map(c=>{
   const mapped=accounts.filter(a=>a.creator_id===c.id),rev=totals(mapped.map(a=>a.id));
   const work=open.filter(t=>t.creator_id===c.id),overdue=work.filter(late).length,critical=work.filter(t=>t.priority==='Critical').length;
   const recorded=complaints.get(c.id)||0,flag=flagged.get(c.id),drop=rev?.change.percent<=-10;
-  const reasons=[flag,critical&&critical+' critical',overdue&&overdue+' overdue',recorded&&recorded+' complaints',drop&&'Sales down 10% or more'].filter(Boolean);
+  const targets=(closedWeek?.rows||[]).filter(q=>q.creator_id===c.id&&owners.get(q.account_id)===c.id&&Number(q.target)>0);
+  const lateContent=work.filter(t=>contentIds.has(t.template_id)&&late(t)).length;
+  const health=evaluateHealth({critical,overdue,lateContent,flag,recorded,rev,currency,targets,closed,failed:data.failed.some(k=>['flags','sales','closedWeek','complaints'].includes(k))});
+  const reasons=health.reasons;
   const quotas=quotaRows.filter(q=>q.creator_id===c.id),tracked=quotas.filter(q=>Number(q.observed)>0);
-  return {id:c.id,name:c.display_name,ccm:names.get(c.ccm_name_id)||(c.ccm_name_id?'Name unavailable':'Unassigned'),ccmId:c.ccm_name_id||'none',mapped:mapped.length,rev,posts:postCounts.get(c.id),open:work.length,overdue,critical,recorded,flag,drop,reasons,score:mean(scoreRows.filter(s=>s.creator_id===c.id)),targets:quotas.length,tracked:tracked.length,met:tracked.filter(q=>Number(q.observed)>=Number(q.target)).length};
+  return {id:c.id,name:c.display_name,ccm:names.get(c.ccm_name_id)||(c.ccm_name_id?'Name unavailable':'Unassigned'),ccmId:c.ccm_name_id||'none',mapped:mapped.length,rev,posts:postCounts.get(c.id),open:work.length,overdue,critical,recorded,flag,drop,reasons,health,score:mean(scoreRows.filter(s=>s.creator_id===c.id)),targets:quotas.length,tracked:tracked.length,met:tracked.filter(q=>Number(q.observed)>=Number(q.target)).length};
  });
  const teams=new Map();for(const r of rows){if(!teams.has(r.ccmId))teams.set(r.ccmId,{name:r.ccm,id:r.ccmId,count:0,open:0,late:0,review:0});const g=teams.get(r.ccmId);g.count++;g.open+=r.open;g.late+=r.overdue;g.review+=Number(r.reasons.length>0)}
  const trend=total?Array.from({length:mg.days},(_,i)=>{const day=wkShift(range.start,i);return {day,...reportAggregate(sales,allIds,currency,day,wkShift(day,1))}}):[];
@@ -827,24 +897,28 @@ function mgSales(s,range){
  return '<section class="panel mg-sales">'+mgHeading('Infloww gross sales',select+mgLink('revenue-performance','Revenue details'))+'<div class="mg-gross"><strong>'+mgAmount(now,currency)+'</strong>'+mgCompare(total?.change)+'</div><small>Previous '+mg.days+' days · '+mgAmount(total?.before,currency)+' · '+(now?now.tx+' / '+now.expected+' account-days synced':'No mapped account data')+'</small>'+chart+'<div class="mg-mix">'+[['Messages','messages'],['Tips','tips'],['Subscriptions','subscriptions']].map(([label,key])=>'<div><small>'+label+'</small><b>'+mgAmount(now,currency,key)+'</b></div>').join('')+'</div></section>';
 }
 function mgCreatorTable(s,access,data){
- const rows=s.rows.filter(r=>(!mg.ccm||mg.ccm===r.ccmId)&&(mg.scope==='all'||mg.scope==='attention'&&r.reasons.length||mg.scope==='drop'&&r.drop||mg.scope==='late'&&r.overdue||mg.scope==='complaints'&&r.recorded||mg.scope==='flags'&&r.flag));
+ const rows=s.rows.filter(r=>(!mg.ccm||mg.ccm===r.ccmId)&&(mg.scope==='all'||mg.scope==='health-'+r.health.level||mg.scope==='attention'&&r.reasons.length||mg.scope==='drop'&&r.drop||mg.scope==='late'&&r.overdue||mg.scope==='complaints'&&r.recorded||mg.scope==='flags'&&r.flag));
  const sales=r=>r.rev?.now.tx?r.rev.now.gross:-Infinity;
  rows.sort((a,b)=>(mg.sort==='name'?0:mg.sort==='change'?(a.rev?.change.percent??Infinity)-(b.rev?.change.percent??Infinity):mg.sort==='open'?b.open-a.open:mg.sort==='complaints'?b.recorded-a.recorded:sales(b)-sales(a))||a.name.localeCompare(b.name));
  const select=(key,label,items)=>'<select data-mg-select="'+key+'" aria-label="'+label+'">'+items.map(([k,l])=>'<option value="'+esc(k)+'" '+(mg[key]===k?'selected':'')+'>'+esc(l)+'</option>').join('')+'</select>';
- const filters=[['all','All creators'],['attention','Needs attention'],['flags','Profile flags'],['late','Overdue tickets']],sorts=[['name','Creator A–Z'],['open','Most open tickets']];
+ const filters=[['all','All creators'],['attention','All alerts'],...Object.entries(healthLevels).map(([id,[label]])=>['health-'+id,label]),['flags','Profile flags'],['late','Overdue tickets']],sorts=[['name','Creator A–Z'],['open','Most open tickets']];
  if(access.sales){filters.push(['drop','Sales down ≥10%']);sorts.unshift(['sales','Highest sales'],['change','Largest declines'])}
  if(data.complaints){filters.push(['complaints','With complaints']);sorts.push(['complaints','Most complaints'])}
- const controls='<div class="mg-filters"><input type="search" aria-label="Search creators and CCMs" placeholder="Search creator or CCM" data-mg-find value="'+esc(mg.search)+'">'+select('ccm','Filter by CCM',[['','All CCMs'],...s.teams.map(g=>[g.id,g.name])])+select('scope','Filter creator activity',filters)+select('sort','Sort creators',sorts)+btn('Reset','data-mg-reset','small')+'</div>';
- const th=['Creator','CCM',...(access.sales?['Gross sales','Change']:[]),'Open',...(access.calendar?['Complaints']:[]),...(access.quota?['Posts','Targets met']:[]),...(access.score?['Score / 10']:[]),'Review'];
+ const chips='<div class="ch-counts" role="group" aria-label="Filter by creator health">'+Object.entries(healthLevels).map(([key,[label]])=>{
+  const scope='health-'+key,n=s.rows.filter(r=>(!mg.ccm||mg.ccm===r.ccmId)&&r.health.level===key).length;
+  return '<button type="button" data-mg-health="'+scope+'" aria-pressed="'+(mg.scope===scope)+'"><i aria-hidden="true" data-health="'+key+'"></i>'+label+' <b>'+n+'</b></button>';
+ }).join('')+'</div>';
+ const controls=chips+'<div class="mg-filters"><input type="search" aria-label="Search creators and CCMs" placeholder="Search creator or CCM" data-mg-find value="'+esc(mg.search)+'">'+select('ccm','Filter by CCM',[['','All CCMs'],...s.teams.map(g=>[g.id,g.name])])+select('scope','Filter creator activity',filters)+select('sort','Sort creators',sorts)+btn('Reset','data-mg-reset','small')+'</div>';
+ const th=['Creator','Health','CCM',...(access.sales?['Gross sales','Change']:[]),'Open',...(access.calendar?['Complaints']:[]),...(access.quota?['Posts','Targets met']:[]),...(access.score?['Score / 10']:[]),'Review'];
  let visible=0;
  const body=rows.map(r=>{
   const key=(r.name+' '+r.ccm).toLowerCase(),hit=key.includes(mg.search.trim().toLowerCase());if(hit)visible++;
   const title=btn(esc(r.name),'data-tk-creator="'+esc(r.id)+'"','ticket-title');
   const mark=r.reasons.length?r.reasons.map(v=>'<div class="mg-reason">'+esc(v)+'</div>').join(''):'—';
-  const values=[title,esc(r.ccm),...(access.sales?[mgAmount(r.rev?.now,s.currency),mgCompare(r.rev?.change)]:[]),String(r.open),...(access.calendar?[data.complaints?String(r.recorded):'—']:[]),...(access.quota?[r.posts?.toLocaleString()||'—',r.tracked?r.met+' / '+r.tracked+(r.tracked<r.targets?' tracked':''):'—']:[]),...(access.score?[r.score??'—']:[]),mark];
+  const values=[title,healthPill(r.health),esc(r.ccm),...(access.sales?[mgAmount(r.rev?.now,s.currency),mgCompare(r.rev?.change)]:[]),String(r.open),...(access.calendar?[data.complaints?String(r.recorded):'—']:[]),...(access.quota?[r.posts?.toLocaleString()||'—',r.tracked?r.met+' / '+r.tracked+(r.tracked<r.targets?' tracked':''):'—']:[]),...(access.score?[r.score??'—']:[]),mark];
   return '<tr data-mg-row="'+esc(key)+'" '+(hit?'':'hidden')+'><td>'+values.join('</td><td>')+'</td></tr>';
  }).join('');
- return '<section class="panel mg-creators" id="mg-creators">'+mgHeading('Creator performance','<span class="muted" data-mg-count aria-live="polite">'+visible+' of '+s.rows.length+'</span>')+controls+'<div class="tablewrap"><table><thead><tr>'+th.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+body+'</tbody></table></div><p data-mg-empty '+(visible?'hidden':'')+'>No creators match these filters.</p><small>Open a name to view the creator profile. Sales and complaints use the selected period. Open work is current. Scores, verified posts and targets use this week. A dash means no result is available.</small></section>';
+ return '<section class="panel mg-creators" id="mg-creators">'+mgHeading('Creator performance','<span class="muted" data-mg-count aria-live="polite">'+visible+' of '+s.rows.length+'</span>')+controls+'<div class="tablewrap"><table><thead><tr>'+th.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+body+'</tbody></table></div><p data-mg-empty '+(visible?'hidden':'')+'>No creators match these filters.</p><small>Open a name to view the creator profile. Sales and complaints use the selected period. Open work is current. Scores, verified posts and targets use this week. A dash means no result is available. Health uses the last completed week for social targets.</small>'+healthGuide()+'</section>';
 }
 function mgWork(s){
  const list=(label,n,detail,act)=>'<div class="mg-stat"><span>'+esc(label)+'<small>'+esc(detail)+'</small></span>'+btn(String(n),'data-page="'+act+'" aria-label="'+esc(label)+' · '+n+'"','mg-number')+'</div>';
@@ -855,7 +929,7 @@ function mgWork(s){
 
 function managementPaint(data,range,access){
  const s=managementStats(data,range,access),stats=data.quota?summarizeWorkWeek(data.quota):null,next=data.next?summarizeWorkWeek(data.next):null;
- const modules={ccms:'CCM names',flags:'Profile flags',quota:'This week’s quotas',next:'Next week’s quotas',sales:'Revenue',complaints:'Calendar complaints',score:'Weekly scores'};
+ const modules={closedWeek:'Previous week’s social targets',ccms:'CCM names',flags:'Profile flags',quota:'This week’s quotas',next:'Next week’s quotas',sales:'Revenue',complaints:'Calendar complaints',score:'Weekly scores'};
  const warning=data.failed.length?'<div role="alert" class="note warning">Unavailable · '+data.failed.map(k=>modules[k]).join(' · ')+' '+btn('Retry','data-mg-refresh','small')+'</div>':'';
  const metric=(label,n,detail,id)=>'<button class="mg-card" '+(id==='attention'?'data-mg-focus="attention"':'data-page="'+id+'"')+'><span>'+esc(label)+'</span><b>'+esc(n)+'</b><small>'+esc(detail)+'</small></button>';
  const flagged=s.rows.filter(r=>r.reasons.length),flags=s.rows.filter(r=>r.flag),affected=s.rows.filter(r=>r.recorded).length;
@@ -895,8 +969,9 @@ document.addEventListener('change',e=>{
  if(!['ccm','scope','sort','currency'].includes(key))return;mg[key]=e.target.value;if(key==='currency')render();else mgFocus();
 });
 document.addEventListener('click',e=>{
- const b=e.target.closest?.('[data-mg-tab],[data-mg-team],[data-mg-focus],[data-mg-reset],[data-mg-refresh]');if(!b||!onManagement())return;
+ const b=e.target.closest?.('[data-mg-tab],[data-mg-health],[data-mg-team],[data-mg-focus],[data-mg-reset],[data-mg-refresh]');if(!b||!onManagement())return;
  const d=b.dataset;
+ if(d.mgHealth){mg.scope=mg.scope===d.mgHealth?'all':d.mgHealth;mgFocus();return}
  if(d.mgRefresh!==undefined){clearManagementData();livePageCache.delete(hubUid()+'|overview');liveTicketing.retry();return}
  if(d.mgTab){if(['summary','board'].includes(d.mgTab)){mg.tab=d.mgTab;render()}return}
  Object.assign(mg,{scope:d.mgFocus||'all',ccm:d.mgTeam||'',search:'',sort:'sales'});mgFocus();
@@ -1006,7 +1081,7 @@ document.addEventListener("change",e=>{let d=e.target.dataset;if(d.notifyPref){d
 const historical=createHistorical({render,head,button:btn,kpi,table,getPage:()=>page,getActor:()=>actor,toast});
 document.addEventListener("ccm-signedout",()=>{bootPage=true;explicitPage=false;liveCreatorProfile=null;page='overview';
  try{localStorage.setItem('ccm-page','overview');history.replaceState({route:'overview'},'','#overview')}catch{}
- if(modal.open)modal.close();historical.setSignedOut();liveTicketing.attachments().cleanup();liveTicketing.reset();linkHealthLive.reset();collectionLive.reset();inflowwLive.reset();socialLive.reset();revenueLive.reset();modelCalendarLive.reset();ppvLive.reset();ppvScripts.reset();render()});const creatorMaster=createCreatorMaster({rosterActive:id=>liveTicketing.rosterActive(id),teamPanel:()=>liveTicketing.teamPanel(true),resetTeamPanel:()=>liveTicketing.clearTeamPanel(),archiveRole:()=>hubState.access?.role||currentRole(),onArchiveChange:()=>{hubState.serial++;hubState.weekly=null;pendingProfileWeeks.clear();livePageCache.clear();liveCreatorProfile=null},weekPanel:wkProfile,ticketPanel:id=>liveTicketing.profileTickets(id),contentPanel:id=>signedIn()&&hubLevel('content-requests')>0?combinedContent(id):'',render,head,button:btn,kpi,table,toast,showModal,label,input,area,select,btn,modal});liveTicketing.setProfilePpv(creatorMaster.profilePpv);
+ if(modal.open)modal.close();historical.setSignedOut();liveTicketing.attachments().cleanup();liveTicketing.reset();linkHealthLive.reset();collectionLive.reset();inflowwLive.reset();socialLive.reset();revenueLive.reset();modelCalendarLive.reset();ppvLive.reset();ppvScripts.reset();render()});const creatorMaster=createCreatorMaster({directoryHealth,refreshHealth:()=>{clearManagementData();liveTicketing.retry()},rosterActive:id=>liveTicketing.rosterActive(id),teamPanel:()=>liveTicketing.teamPanel(true),resetTeamPanel:()=>liveTicketing.clearTeamPanel(),archiveRole:()=>hubState.access?.role||currentRole(),onArchiveChange:()=>{healthBatch=null;liveTicketing.retry();hubState.serial++;hubState.weekly=null;pendingProfileWeeks.clear();livePageCache.clear();liveCreatorProfile=null},weekPanel:wkProfile,ticketPanel:id=>liveTicketing.profileTickets(id),contentPanel:id=>signedIn()&&hubLevel('content-requests')>0?combinedContent(id):'',render,head,button:btn,kpi,table,toast,showModal,label,input,area,select,btn,modal});liveTicketing.setProfilePpv(creatorMaster.profilePpv);
 const socialIntelligence=createSocialIntelligence({getDb:()=>db,getActor:()=>actor,getPage:()=>page,persist,render,head,btn,kpi,table,select,label,input,area,showModal,toast,modal,download,newForm,notify,ccms,owners});
 const linkHealth=createLinkHealth({getDb:()=>db,getActor:()=>actor,getPage:()=>page,persist,render,head,btn,kpi,table,select,label,input,area,showModal,toast,modal,download,newForm,actorOptions,ccms});
 document.addEventListener("click",e=>{let x=e.target.closest("[data-si-creator]");if(x){socialIntelligence.showCreator(x.dataset.siCreator);go("Social Intelligence")}});
