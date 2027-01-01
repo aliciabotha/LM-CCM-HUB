@@ -377,6 +377,8 @@ test('Creator actions: planned names, follow-up validation, progress, closure, s
  const signOut=async()=>{if(transport.signedIn()){await transport.logout();fire('ccm-signedout',{});await flush()}};
  const login=async role=>{await signOut();staffRows=[{user_id:'uid-1',role,enabled:true,display_name:'Test'}];await transport.login('a@b.c','pw');clickNav('overview');await flush(450)};
  globalThis.fetch=async(url,opts={})=>{
+  if(url.includes('/rpc/ccm_hub_access')&&staffRows[0].role==='management')return json(200,{base:'management',levels:{reports:1},revision:120});
+  if(url.includes('/rpc/ccm_team_roster')&&staffRows[0].role==='management')writes++;
   if(url.includes('/ccm_creators?'))return json(200,[c]);
   if(url.includes('/ccm_ticket_metrics?'))return json(200,[{id:'demo-alert',creator_id:c.id,title:'Attention needed',priority:'Critical',status:'New'}]);
   if(url.includes('/rpc/ccm_creator_actions')||url.includes('/rpc/ccm_ticket_create'))writes++;
@@ -402,6 +404,8 @@ test('Creator actions: planned names, follow-up validation, progress, closure, s
   open('complete',id);await submit({note:'Reviewed and checked'});assert.ok(html().includes('Reviewed and checked')&&html().includes('History (3)'));
   assert.equal(writes,0,'no live requests from rehearsal');
   await login('ccm');clickNav('my-day');await flush();assert.ok(!html().includes('Reviewed and checked')&&!html().includes('data-plan-op="create"'));
+  await login('management');clickOverviewTab('plans');await flush();open('create',c.id);
+  assert.ok(modalEl.innerHTML.includes('Myself')&&!modalEl.innerHTML.includes('Planned name'),'managers practise without the admin roster');assert.equal(writes,0);
   await login('admin');clickOverviewTab('plans');await flush();assert.ok(!html().includes('Review &lt;schedule&gt;'));
  }finally{modalEl.querySelector=sel;globalThis.FormData=fd;globalThis.fetch=prev;await signOut()}
 });
