@@ -313,7 +313,7 @@ test('Management dashboard respects active scope, periods, permissions and parti
  };
  try{
   await signIn('admin');const h=html().replaceAll('\u00a0',' ');
-  for(const expected of ['Management dashboard','USD 140.00','USD 280.00','↓ -50.0%','8.0 / 10','Awaiting observations','1 active creator · 1 excluded','Alex &amp; Team','Review &lt;flag&gt;','data-tk-creator="live1"','Fixture priority','<td>17</td>','data-mg-select="currency"','CCM portfolios','Department performance'])assert.ok(h.includes(expected),'missing '+expected);
+  for(const expected of ['Management dashboard','data-health="critical"','1 overdue content request','USD 140.00','USD 280.00','↓ -50.0%','8.0 / 10','Awaiting observations','1 active creator · 1 excluded','Alex &amp; Team','Review &lt;flag&gt;','data-tk-creator="live1"','Fixture priority','<td>17</td>','data-mg-select="currency"','CCM portfolios','Department performance'])assert.ok(h.includes(expected),'missing '+expected);
   assert.ok(!h.includes('Unlisted past model')&&!h.includes('Review <flag>'),'archived or unescaped record');
   missing=true;clickNav('overview');await flush(340);assert.ok(html().includes('Incomplete comparison')&&!html().includes('↓ -50.0%'),'no growth for partial intervals');
   const before=[revenueReads,scoreReads];await signIn('management');assert.ok(html().includes('Management dashboard'));assert.ok(!html().includes('Infloww gross sales')&&!html().includes('Weekly score')&&!html().includes('Fixture priority'),'manager sees only granted sections');assert.deepEqual([revenueReads,scoreReads],before);
@@ -326,6 +326,49 @@ test('Management dashboard respects active scope, periods, permissions and parti
  }finally{globalThis.fetch=original}
 });
 
+
+test('Creator health distinguishes verified outcomes from missing data, filters by status and respects grants',async()=>{
+ const original=globalThis.fetch;
+ const ids=['hit','miss','none','drop','partial','complaint','future','old','other','alert'];
+ const people=ids.map(id=>({id,display_name:'Sample '+id,status:'active',archived_at:id==='old'?'2026-01-01':null}));
+ let sales=0,weekly=0;
+ const dt=(day,n)=>new Date(Date.parse(day)+n*86400000).toISOString().slice(0,10);
+ const week=dt(new Date().toISOString().slice(0,10),-((new Date().getUTCDay()+6)%7));
+ globalThis.fetch=async(url,opts={})=>{
+  if(url.includes('/ccm_creators?'))return json(200,people);
+  if(url.includes('/ccm_ticket_metrics?'))return json(200,[{id:'crit',creator_id:'alert',priority:'Critical',status:'New',title:'New urgent job'},{id:'past',creator_id:'hit',priority:'Critical',status:'Completed'}]);
+  if(url.includes('/ccm_model_calendar_complaints?'))return json(200,[{model_name:'Sample complaint',model_matched:true},{model_name:'Sample hit',model_matched:false}]);
+  if(url.includes('/rpc/ccm_hub_week')){
+   weekly++;const {p_week,p_module}=JSON.parse(opts.body);
+   const seen=p_module==='quotas'?(p_week===dt(week,-7)?{hit:5,miss:2,none:0,other:4}:{future:1}):{};
+   return json(200,{creators:people,accounts:ids.map(id=>({id,creator_id:id})),rows:Object.entries(seen).map(([id,observed])=>({account_id:id==='other'?'hit':id,creator_id:id,target:5,observed})),through:dt(week,-1),counts:[]});
+  }
+  if(url.includes('/rpc/ccm_performance_read')){
+   sales++;const {p_from:from,p_to:to}=JSON.parse(opts.body),days=[],accounts=['drop','partial'].map(id=>({id,creator_id:id}));
+   for(let i=-7;i<7;i++)for(const a of accounts){if(a.id==='partial'&&i===0)continue;days.push({account_id:a.id,day:dt(from,i),endpoint:'transactions',summary:{sales_basis:'booked_v2',currencies:{USD:{gross:i<0?1000:900}}}})}
+   return json(200,{accounts,days,from,to,previous_from:dt(from,-7)});
+  }
+  return original(url,opts);
+ };
+ const login=async role=>{staffRows=[{user_id:'uid-1',role,enabled:true,display_name:'Test'}];await transport.login('a@b.c','pw');clickNav('overview');await flush(440)};
+ const logout=async()=>{await transport.logout();fire('ccm-signedout',{});await flush()};
+ try{
+  await login('admin');const h=html();
+  for(const [id,expected] of Object.entries({hit:'healthy',miss:'attention',none:'unknown',drop:'attention',partial:'unknown',complaint:'attention',future:'unknown',other:'unknown',alert:'critical'})){
+   const row=h.split('<tr data-mg-row="sample '+id+' ')[1]?.split('</tr>')[0]||'';
+   assert.ok(row.includes('data-health="'+expected+'"'),id+' expected '+expected+' '+row.slice(0,160));
+  }
+  assert.ok(!h.includes('data-mg-row="sample old '));
+  fire('click',{target:{closest:s=>String(s).includes('[data-mg-health]')?{dataset:{mgHealth:'health-critical'}}:null}});await flush();
+  assert.ok(html().includes('data-mg-row="sample alert ')&&!html().includes('data-mg-row="sample drop '));
+  const before=[sales,weekly];clickNav('creators');await flush(600);
+  assert.ok(html().includes('data-cm-cfilter="health"')&&html().includes('data-health="critical"'),'directory grid shows health');
+  assert.deepEqual([sales,weekly],before,'uses shared batch');
+  await logout();await login('ccm');clickNav('creators');await flush(500);
+  assert.deepEqual([sales,weekly],before,'CCM without grants does not request sales or quotas');
+  assert.ok(!html().includes('data-health="healthy"')&&!html().includes('USD sales'),'no prior session details');
+ }finally{globalThis.fetch=original;await logout()}
+});
 let pass=0,fail=0;
 for(const r of results){
  try{await r.run();pass++;console.log('PASS '+r.name)}
