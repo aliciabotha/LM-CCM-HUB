@@ -60,6 +60,8 @@ let statusBody={providers:[{provider:'hikerapi',credential_status:'missing'},{pr
 const PROVIDER_ROWS=[{provider:'hikerapi',enabled:false,worker_ready:false,version:1,daily_units:0,monthly_units:0,unit_cost_microusd:0,daily_cost_microusd:0,monthly_cost_microusd:0,updated_at:null},{provider:'scrapecreators',enabled:false,worker_ready:false,version:1,daily_units:0,monthly_units:0,unit_cost_microusd:0,daily_cost_microusd:0,monthly_cost_microusd:0,updated_at:null}];
 globalThis.fetch=async(url)=>{
  if(url.includes('/auth/v1/token?grant_type=password'))return json(200,{access_token:'h.'+Buffer.from(JSON.stringify({sub:'uid-1',role:'authenticated'})).toString('base64url')+'.s',refresh_token:'r',user:{id:'uid-1'}});
+ if(url.includes('/rest/v1/ccm_departments?'))return json(200,[{id:'content',name:'Content team',enabled:true}]);
+ if(url.includes('/rest/v1/ccm_staff?select=user_id'))return json(200,staffRows);
  if(url.includes('/rest/v1/rpc/ccm_hub_access')){
   const base=staffRows[0].role;
   const levels=base==='management'?{'integration-centre':1,'infloww-revenue':1}:base==='ccm'?{'infloww-revenue':1}:{};
@@ -115,6 +117,13 @@ test('Daily workspace shows real empty states, weekly planning and no demo ticke
  clickNav('my-day');assert.ok(html().includes('No open tickets in this view'),'empty personal queue');
  clickNav('my-tickets');assert.ok(html().includes('No tickets involve you yet'),'personal tickets stay separate');
  clickNav('all-tickets');assert.ok(html().includes('No tickets are visible yet'),'no sample tickets');
+});
+
+test('Admin can reach staffing from the empty department queue',async()=>{
+ clickNav('departments');await flush();
+ assert.match(html(),/Set up your first department/);assert.match(html(),/data-cm-tab="Staff"/);
+ assert.match(html(),/Content team/);assert.match(html(),/data-dept-scope/);
+ clickNav('department-setup');await flush();assert.match(html(),/Staffed departments/);
 });
 
 test('T-R04 Collection Targets route renders the targets module',async()=>{
@@ -249,6 +258,16 @@ test('T-R13 Infloww Revenue renders under Creator Operations for admin, manageme
  assert.ok(!html().includes('data-page="infloww-revenue"'),'signed-out users never see the item');
 });
 
+test('Department and CCM staff see queues without staff management',async()=>{
+ for(const role of ['department','ccm']){
+  if(transport.signedIn()){await transport.logout();fire('ccm-signedout',{});await flush()}
+  staffRows=[{user_id:'uid-1',role,enabled:true,display_name:'Test user'}];
+  await transport.login('a@b.c','pw');clickNav('overview');await flush();clickNav('departments');await flush();
+  assert.match(html(),/Content team/);assert.match(html(),/data-dept-search-input/);
+  assert.doesNotMatch(html(),/Open Staff|data-tk-dept-add|data-tk-member-toggle|data-tk-dept-edit|data-tk-owner/);
+ }
+ await transport.logout();fire('ccm-signedout',{});
+});
 let pass=0,fail=0;
 for(const r of results){
  try{await r.run();pass++;console.log('PASS '+r.name)}
