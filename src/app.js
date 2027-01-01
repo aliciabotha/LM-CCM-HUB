@@ -532,12 +532,32 @@ function go(p){
  if(signedIn()&&id==="scripts")ppvScripts.ensure().then(()=>{if(page===id)render()});
  if(signedIn()&&id==="model-calendar")modelCalendarLive.run().then(()=>{if(page===id)render()});
  if(signedIn()&&id==="social-intelligence")socialLive.run();
- if(signedIn()&&['overview','my-day','all-tickets','my-tickets','approvals','handovers','departments','content-requests'].includes(id))liveTicketing.updateQueue();
+ if(signedIn()&&['departments','department-setup'].includes(id)&&liveTicketing.getState().loaded)liveTicketing.retry();
+ else if(signedIn()&&['overview','my-day','all-tickets','my-tickets','approvals','handovers','content-requests'].includes(id))liveTicketing.updateQueue();
  if(signedIn()&&LIVE_PAGES.includes(id))liveTicketing.ensure().then(()=>{if(page===id)render()});
  if(signedIn())liveTicketing.refreshNotifications().then(ch=>{if(ch&&page===id)render()});
  render()}
 
 // Read-only admin report. Access is also enforced by the database.
+
+function filterDepartments(){
+ const root=document.querySelector('.dept-hub');if(!root||!signedIn())return;
+ const s=liveTicketing.getState();s.deptQuery=root.querySelector('[data-dept-search-input]').value;s.deptScope=root.querySelector('[data-dept-scope]').value;
+ const q=s.deptQuery.toLowerCase().trim();let count=0;
+ for(const row of root.querySelectorAll('[data-dept-row]')){
+  row.hidden=!row.dataset.deptSearch.includes(q)||Boolean(s.deptScope&&!row.dataset.deptFlags.split(' ').includes(s.deptScope));if(!row.hidden)count++;
+ }
+ root.querySelector('[data-dept-none]').hidden=count>0;
+}
+document.addEventListener('input',e=>{if(e.target.matches?.('[data-dept-search-input]'))filterDepartments()});
+document.addEventListener('change',e=>{if(e.target.matches?.('[data-dept-scope]'))filterDepartments()});
+document.addEventListener('toggle',e=>{
+ const row=e.target;if(!row.dataset?.deptRow||!row.isConnected||!signedIn())return;
+ const expanded=liveTicketing.getState().expandedDepartments;
+ if(row.open)expanded.add(row.dataset.deptRow);else expanded.delete(row.dataset.deptRow);
+},true);
+function departmentScreen(){queueMicrotask(filterDepartments);return liveTicketing.departmentsView()}
+
 function qualityAllowed(){return signedIn()&&currentRole()==='admin'&&!!hubUid()}
 function qualityTime(value){
  if(!value)return 'Unavailable';
@@ -597,7 +617,7 @@ function showQuality(){
 document.addEventListener('click',e=>{if(e.target.closest?.('[data-hq-open]'))showQuality()});
 function render(){document.body.className=theme==="dark"?"dark":"";if(!creatorMaster.isDemo()&&!signedIn()){app.innerHTML=creatorMaster.view();return}if(signedIn()&&(hubState.uid!==hubUid()||!hubState.access)){
  app.innerHTML=hubState.error?'<div class="panel"><h2>Access could not be verified</h2><button data-hub="retry">Retry</button> <button data-cm-action="signout">Sign out</button></div>':'<div class="panel">Checking workspace access…</div>';if(!hubState.error)hubLoad();return}
- if(signedIn()&&!routeAllowed(page))page='overview';if(signedIn()&&bootPage){bootPage=false;liveTicketing.boot();if(page==="social-intelligence")socialLive.run();if(page==="model-calendar")modelCalendarLive.run()}let unread=signedIn()?0:db.notifications.filter(n=>!n.read).length;const route=ROUTES[page]||ROUTES["not-found"];app.innerHTML='<div class="shell"><aside class="side" id="side"><div class="brand"><div class="logo">LM</div><div><strong>CCM Operations</strong><small>Creator management hub</small></div><button class="ghost navclose" data-act="menu">×</button></div>'+navGroups().map(([g,pages])=>'<div class="navgroup"><small>'+g+'</small>'+pages.map(([id,label])=>'<button class="navitem '+(page===id?"active":"")+'" data-page="'+id+'">'+icon(label.includes("Tickets")?"Tickets":label==='Content Requests'?"Content":label)+'<span>'+label+'</span>'+(id==="approvals"&&(!signedIn()||liveTicketing.getState().loaded&&!liveTicketing.getState().error)?'<span class="pillcount">'+(signedIn()?liveTicketing.getState().tickets:db.tickets).filter(t=>t.status==="Ready for Review").length+'</span>':"")+'</button>').join("")+'</div>').join("")+(qualityAllowed()?'<div class="navgroup"><small>Administration</small><button class="navitem" type="button" data-hq-open aria-haspopup="dialog">'+icon('Overview')+'<span>Data quality</span></button></div>':'')+'<div class="sidefoot">'+(signedIn()?"STAFF SESSION<br>Authenticated · Live Supabase records":"DEMO WORKSPACE<br>Browser-only data · No live integrations")+'</div></aside><main class="main"><header class="top"><div class="inline"><button class="hamburger" data-act="menu">☰</button><strong>'+esc(route.label)+'</strong></div><div class="topright"><button class="small" data-ops="search" title="Global search" aria-label="Global search">⌕ Search</button>'+'<span class="rolelabel muted">'+(signedIn()?'Signed in as '+esc(currentDisplayName()||'staff')+' · '+esc(currentRole()):'View as')+'</span>'+(signedIn()?'':'<select name="actor" id="actor" aria-label="Demo user">'+opt(actorOptions(),actor)+'</select>')+'<button class="small" data-act="theme" title="Toggle theme">'+(theme==="dark"?"☀":"☾")+'</button>'+(!signedIn()||routeAllowed('notifications')?'<button class="small" data-page="notifications" title="Notifications">🔔 '+(signedIn()?liveTicketing.unreadCount():unread)+'</button>':'')+'<div class="avatar">'+esc((signedIn()?(currentDisplayName()||currentRole()||'staff'):actor).split(" ").map(x=>x[0]).slice(0,2).join(""))+'</div></div></header>'+'<div class="content"><div class="demo"><span class="dot"></span> '+(creatorMaster.isDemo()?"Demo Mode · Fictional sample data · Changes stay in this browser · No live systems connected &nbsp;"+btn("Exit demo",'data-cm-exitdemo',"small"):signedIn()?"Live data · Authenticated staff session · "+esc(currentDisplayName()||"Staff")+" · "+esc(currentRole())+" · Staff workspace":page==="historical-data"?"Historical data · Demo or authenticated staging read":page==="link-health"?"Fictional link sample · Review changes stay in this browser · No live verification":"Fictional sample data · Changes stay in this browser · No live systems connected")+'</div>'+view()+'</div></main></div>';if(signedIn()){for(const el of app.querySelectorAll('[data-page]')){const id=LEGACY_IDS[el.dataset.page]||el.dataset.page;if(ROUTES[id]&&!routeAllowed(id))el.remove()}if(!routeAllowed('global-search'))app.querySelector('[data-ops="search"]')?.remove();if(!routeAllowed('sla-settings'))app.querySelectorAll('[data-tk-scan],[data-tk-sla-edit],[data-tk-sla-approve]').forEach(el=>el.remove());if(!routeAllowed('department-setup'))app.querySelectorAll('[data-tk-dept-add],[data-tk-member-toggle]').forEach(el=>el.remove());}}
+ if(signedIn()&&!routeAllowed(page))page='overview';if(signedIn()&&bootPage){bootPage=false;liveTicketing.boot();if(page==="social-intelligence")socialLive.run();if(page==="model-calendar")modelCalendarLive.run()}let unread=signedIn()?0:db.notifications.filter(n=>!n.read).length;const route=ROUTES[page]||ROUTES["not-found"];app.innerHTML='<div class="shell"><aside class="side" id="side"><div class="brand"><div class="logo">LM</div><div><strong>CCM Operations</strong><small>Creator management hub</small></div><button class="ghost navclose" data-act="menu">×</button></div>'+navGroups().map(([g,pages])=>'<div class="navgroup"><small>'+g+'</small>'+pages.map(([id,label])=>'<button class="navitem '+(page===id?"active":"")+'" data-page="'+id+'">'+icon(label.includes("Tickets")?"Tickets":label==='Content Requests'?"Content":label)+'<span>'+label+'</span>'+(id==="approvals"&&(!signedIn()||liveTicketing.getState().loaded&&!liveTicketing.getState().error)?'<span class="pillcount">'+(signedIn()?liveTicketing.getState().tickets:db.tickets).filter(t=>t.status==="Ready for Review").length+'</span>':"")+'</button>').join("")+'</div>').join("")+(qualityAllowed()?'<div class="navgroup"><small>Administration</small><button class="navitem" type="button" data-hq-open aria-haspopup="dialog">'+icon('Overview')+'<span>Data quality</span></button></div>':'')+'<div class="sidefoot">'+(signedIn()?"STAFF SESSION<br>Authenticated · Live Supabase records":"DEMO WORKSPACE<br>Browser-only data · No live integrations")+'</div></aside><main class="main"><header class="top"><div class="inline"><button class="hamburger" data-act="menu">☰</button><strong>'+esc(route.label)+'</strong></div><div class="topright"><button class="small" data-ops="search" title="Global search" aria-label="Global search">⌕ Search</button>'+'<span class="rolelabel muted">'+(signedIn()?'Signed in as '+esc(currentDisplayName()||'staff')+' · '+esc(currentRole()):'View as')+'</span>'+(signedIn()?'':'<select name="actor" id="actor" aria-label="Demo user">'+opt(actorOptions(),actor)+'</select>')+'<button class="small" data-act="theme" title="Toggle theme">'+(theme==="dark"?"☀":"☾")+'</button>'+(!signedIn()||routeAllowed('notifications')?'<button class="small" data-page="notifications" title="Notifications">🔔 '+(signedIn()?liveTicketing.unreadCount():unread)+'</button>':'')+'<div class="avatar">'+esc((signedIn()?(currentDisplayName()||currentRole()||'staff'):actor).split(" ").map(x=>x[0]).slice(0,2).join(""))+'</div></div></header>'+'<div class="content"><div class="demo"><span class="dot"></span> '+(creatorMaster.isDemo()?"Demo Mode · Fictional sample data · Changes stay in this browser · No live systems connected &nbsp;"+btn("Exit demo",'data-cm-exitdemo',"small"):signedIn()?"Live data · Authenticated staff session · "+esc(currentDisplayName()||"Staff")+" · "+esc(currentRole())+" · Staff workspace":page==="historical-data"?"Historical data · Demo or authenticated staging read":page==="link-health"?"Fictional link sample · Review changes stay in this browser · No live verification":"Fictional sample data · Changes stay in this browser · No live systems connected")+'</div>'+view()+'</div></main></div>';if(signedIn()){for(const el of app.querySelectorAll('[data-page]')){const id=LEGACY_IDS[el.dataset.page]||el.dataset.page;if(ROUTES[id]&&!routeAllowed(id))el.remove()}if(!routeAllowed('global-search'))app.querySelector('[data-ops="search"]')?.remove();if(!routeAllowed('sla-settings'))app.querySelectorAll('[data-tk-scan],[data-tk-sla-edit],[data-tk-sla-approve]').forEach(el=>el.remove());if(!routeAllowed('department-setup'))app.querySelectorAll('[data-tk-dept-edit],[data-tk-dept-add],[data-tk-member-toggle]').forEach(el=>el.remove());}}
 let overviewMode=localStorage.getItem("ccm-overview-mode")==="kanban"?"kanban":"dashboard";
 let boardFilters={scope:"All tickets",q:"",department:"",priority:"",creator:"",overdue:false};
 const lanesMeta={"New":["#75849e","Incoming requests"],"Acknowledged":["#5488ce","Ownership accepted"],"In Progress":["#7663dd","Work underway"],"Waiting on Creator":["#bd8c2b","Creator response"],"Waiting on Department":["#bd8c2b","Team response"],"Blocked":["#d35467","Action required"],"Ready for Review":["#2f9caa","Awaiting verification"],"Completed":["#1b9a77","Verified outcomes"]};
@@ -741,7 +761,7 @@ const DISPATCH={
  calendarView:()=>calendarView(),
  modelCalendar:()=>modelCalendarLive.view(),
  creators:()=>signedIn()?creatorMaster.view():creators(),
- departmentsView:()=>signedIn()?liveTicketing.departmentsView():departmentsView(),
+ departmentsView:()=>signedIn()?departmentScreen():departmentsView(),
  approvals:()=>signedIn()?liveTicketing.approvalsPage():tickets(),
  handovers:()=>signedIn()?staffHandovers():handovers(),
  marketing:()=>signedIn()?marketingCoverage():marketing(),
@@ -761,7 +781,7 @@ const DISPATCH={
  liveTickets:()=>liveTicketing.overview(),
  liveTicketsDetail:()=>liveTicketing.detail(),
  slaSettings:()=>liveTicketing.slaRulesView(),
- departmentSetup:()=>liveTicketing.departmentsView(),
+ departmentSetup:()=>signedIn()?departmentScreen():departmentsView(),
  globalSearchPage:()=>liveTicketing.globalSearch(),
  reports:()=>signedIn()?liveTicketing.dashboards():reports(),
  recurringView:()=>signedIn()?liveRecurring():recurringView(),
@@ -888,7 +908,7 @@ document.addEventListener("input",e=>{
 });
 // Live ticketing event delegation
 document.addEventListener("click",async e=>{
- let el=e.target.closest("[data-ops-week],[data-ops-history],[data-tk],[data-tk-new],[data-tk-whatsapp],[data-tk-back],[data-tk-retry],[data-tk-clear],[data-tk-save-view],[data-tk-view-load],[data-tk-view-remove],[data-tk-creator],[data-tk-cmd],[data-tk-scan],[data-tk-sla-edit],[data-tk-sla-approve],[data-tk-dept-add],[data-tk-member-toggle],[data-tk-notify-read],[data-tk-notify-all],[data-tk-day-scope],[data-tk-overview]");
+ let el=e.target.closest("[data-ops-week],[data-ops-history],[data-tk-owner],[data-tk],[data-tk-new],[data-tk-whatsapp],[data-tk-back],[data-tk-retry],[data-tk-clear],[data-tk-save-view],[data-tk-view-load],[data-tk-view-remove],[data-tk-creator],[data-tk-cmd],[data-tk-scan],[data-tk-sla-edit],[data-tk-sla-approve],[data-tk-dept-edit],[data-tk-dept-add],[data-tk-member-toggle],[data-tk-notify-read],[data-tk-notify-all],[data-tk-day-scope],[data-tk-overview]");
  if(!el)return;
  let d=el.dataset;
  if(d.opsHistory!==undefined){if(canReadArchive()){archiveView.mode='history';go('content-requests')}return}
@@ -909,8 +929,10 @@ if(d.tkCreator){modal.close();await liveTicketing.ensure();liveCreatorProfile=d.
  if((d.tkSlaEdit||d.tkSlaApprove||d.tkScan!==undefined)&&!routeAllowed("sla-settings"))return;
  if(d.tkSlaEdit){liveTicketing.editSla(d.tkSlaEdit);return}
  if(d.tkSlaApprove){if(confirm("Approve the SLA targets for "+d.tkSlaApprove+"? They become active for new tickets."))await liveTicketing.approveSla(d.tkSlaApprove);return}
- if((d.tkDeptAdd!==undefined||d.tkMemberToggle)&&!routeAllowed("department-setup"))return;
- if(d.tkDeptAdd!==undefined){liveTicketing.addDepartmentMemberForm();return}
+ if(d.tkOwner&&signedIn()){await liveTicketing.handleCommand('assign',d.tkOwner);return}
+ if((d.tkDeptAdd!==undefined||d.tkMemberToggle||d.tkDeptEdit)&&(!signedIn()||currentRole()!=='admin'||!routeAllowed("department-setup")))return;
+ if(d.tkDeptAdd!==undefined){liveTicketing.addDepartmentMemberForm(d.tkDeptAdd);return}
+ if(d.tkDeptEdit){const [dept,user]=d.tkDeptEdit.split('|');liveTicketing.addDepartmentMemberForm(dept,user);return}
  if(d.tkMemberToggle){let [dept,user,enable]=d.tkMemberToggle.split("|");await liveTicketing.toggleMember(dept,user,enable);return}
  if(d.tkNotifyRead){await liveTicketing.markRead(d.tkNotifyRead);return}
  if(d.tkNotifyAll!==undefined){await liveTicketing.markAllRead();return}
