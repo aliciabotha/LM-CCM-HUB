@@ -31,6 +31,24 @@ inputs={person:'t',reason:' '};await form.onsubmit({preventDefault(){}});assert.
 inputs={person:'t',reason:'Confirmed team change'};await Promise.all([form.onsubmit({preventDefault(){}}),form.onsubmit({preventDefault(){}})]);assert.equal(planWrites.length,1);assert.deepEqual(planWrites[0],{op:'assign',version:88,creator:'a',team:'ppv',header:'Different name',person:'t',reason:'Confirmed team change'});
 console.log('Permanent roster, account separation, review, history and confirmed allocation passed');
 
+
+// Evidence cannot set an allocation until a Super User confirms the form.
+const evidence={creator:'a',person:'t',days:2,events:3,last_day:'2026-12-18',matched:false};
+plan.suggestions=[evidence];plan.creators.push({id:'b',name:'No clear evidence'},{id:'z',name:'Already assigned',ppv:'t'});
+api.teamAction('tab','suggestions');const pending=api.teamPanel();
+assert.match(pending,/1 suggested · 1 need a manual choice/);assert.match(pending,/Check model name/);assert.match(pending,/Choose tech/);assert.doesNotMatch(pending,/Already assigned/);
+form={dataset:{},querySelector:q=>q.startsWith('button')?submit:alert};api.teamAction('suggest','a','ppv');
+assert.match(modal.innerHTML,/Confirm assignment/);assert.match(modal.innerHTML,/value="t" selected/);assert.equal(planWrites.length,1);
+inputs={person:'t',reason:'Reviewed'};await form.onsubmit({preventDefault(){}});assert.deepEqual(planWrites.at(-1),{op:'suggest',creator:'a',team:'ppv',person:'t',suggested:'t',evidence,reason:'Reviewed',version:88});
+const originalTickets=s.tickets;plan.plans={t1:'p',t2:'m',t3:'p'};plan.people[1].staff='worker';
+const complete={...ticket,owner_id:'worker',status:'Completed',submitted_at:iso(-125),resolved_at:iso(-5),verified_at:iso(0),acknowledged_at:iso(-122),ack_due_at:iso(-120),actioned_at:iso(-70),action_due_at:iso(-60),resolution_due_at:iso(-2)};
+s.tickets=[{...ticket,department_id:'operations',request_type:'Creator complaint'},{...ticket,id:'t2',due_at:iso(30)},{...complete,id:'t3'},{...complete,id:'t4',actioned_at:iso(-30)},{...complete,id:'t5',title:'Old closed job',verified_at:iso(-12000)}];
+api.teamAction('tab','workload');const work=api.teamPanel();assert.match(work,/1 overdue/);assert.match(work,/1 planned/);assert.match(work,/2h 0m/);assert.match(work,/50%<small>1 of 2/);assert.doesNotMatch(work,/Old closed job|<Planner>/);assert.equal(work.split('data-tk="t3"').length,2);
+api.teamAction('plan','t1','ccm');assert.match(modal.innerHTML,/Planned CCM/);assert.doesNotMatch(modal.innerHTML,/Past technician/);
+role='ccm';assert.equal(api.teamPanel(),'');api.teamAction('suggest','a','ppv');assert.equal(planWrites.length,2);role='admin';
+s.tickets=originalTickets;plan.creators.splice(1);plan.plans={};delete plan.people[1].staff;delete plan.suggestions;api.teamAction('tab','people');
+console.log('PPV review, planned complaints, weekly workload, SLA and access checks passed');
+
 // Daily operations use isolated fixtures only.
 assert.match(api.overview('Quota panel'),/Quota panel/);
 assert.match(api.overview(),/View request history/);
