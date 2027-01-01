@@ -298,3 +298,14 @@ dialog.hq{width:min(960px,96vw);overscroll-behavior:contain}
 .ca-reason{white-space:pre-wrap;background:var(--bg);border-radius:9px;line-height:1.55;padding:12px;font-size:13px}
 .ca-entry details{border-top:1px solid var(--line);padding-top:12px}.ca-entry summary{cursor:pointer;color:var(--accent);font-weight:600}.ca-entry dl{margin:8px 0 0}.ca-entry dl>div{display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding:5px 0;font-size:13px}.ca-entry dd{font-weight:650;margin:0;font-variant-numeric:tabular-nums}.ca-entry>button{margin-top:auto;align-self:flex-start}
 #ca-form textarea{width:100%;min-height:88px;resize:vertical}#ca-form [role=alert]{color:var(--danger)}.v360-back{flex-wrap:wrap}
+
+/* Departments: keep staff detail and open work below a compact queue summary. */
+.dept-guide{margin-bottom:14px}.dept-guide p{max-width:76ch;line-height:1.55}
+.dept-hub{container:dept / inline-size;padding:0;overflow:hidden}
+.dept-hub>.actions{padding:14px}.dept-hub>.actions input{flex:1 1 235px;min-width:0}.dept-hub>.actions select{flex:0 1 200px;max-width:100%}
+.dept-row{border-top:1px solid var(--line)}.dept-row[hidden]{display:none}
+.dept-row>summary{display:grid;grid-template-columns:13px minmax(165px,1fr) auto minmax(270px,1fr);align-items:center;gap:10px;padding:15px 18px;cursor:pointer;list-style:none}
+.dept-row>summary::-webkit-details-marker{display:none}.dept-row>summary:before{content:'';width:6px;height:6px;border:solid var(--muted);border-width:0 2px 2px 0;transform:rotate(-45deg)}.dept-row[open]>summary:before{transform:rotate(45deg)}
+.dept-row[open]>summary,.dept-row>summary:hover{background:var(--bg)}.dept-title{font-weight:650;overflow-wrap:anywhere}.dept-numbers{display:flex;flex-wrap:wrap;justify-content:flex-end;align-items:center;gap:8px;font-size:13px;font-variant-numeric:tabular-nums}
+.dept-body{padding:8px 20px 16px;border-left:3px solid var(--accent)}.dept-body h3{font-size:14px;margin:10px 0}.dept-line{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:9px;padding:10px 0;border-top:1px solid var(--line)}.dept-line>div{min-width:0;overflow-wrap:anywhere}.dept-line .muted{margin-top:4px;font-size:13px}.dept-hub>[data-dept-none]{padding:0 16px 10px}
+@container dept (max-width:700px){.dept-row>summary{grid-template-columns:10px minmax(0,1fr);padding:14px;gap:9px}.dept-row>summary>.actions,.dept-numbers{grid-column:2;justify-content:flex-start}.dept-row>summary>.actions:empty{display:none}.dept-hub>.actions select{flex:1 1 170px}.dept-body{padding:6px 12px 10px}.dept-line .ticket-title{white-space:normal;text-align:left}}
