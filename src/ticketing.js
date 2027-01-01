@@ -77,7 +77,7 @@ async function loadDetail(id){
  const read=(table,cols)=>t.mcAll(table,cols,'created_at.desc,id',{ticket_id:'eq.'+id});
  const item=state.tickets.find(x=>x.id===id);
  const needPlan=teamAdmin()&&item&&!item.owner_id&&item.status!=='Completed'&&planTeam(item)&&!currentRoster()&&typeof t.rpc==='function';
- const [people,notes,links,events,roster]=await Promise.all([t.ticketPeople(id).catch(()=>null),read('ccm_ticket_notes','id,author_id,body,created_at,visibility').catch(()=>null),read('ccm_ticket_evidence','id,author_id,label,url,created_at,visibility').catch(()=>null),read('ccm_ticket_events','id,actor_id,event_type,created_at').catch(()=>null),needPlan?t.rpc('ccm_team_roster',{p:{op:'read'}}).catch(()=>null):null]);
+ const [people,notes,links,events,roster]=await Promise.all([t.ticketPeople(id).catch(()=>null),read('ccm_ticket_notes','id,author_id,body,created_at,visibility').catch(()=>null),read('ccm_ticket_evidence','id,author_id,label,url,created_at,visibility').catch(()=>null),read('ccm_ticket_events','id,actor_id,event_type,created_at,detail').catch(()=>null),needPlan?t.rpc('ccm_team_roster',{p:{op:'read'}}).catch(()=>null):null]);
  if(serial!==detailNo||uid!==t.currentUserId()||state.detailId!==id)return [];
  if(roster&&Array.isArray(roster.people)&&teamAdmin()&&(!currentRoster()||currentRoster().version<roster.version))teamCache={user:uid,start:Date.now(),plan:roster};
  state.people=people||[];state.historyError=![notes,links,events].every(Array.isArray);
@@ -217,6 +217,60 @@ function todayActivity(){
  if(cal&&cal.day===localDay(Date.now()))body='<p>'+cal.events.length+' events · '+cal.complaints+' complaints · '+cal.notes+' notes</p>'+cal.events.slice(0,3).map(e=>'<div class="listitem"><strong>'+esc(e.model_name||'Creator')+'</strong><span>'+esc(e.event_name||'Event')+'</span></div>').join('');
  return '<section class="panel"><h2>Creator activity today</h2>'+body+btn('Open model calendar','data-page="model-calendar"','small')+'</section>';
 }
+
+// Phase 3F. Current tickets are authoritative. Read history never keeps a closed alert active.
+const reminderNames={unassigned:'Needs an owner',critical:'Critical risk',deadline:'Deadline approaching',approval:'Creator approval needed',verify:'CCM verification needed',reviewer:'Assign an independent CCM'};
+const stageNames={acknowledge:'Acknowledgement',action:'Action',resolve:'Resolution',deadline:'Deadline',follow_up:'Follow-up'};
+function reminderSummary(ev){
+ const d=ev?.detail||{},stages=Array.isArray(d.stages)?d.stages:[d.stage];
+ const labels=Object.keys(reminderNames).filter(k=>Object.hasOwn(d.signals||{},k)).map(k=>reminderNames[k]);
+ const late=stages.filter(k=>Object.hasOwn(stageNames,k)).map(k=>stageNames[k]);
+ if(late.length)labels.push(late.join(', ')+' overdue');
+ if(d.level>0)labels.push(['','Level 1','Level 2 · Department head','Level 3 · Management'][d.level]||'Escalated');
+ return labels.join(' · ')||'Ticket reminder';
+}
+function ticketAttention(x,now=Date.now()){
+ if(!x||x.status==='Completed')return null;
+ const review=x.status==='Ready for Review',admin=t.currentRole()==='admin',lead=isHod(x.department_id),management=admin||t.currentRole()==='management';
+ const interval=Math.max(1,Number(x.escalation_minutes)||Number(state.slaRules.find(s=>s.priority===x.priority)?.escalation_minutes)||60)*60000;
+ const dates=[['deadline',x.due_at],['acknowledge',!x.acknowledged_at&&x.ack_due_at],['action',!x.actioned_at&&x.action_due_at],['resolve',!x.resolved_at&&x.resolution_due_at],['follow_up',x.follow_up_at]];
+ const late=dates.filter(([,v])=>v&&Date.parse(v)<=now).sort((a,b)=>Date.parse(a[1])-Date.parse(b[1]));
+ const level=late.length?Math.min(3,1+Math.floor((now-Date.parse(late[0][1]))/interval)):0;
+ const missing=!x.owner_id||(admin&&!state.membersError&&!state.members.some(m=>m.user_id===x.owner_id&&m.department_id===x.department_id&&m.enabled&&state.staff.some(s=>s.user_id===m.user_id&&s.role==='department'&&s.enabled)));
+ const soon=Date.parse(x.due_at)>now&&Date.parse(x.due_at)<=now+interval,critical=x.priority==='Critical';
+ const verify=review&&t.currentRole()==='ccm'&&x.owner_id!==t.currentUserId()&&(x.requester_id===t.currentUserId()||covering(x,now));
+ const reasons=[];
+ if(critical)reasons.push('Critical');
+ if(level>=3)reasons.push('Management escalation');else if(level===2)reasons.push('Department head escalation');
+ if(missing)reasons.push(x.owner_id?'Reassign owner':'Unassigned');
+ if(review)reasons.push(x.approval_required&&!x.creator_approved_at?'Creator approval needed':verify?'Verify and close':'CCM verification needed');
+ if(late.length)reasons.push(stageNames[late[0][0]]+' overdue');
+ if(soon)reasons.push('Deadline approaching');
+ if(x.status==='Blocked')reasons.push('Blocked');
+ if(!reasons.length)return null;
+ const headMissing=admin&&!state.membersError&&!state.members.some(m=>m.enabled&&m.department_id===x.department_id&&m.role==='hod'&&state.staff.some(s=>s.enabled&&s.role==='department'&&s.user_id===m.user_id));
+ const group=management&&(critical||level===3||(level===2&&headMissing))?'Management review':lead&&(level>=2||critical||missing)?'Department head review':verify?'Your review':review?'Awaiting review':missing?'Needs an owner':level?'Overdue':'Upcoming';
+ return {x,level,critical,soon,missing,review,verify,reasons,group,rank:critical?0:level===3?1:level===2?2:level?3:missing?4:review?5:6};
+}
+function attentionList(rows){
+ const now=Date.now();return rows.map(x=>ticketAttention(x,now)).filter(Boolean).sort((a,b)=>a.rank-b.rank||Date.parse(a.x.due_at)-Date.parse(b.x.due_at));
+}
+function attentionLine(a){
+ const {x}=a;
+ return '<div class="hub-alert-line"><div>'+btn('#'+esc(x.ticket_no)+' · '+esc(x.creator_name)+' · '+esc(x.title),'data-tk="'+esc(x.id)+'"','ticket-title')+'<small>'+esc(departmentName(x.department_id))+' · '+esc(staffName(x.owner_id))+' · Due '+fmt(x.due_at)+'</small><small>'+esc(a.reasons.join(' · '))+'</small></div>'+badge(a.group,a.critical||a.level?'red':'amber')+'</div>';
+}
+function alertQueue(rows,compact=false){
+ const items=attentionList(rows);
+ if(!items.length)return compact?'<p class="muted">No work needs attention right now.</p>':'';
+ const limit=compact?4:6;
+ const more=items.length>limit?'<details class="hub-alert-more"><summary>Show '+(items.length-limit)+' more</summary>'+items.slice(limit).map(attentionLine).join('')+'</details>':'';
+ return '<div class="hub-alerts">'+items.slice(0,limit).map(attentionLine).join('')+more+'</div>';
+}
+function dailyBrief(rows){
+ const alerts=attentionList(rows),critical=alerts.filter(a=>a.critical).length,unassigned=alerts.filter(a=>a.missing).length,soon=alerts.filter(a=>a.soon).length,verify=alerts.filter(a=>a.verify).length;
+ return '<div class="hub-brief" role="group" aria-label="Daily work summary"><strong>'+rows.length+' open</strong><span>'+alerts.length+' need attention</span>'+(critical?badge(critical+' critical','red'):'')+(unassigned?badge(unassigned+' need an owner','amber'):'')+(soon?badge(soon+' due soon','amber'):'')+(verify?badge(verify+' for your review','amber'):'')+'</div>';
+}
+
 function overview(weekly=''){
  if(state.error)return head('Operations overview','Tickets are unavailable.',btn('Retry','data-tk-retry'));
  if(!state.loaded)return '<div role="status">Loading ticket activity…</div>';
@@ -224,8 +278,7 @@ function overview(weekly=''){
  const late=open.filter(isOverdue),review=open.filter(x=>x.status==='Ready for Review'),approval=review.filter(x=>x.approval_required&&!x.creator_approved_at),unowned=open.filter(x=>!x.owner_id);
  let h=head('Operations overview','Live work visible to you · Updated '+fmt(state.refreshedAt),topActions());
  h+='<div class="kpis">'+kpi('Active creators',creators.length,state.iwUnavailable?'Infloww accounts unavailable':state.iwAccounts.filter(a=>!a.archived_at&&ids.has(a.creator_id)).length+' linked Infloww accounts')+kpi('Open tickets',open.length,unowned.length+' unassigned')+kpi('Overdue',late.length,open.filter(isFollowUpDue).length+' follow-ups due')+kpi('Ready for review',review.length,approval.length+' need creator approval')+'</div>'+teamSetup();
- const urgent=open.filter(x=>isOverdue(x)||isFollowUpDue(x)||x.ack_overdue||x.action_overdue||x.resolution_overdue||x.status==='Ready for Review'||x.status==='Blocked'||!x.owner_id).sort((a,b)=>Number(isOverdue(b))-Number(isOverdue(a))||Date.parse(a.due_at)-Date.parse(b.due_at));
- h+='<div class="grid" style="margin-bottom:14px"><section class="panel"><h2>Needs attention</h2>'+(urgent.length?urgent.slice(0,4).map(x=>'<div class="listitem">'+btn(esc(x.creator_name)+' · '+esc(x.title),'data-tk="'+esc(x.id)+'"','ticket-title')+badge(isOverdue(x)?'Overdue':x.status==='Ready for Review'?'Review':isFollowUpDue(x)?'Follow-up':x.status==='Blocked'?'Blocked':x.ack_overdue||x.action_overdue||x.resolution_overdue?'SLA overdue':'Unassigned','amber')+'</div>').join(''):'<p class="muted">No work needs attention right now.</p>')+'<div class="actions">'+btn('My Day','data-page="my-day"','small')+btn('Approvals','data-page="approvals"','small')+btn('All tickets','data-page="all-tickets"','small')+'</div></section>'+todayActivity()+'</div>';
+ h+='<div class="grid" style="margin-bottom:14px"><section class="panel"><h2>Needs attention</h2>'+alertQueue(open,true)+'<div class="actions">'+btn('My Day','data-page="my-day"','small')+btn('Approvals','data-page="approvals"','small')+btn('All tickets','data-page="all-tickets"','small')+'</div></section>'+todayActivity()+'</div>';
  h+=weekly;
  if(!state.tickets.length)return h+emptyQueue();
  return h+'<h2>Ticket board</h2>'+filterBar()+'<div class="overview-switch" role="group" aria-label="Layout">'+['kanban','table'].map(m=>btn(m==='kanban'?'Kanban':'Table','data-tk-overview="'+m+'" aria-pressed="'+(state.overviewMode===m)+'"',state.overviewMode===m?'selected':'')).join('')+'</div><div id="tk-results" data-mode="board">'+queueResult('board')+'</div>';
@@ -254,7 +307,8 @@ function myDay(){
  const uid=t.currentUserId(),scope=state.myDayScope,today=localDay(Date.now());
  const rows=state.tickets.filter(x=>x.status!=='Completed'&&(scope==='All tickets'||(scope==='Requested by me'?x.requester_id===uid:scope==='Assigned to me'?x.owner_id===uid:scope==='Covering'?covering(x):mine(x))));
  const due=x=>localDay(x.due_at)===today,follow=x=>isFollowUpDue(x)||localDay(x.follow_up_at)===today;
- const reasons=x=>[isOverdue(x)?'Overdue':due(x)?'Due today':'',x.status==='Ready for Review'?(x.approval_required&&!x.creator_approved_at?'Creator approval needed':'Ready for verification'):'',isFollowUpDue(x)?'Follow-up due':follow(x)?'Follow up today':'',x.ack_overdue?'Acknowledgement overdue':'',x.action_overdue?'Action overdue':'',x.resolution_overdue?'Resolution overdue':'',x.status==='Blocked'?'Blocked':'',covering(x)?'Covering':''].filter(Boolean);
+ const flags=new Map(attentionList(rows).map(a=>[a.x.id,a]));
+ const reasons=x=>Array.from(new Set([...(flags.get(x.id)?.reasons||[]),isOverdue(x)?'Overdue':due(x)?'Due today':'',isFollowUpDue(x)?'Follow-up due':follow(x)?'Follow up today':'',covering(x)?'Covering':''].filter(Boolean)));
  let h=head('My Day',new Date().toLocaleDateString('en-GB',{weekday:'long',day:'numeric',month:'long'})+' · Times in your local time zone',topActions());
  h+='<div class="kan-scope" role="group" aria-label="Scope">'+['My work','Requested by me','Assigned to me','Covering','All tickets'].map(s=>btn(s,'data-tk-day-scope="'+s+'" aria-pressed="'+(s===scope)+'"',s===scope?'selected':'')).join('')+'</div>';
  if(state.coverageError)h+='<div class="note warning">Handover information could not be loaded. Refresh to retry.</div>';
@@ -262,8 +316,8 @@ function myDay(){
   const missing=state.coverageError&&scope==='Covering';
   return h+'<section class="panel"><h2>'+(missing?'Coverage unavailable':'No open tickets in this view')+'</h2><p class="muted">'+(missing?'Refresh to check your handovers.':'Due dates, follow-ups and verification requests will appear here.')+'</p><div class="actions">'+btn('My tickets','data-page="my-tickets"','small')+btn('All tickets','data-page="all-tickets"','small')+'</div></section>';
  }
- h+='<div class="kpis">'+kpi('Overdue',rows.filter(isOverdue).length,'Past the deadline')+kpi('Due today',rows.filter(x=>due(x)&&!isOverdue(x)).length,'Still due today')+kpi('Follow-ups',rows.filter(follow).length,'Due now or today')+kpi('Ready for review',rows.filter(x=>x.status==='Ready for Review').length,'Verification queue')+'</div>';
- const rank=x=>isOverdue(x)?0:isFollowUpDue(x)||x.status==='Blocked'||x.ack_overdue||x.action_overdue||x.resolution_overdue?1:x.status==='Ready for Review'?2:due(x)||follow(x)?3:4;
+ h+=dailyBrief(rows)+'<div class="kpis">'+kpi('Overdue',rows.filter(isOverdue).length,'Past the deadline')+kpi('Due today',rows.filter(x=>due(x)&&!isOverdue(x)).length,'Still due today')+kpi('Follow-ups',rows.filter(follow).length,'Due now or today')+kpi('Ready for review',rows.filter(x=>x.status==='Ready for Review').length,'Verification queue')+'</div>';
+ const rank=x=>flags.get(x.id)?.critical?-2:flags.get(x.id)?.level>=2?-1:isOverdue(x)?0:isFollowUpDue(x)||x.status==='Blocked'||x.ack_overdue||x.action_overdue||x.resolution_overdue?1:x.status==='Ready for Review'?2:due(x)||follow(x)||flags.has(x.id)?3:4;
  rows.sort((a,b)=>rank(a)-rank(b)||PRIORITIES.indexOf(a.priority)-PRIORITIES.indexOf(b.priority)||Date.parse(a.due_at)-Date.parse(b.due_at));
  const group=(title,list)=>'<section class="panel day-panel"><div class="day-panel-title"><h2>'+title+'</h2><span class="lane-count">'+list.length+'</span></div>'+(list.map(x=>'<div class="day-task"><div class="day-task-main">'+btn('#'+esc(x.ticket_no)+' · '+esc(x.title),'data-tk="'+esc(x.id)+'"','ticket-title')+'<div>'+esc(x.creator_name)+' · '+esc(departmentName(x.department_id))+' · '+esc(staffName(x.owner_id))+'</div><small>Due '+fmt(x.due_at)+' · Follow-up '+fmt(x.follow_up_at)+'</small><div class="inline">'+reasons(x).map(s=>badge(s,'amber')).join('')+'</div></div><div class="day-task-end">'+priorityBadge(x.priority)+statusBadge(x.status)+'</div></div>').join('')||'<p class="muted">Nothing in this list.</p>')+'</section>';
  return h+'<div class="grid">'+group('Needs attention',rows.filter(x=>rank(x)<4))+group('Other open work',rows.filter(x=>rank(x)===4))+'</div>';
@@ -293,8 +347,8 @@ function globalSearch(){
   '<div class="panel"><input type="search" id="tk-global-search" placeholder="Ticket, creator, owner, type…" aria-label="Global search" style="width:100%"><div id="tk-global-results" style="margin-top:12px"><p class="muted">Type to search live tickets and creators.</p></div></div>';
 }
 function slaRulesView(){
- return head("SLA settings","Targets in minutes. Provisional targets never apply until an administrator approves them.")+
-  '<div class="note warning" style="margin-bottom:12px">Provisional SLA targets are shown for review only. They take effect for new tickets only after an administrator explicitly approves them.</div>'+
+ return head("SLA settings","Targets in minutes. The Hub checks open tickets every five minutes.")+
+  '<div class="note warning" style="margin-bottom:12px">The internal reminder scan uses provisional timings. The standard automatic SLA scan covers approved rules. Deadlines use the interval saved on each ticket. Email delivery is off.</div>'+
   '<div class="note" style="margin-bottom:12px">SLA escalation scan: '+btn("Run SLA scan now",'data-tk-scan',"small")+' <span class="muted">Creates overdue escalations for eligible tickets.</span></div>'+
   table(["Priority","Acknowledge","Action","Resolve","Escalation","Criteria","Status",""],state.slaRules.map(r=>'<tr><td>'+priorityBadge(r.priority)+'</td><td>'+esc(r.acknowledge_minutes)+'m</td><td>'+esc(r.action_minutes)+'m</td><td>'+esc(r.resolution_minutes)+'m</td><td>'+esc(r.escalation_minutes)+'m</td><td><small>'+esc(r.criteria||"—")+'</small></td><td>'+(r.provisional?badge("Provisional — awaiting approval","amber"):badge("Approved","green"))+'</td><td>'+(t.currentRole()==="admin"?btn("Edit",'data-tk-sla-edit="'+esc(r.priority)+'"',"small")+(r.provisional?" "+btn("Approve",'data-tk-sla-approve="'+esc(r.priority)+'"',"small primary"):""):"")+'</td></tr>'));
 }
@@ -303,7 +357,7 @@ function editSla(priority){
  const modal=document.querySelector("#modal");
  modal.innerHTML='<div class="modalhead"><h2>Edit SLA targets · '+esc(priority)+'</h2><button data-act="close" aria-label="Close">×</button></div><div class="modalbody"><form id="tk-sla-form" class="fieldgrid">'+
   [["acknowledge_minutes","Acknowledge (minutes)"],["action_minutes","Action (minutes)"],["resolution_minutes","Resolve (minutes)"],["escalation_minutes","Escalation (minutes)"]].map(([k,l])=>'<label>'+esc(l)+'<input name="'+k+'" type="number" min="1" step="1" value="'+esc(r[k])+'" required></label>').join("")+
-  '<div class="note full">Saving keeps these targets provisional. To activate them, use the separate Approve action after review. Only administrators can change SLA rules.</div></form></div><div class="modalfoot"><button data-act="close">Cancel</button><button class="primary" type="submit" form="tk-sla-form">Save as provisional</button></div>';
+  '<div class="note full">Saving keeps these targets provisional. New tickets use them for internal reminders. Approve separately for the standard SLA scan. Only administrators can change SLA rules.</div></form></div><div class="modalfoot"><button data-act="close">Cancel</button><button class="primary" type="submit" form="tk-sla-form">Save as provisional</button></div>';
  if(!modal.open)modal.showModal();
  document.querySelector("#tk-sla-form").onsubmit=async e=>{
   e.preventDefault();
@@ -557,6 +611,8 @@ function departmentsView(){
  let html=head('Departments',admin?'Manage teams and assign open tickets. Expand a department for details.':'Open tickets you can access, grouped by department.',actions);
  if(!rows.length)return html+'<section class="panel">No departments available.</section>';
  html+='<div class="kpis">'+(admin?kpi('Staffed departments',state.membersError?'—':covered+' / '+rows.length,'Enabled members'):kpi('Departments',rows.length,'Available queues'))+kpi('Open tickets',rows.reduce((n,r)=>n+r.open.length,0),'Excludes completed work')+kpi('Needs an owner',total('waiting'),'Check assignments')+kpi('Overdue',total('late'),'Past the deadline')+'</div>';
+ const teamAlerts=attentionList(state.tickets).filter(a=>admin||isHod(a.x.department_id)).filter(a=>a.level>=2||a.critical||a.missing);
+ if(teamAlerts.length)html+='<section class="panel hub-dept-alerts"><h2>Department follow-up · '+teamAlerts.length+'</h2>'+alertQueue(teamAlerts.map(a=>a.x),true)+'</section>';
  if(admin)html+=teamPanel();
  if(admin&&state.membersError)html+='<p class="note warning" role="alert">Unable to load membership. Refresh before changing teams.</p>';
  else if(admin&&!deptPeople().length)html+='<section class="panel dept-guide"><h2>Set up your first department</h2><p>Add a staff account with the Department role. After the person sets their password, refresh this page and add them as a member or head of department.</p>'+staffShortcut()+'</section>';
@@ -620,6 +676,7 @@ function notificationKind(n){
  const type=ev&&ev.event_type;
  if(!type)return "Other";
  if(type==="assign"||type==="handover")return "Assignments";
+ if(type==='hub_reminder')return ev.detail?.level>0?'Overdue tickets':'Reminders';
  if(type==="sla_overdue"||type==="sla")return "Overdue tickets";
  if(type==="transition"){const after=ev.detail&&ev.detail.after&&ev.detail.after.status;
   if(after==="Blocked")return "Blocked tickets";
@@ -634,7 +691,7 @@ function notificationItem(n){
  const kind=notificationKind(n),ev=loadEventFor(n);
  const label=ev&&ev.detail&&ev.detail.after&&ev.detail.after.status?ev.detail.after.status:kind;
  let tk=state.tickets.find(x=>x.id===n.ticket_id);
- return '<div class="listitem"><div>'+(!n.read_at?'<span class="dot"></span> ':"")+'<strong>'+esc(tk?("#"+tk.ticket_no+" · "+tk.title):"Ticket update")+'</strong> <span class="badge '+(label==="Overdue tickets"||label==="Blocked"?"red":label==="Assignments"||label==="Approvals"?"amber":"")+'">'+esc(label)+'</span><br><small>'+fmt(n.created_at)+' · '+esc(kind)+'</small></div><div class="inline">'+(tk?btn("Open",'data-tk="'+esc(n.ticket_id)+'"',"small"):"")+(!n.read_at?btn("Mark read",'data-tk-notify-read="'+esc(n.id)+'"',"small"):"")+'</div></div>';
+ return '<div class="listitem"><div>'+(!n.read_at?'<span class="dot"></span> ':"")+'<strong>'+esc(tk?("#"+tk.ticket_no+" · "+tk.title):"Ticket update")+'</strong> <span class="badge '+(label==="Overdue tickets"||label==="Blocked"?"red":label==="Assignments"||label==="Approvals"?"amber":"")+'">'+esc(label)+'</span><br><small>'+fmt(n.created_at)+' · '+esc(ev?.event_type==='hub_reminder'?reminderSummary(ev):kind)+'</small></div><div class="inline">'+(tk?btn("Open",'data-tk="'+esc(n.ticket_id)+'"',"small"):"")+(!n.read_at?btn("Mark read",'data-tk-notify-read="'+esc(n.id)+'"',"small"):"")+'</div></div>';
 }
 function notificationsView(){
  const uid=t.currentUserId();
@@ -642,8 +699,9 @@ function notificationsView(){
  let mine=state.notifications.filter(n=>n.recipient_id===uid&&!n.read_at);
  let mineFiltered=mine.filter(n=>!state.notifFilter||notificationKind(n)===state.notifFilter);
  let read=state.notifications.filter(n=>n.recipient_id===uid&&n.read_at).slice(0,30);
- const kinds=["Assignments","Overdue tickets","Blocked tickets","Approvals","Completed tickets","Attachments"];
- return head("Notifications","Live notifications for your account. Email delivery is disabled — no provider configured.",btn("Mark all read",'data-tk-notify-all',"")+btn("Scan SLA escalations now",'data-tk-scan',"primary"))+
+ const kinds=["Assignments","Reminders","Overdue tickets","Blocked tickets","Approvals","Completed tickets","Attachments"];
+ return head("Notifications","Your ticket updates and reminders. Email delivery is off.",btn("Mark all read",'data-tk-notify-all',"")+(canManageDepartments()?btn("Scan SLA escalations now",'data-tk-scan',"primary"):''))+
+  (state.loaded&&!state.error&&state.tickets.some(x=>x.status!=='Completed')?'<section class="panel hub-dept-alerts"><h2>Current priorities</h2>'+alertQueue(state.tickets,true)+'</section>':'')+
   '<div class="kan-filters" style="margin-bottom:12px"><select data-tk-notif-filter aria-label="Filter notifications by type"><option value="">All types</option>'+kinds.map(k=>'<option value="'+esc(k)+'" '+(state.notifFilter===k?"selected":"")+'>'+esc(k)+'</option>').join("")+'</select></div>'+
   '<section class="panel"><h2>Unread ('+(state.notifFilter?mineFiltered.length+" of "+mine.length:mine.length)+')</h2>'+(mineFiltered.length?mineFiltered.map(notificationItem).join(""):'<p class="muted">Nothing unread'+(state.notifFilter?" in this category":"")+'.</p>')+'</section>'+
   '<section class="panel" style="margin-top:16px"><h2>Recently read</h2>'+(read.length?read.map(notificationItem).join(""):'<p class="muted">No recently read notifications.</p>')+'</section>';
@@ -686,7 +744,7 @@ function ticketActions(tk){
 }
 function ticketHistory(){
  const list=(state.history||[]).map(e=>{
- const who=staffName(e.author_id||e.actor_id),msg=e.body?'<p style="white-space:pre-wrap;overflow-wrap:anywhere">'+esc(e.body)+'</p>':e.url?'<a target="_blank" rel="noopener noreferrer" href="'+safeURL(e.url)+'">'+esc(e.label||e.url)+'</a>':esc(String(e.event_type||'Update').replaceAll('_',' '));
+ const who=e.event_type==='hub_reminder'?'Hub reminders':staffName(e.author_id||e.actor_id),msg=e.event_type==='hub_reminder'?esc(reminderSummary(e)):e.body?'<p style="white-space:pre-wrap;overflow-wrap:anywhere">'+esc(e.body)+'</p>':e.url?'<a target="_blank" rel="noopener noreferrer" href="'+safeURL(e.url)+'">'+esc(e.label||e.url)+'</a>':esc(String(e.event_type||'Update').replaceAll('_',' '));
  return '<div class="listitem"><div><small>'+esc(who)+(e.visibility?' · '+esc(e.visibility.replaceAll('_',' ')):'')+'</small><div>'+msg+'</div></div><small>'+fmt(e.created_at)+'</small></div>'});
  return '<h3>Activity and evidence</h3>'+(state.historyError?'<p role="alert">Some activity could not be loaded. Refresh to retry.</p>':'')+(list.join('')||'<p class="muted">No activity available.</p>');
 }
@@ -704,6 +762,8 @@ function detail(){
   '<div class="note"><small>Action owner · '+esc(departmentName(tk.department_id))+'</small><br><strong>'+esc(staffName(tk.owner_id))+'</strong></div>'+
   '<div class="note"><small>Submitted · Deadline</small><br>'+fmt(tk.submitted_at)+' · <strong>'+fmt(tk.due_at)+'</strong></div>'+
   '<div class="note"><small>Next follow-up</small><br><strong>'+fmt(tk.follow_up_at)+'</strong></div></div>';
+ const attention=ticketAttention(tk);
+ if(attention)body+='<div class="hub-brief">'+badge(attention.group,attention.level||attention.critical?'red':'amber')+'<span>'+esc(attention.reasons.join(' · '))+'</span></div>';
  body+='<h3>Request context</h3><p><strong>Impact</strong> · '+esc(tk.impact||"—")+'</p><p style="white-space:pre-wrap">'+esc(tk.description||"")+'</p>';
  if(tk.template_data&&Object.keys(tk.template_data).length)body+='<h3>Template values</h3>'+Object.entries(tk.template_data).map(([k,v])=>'<div class="listitem"><small>'+esc(k)+'</small><span>'+esc(typeof v==="object"?JSON.stringify(v):String(v))+'</span></div>').join("");
  if(evidence.length)body+='<h3>Evidence / resource links</h3><div class="taglinks">'+evidence.map(s=>/^https?:\/\//i.test(s)?'<a target="_blank" rel="noreferrer" href="'+safeURL(s)+'">'+esc(s)+'</a>':'<span>'+esc(s)+'</span>').join(" · ")+'</div>';
