@@ -10,8 +10,37 @@ for(const name of ['loadInflowwAccounts','loadSlaRules','loadTicketNotifications
 let form={},alert={},submit={};const modal={showModal(){this.open=true},close(){this.open=false},contains:()=>true,querySelector:()=>form};
 const document={querySelector:()=>modal};function FormData(){return Object.entries(inputs)}
 const mod=Function('t','creatorPhoto','document','FormData','createAttachments',src+';return {createLiveTicketing,ticketActions,covering}')(transport,()=>'',document,FormData,()=>({load:async()=>{},panel:()=>''}));
-const api=mod.createLiveTicketing({toast:()=>{},render:()=>{},canContent:()=>true}),s=api.getState();
+const api=mod.createLiveTicketing({toast:()=>{},render:()=>{},canContent:()=>true,canReadHistory:()=>role==='admin'}),s=api.getState();
 await api.boot();assert.equal(s.loaded,true);assert.match(api.overview(),/Event A/);assert.match(api.overview(),/no active owner/);assert.match(api.ticketsPage(),/data-tk-new/);assert.match(api.myTicketsPage(),/data-tk-new/);
+
+// Daily operations use isolated fixtures only.
+assert.match(api.overview('Quota panel'),/Quota panel/);
+assert.match(api.overview(),/View request history/);
+assert.match(api.myDay(),/No open tickets/);
+const oldTask={...ticket,id:'old',ticket_no:71,requester_id:uid,title:'Past task',status:'Completed',overdue:true};
+const owned={...ticket,id:'owned',owner_id:uid,ticket_no:72,title:'Production brief'};
+const reviewed={...ticket,id:'review',ticket_no:73,requester_id:uid,owner_id:'worker',title:'Verify copy',status:'Ready for Review',due_at:iso(60),follow_up_at:null};
+records=[ticket,owned,oldTask,reviewed];await api.retry();
+assert.match(api.myTicketsPage(),/Past task/);assert.doesNotMatch(api.myTicketsPage(),/Real brief/);
+api.setFilter('personalStage','late');assert.match(api.myTicketsPage(),/Production brief/);assert.doesNotMatch(api.myTicketsPage(),/Past task|Verify copy/);
+api.setFilter('personalStage','review');assert.match(api.myTicketsPage(),/Verify copy/);assert.doesNotMatch(api.myTicketsPage(),/Production brief/);
+api.setFilter('personalSearch','#72');assert.match(api.myTicketsPage(),/No tickets match/);assert.match(api.ticketsPage(),/Past task/);
+api.setFilter('personalStage','all');assert.match(api.myTicketsPage(),/Production brief/);assert.doesNotMatch(api.myTicketsPage(),/Past task/);
+api.setFilter('personalSearch','<unsafe>');assert.doesNotMatch(api.myTicketsPage(),/<unsafe>/);
+api.setFilter('q','Real brief');api.clearFilters(true);assert.match(api.myTicketsPage(),/Production brief/);assert.doesNotMatch(api.ticketsPage(),/Production brief/);api.clearFilters();
+api.setDayScope('Requested by me');assert.match(api.myDay(),/Verify copy/);assert.doesNotMatch(api.myDay(),/Production brief|Past task/);api.setDayScope('My work');
+const appSource=readFileSync('src/app.js','utf8');
+const block=(a,b)=>{const i=appSource.indexOf(a),j=appSource.indexOf(b,i+1);assert.ok(i>=0&&j>i);return appSource.slice(i,j)};
+let quotaAccess=0,reads=[];
+const report={creators:[{id:'c'}],accounts:[{id:'a',creator_id:'c'},{id:'b',creator_id:'left'}],rows:[{account_id:'a',creator_id:'c',target:3,observed:4},{account_id:'a',creator_id:'c',target:5,observed:null},{account_id:'b',creator_id:'left',target:11,observed:10}],counts:[{account:'a',n:4},{account:'b',n:42}],through:'2027-01-01'};
+const weekly=Function('signedIn','hubUid','hubLevel','hubRpc','livePanel','btn','esc',block('function mondayHub(','const wkType=')+block('function summarizeWorkWeek(','function hubOverview(')+';return {summarizeWorkWeek,overviewQuotas,workWeekCard}')(transport.signedIn,()=>uid,()=>quotaAccess,async(name,args)=>{reads.push({name,args});return report},(key,request,paint)=>{request().then(paint);return ''},(label,action)=>action+label,String);
+assert.equal(weekly.overviewQuotas(),'');assert.equal(reads.length,0);quotaAccess=1;
+const summary=weekly.summarizeWorkWeek(report);assert.equal(summary.total,8);assert.equal(summary.accounts,1);assert.equal(summary.creators,1);assert.equal(summary.posts,4);assert.equal(summary.tracked,1);
+assert.match(weekly.workWeekCard('2026-12-28',false,summary),/1 of 1 tracked targets met/);assert.match(weekly.workWeekCard('2026-12-28',false,summary),/1 awaiting results/);
+assert.doesNotMatch(weekly.workWeekCard('2027-01-04',true,summary),/met|verified posts|awaiting/);
+assert.match(weekly.workWeekCard('2027-01-04',true,null),/unavailable/);
+weekly.overviewQuotas();assert.equal(reads.length,2);assert.equal(Date.parse(reads[1].args.p_week)-Date.parse(reads[0].args.p_week),7*86400000);assert.ok(reads.every(r=>r.name==='ccm_hub_week'&&r.args.p_data===null&&r.args.p_module==='quotas'));
+
 records=[ticket];await api.retry();assert.match(api.overview(),/Real brief/);assert.match(api.overview(),/Kanban/);assert.doesNotMatch(api.myDay(),/Real brief/);
 const actions=()=>mod.ticketActions(ticket);
 assert.match(actions(),/Assign owner/);assert.doesNotMatch(actions(),/Acknowledge|Verify and close/);
@@ -21,12 +50,12 @@ role='ccm';uid='other';delegations=[{ticket_id:'t1',to_user_id:uid,starts_at:iso
 assert.equal(api.myDay().split('Real brief').length,2);assert.match(api.myTicketsPage(),/Real brief/);assert.match(actions(),/Set follow-up/);
 delegations[0].ends_at=iso(-1);assert.doesNotMatch(api.myDay(),/Real brief/);assert.equal(actions().includes('Set follow-up'),false);
 role='department';uid='worker';members=[{user_id:uid,department_id:'tech',enabled:true},{user_id:uid,department_id:'content',enabled:true}];await api.retry();
-assert.match(actions(),/Acknowledge/);assert.doesNotMatch(actions(),/Start work/);assert.doesNotMatch(api.ticketsPage(),/data-tk-new/);
+assert.match(actions(),/Acknowledge/);assert.doesNotMatch(actions(),/Start work/);assert.doesNotMatch(api.ticketsPage(),/data-tk-new/);assert.doesNotMatch(api.overview(),/View request history/);
 const submitAction=async(a,v)=>{form={dataset:{},elements:{confirmed:{checked:true}},querySelector:q=>q.startsWith('button')?submit:alert};inputs=v;await api.handleCommand(a);assert.equal(typeof form.onsubmit,'function');const send=()=>form.onsubmit({preventDefault(){}});await Promise.all([send(),send()])};
 await submitAction('ack',{});assert.equal(sent.length,1);assert.deepEqual(sent[0],['t1',1,'transition',{status:'Acknowledged'}]);
 ticket.owner_id='someone';assert.doesNotMatch(actions(),/Acknowledge/);ticket.owner_id=uid;ticket.status='Acknowledged';assert.match(actions(),/Start work/);
 ticket.status='Blocked';assert.match(actions(),/Start work/);assert.doesNotMatch(actions(),/Submit for review/);ticket.actioned_at=iso(-1);assert.match(actions(),/Resume work/);assert.match(actions(),/Submit for review/);
 ticket.status='Ready for Review';assert.doesNotMatch(actions(),/Verify and close/);uid='reviewer';role='ccm';assert.match(actions(),/Record creator approval/);assert.doesNotMatch(actions(),/Verify and close/);
 ticket.creator_approved_at=iso(-1);assert.match(actions(),/Verify and close/);await submitAction('verify',{confirmed:'on'});assert.deepEqual(sent.at(-1),['t1',1,'verify',{confirmed:true}]);ticket.status='Completed';assert.equal(actions(),'');assert.doesNotMatch(api.myDay(),/Real brief/);
-api.reset();assert.equal(s.tickets.length,0);assert.equal(s.history.length,0);assert.equal(s.coverage.length,0);
+api.setFilter('personalSearch','private');api.reset();assert.equal(s.personalSearch,'');assert.equal(s.tickets.length,0);assert.equal(s.history.length,0);assert.equal(s.coverage.length,0);
 console.log('Workspace checks passed for admin, owner, CCM, handovers, history and closure');
