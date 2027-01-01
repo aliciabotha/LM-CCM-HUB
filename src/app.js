@@ -82,6 +82,12 @@ document.addEventListener('change',e=>{const el=e.target,d=el.dataset,c=hubState
  const wkType=s=>String(s||'').trim().toLowerCase().replace(/\s+/g,' ');
  const wkLabel=a=>a.platform+' · '+a.handle;
  const wkMean=rows=>rows.length?(rows.reduce((n,r)=>n+Number(r.score),0)/rows.length).toFixed(1):'—';
+ function wkObserved(res,accounts){
+  if(!accounts?.length)return 'Needs mapping';
+  const ids=new Set(accounts.map(a=>a.id));
+  const n=(res.counts||[]).reduce((sum,r)=>ids.has(r.account)?sum+Number(r.n):sum,0);
+  return n>0?n+(n===1?' observed post':' observed posts'):'No verified posts reported';
+ }
  function wkProgress(r){
   const n=r.observed;
   if(!n)return '<span class="muted">Unavailable</span>';
@@ -125,9 +131,9 @@ document.addEventListener('change',e=>{const el=e.target,d=el.dataset,c=hubState
   const {creators,accounts=[],rows}=entry.res;
   if(!creators.length)return h+'<div class="panel">No creators are available in your current access. Ask a Super User to check your creator assignments and role.</div>';
   const covered=new Set(rows.map(r=>r.creator_id)),mapped=new Set((accounts||[]).map(a=>a.creator_id)),pending=creators.filter(c=>!covered.has(c.id)&&(score||mapped.has(c.id))).length;
-  const stats=score?[kpi('Reviewed',covered.size+' / '+creators.length,'Creators with a score'),kpi('Awaiting review',pending,'No review this week'),kpi('Average score',wkMean(rows),'Out of 10 · recorded reviews'),kpi('My reviews',rows.filter(r=>r.ccm_user_id===hubUid()).length,'This week')]:[kpi('Creators with targets',covered.size+' / '+creators.length,'At least one quota'),kpi('Mapped accounts',accounts.length,mapped.size+' creators'),kpi('Weekly target',rows.reduce((n,r)=>n+Number(r.target),0),'Across all quotas'),kpi('Needs mapping',creators.length-mapped.size,'Creators without a social account')];
+  const stats=score?[kpi('Reviewed',covered.size+' / '+creators.length,'Creators with a score'),kpi('Awaiting review',pending,'No review this week'),kpi('Average score',wkMean(rows),'Out of 10 · recorded reviews'),kpi('My reviews',rows.filter(r=>r.ccm_user_id===hubUid()).length,'This week')]:[kpi('Creators with targets',covered.size+' / '+creators.length,'At least one quota'),kpi('Mapped accounts',accounts.length,mapped.size+' creators · '+wkObserved(entry.res,accounts)),kpi('Weekly target',rows.reduce((n,r)=>n+Number(r.target),0),'Across all quotas'),kpi('Needs mapping',creators.length-mapped.size,'Creators without a social account')];
   h+='<div class="kpis">'+stats.join('')+'</div>';
-  const hint=score?'Each reviewer saves one score per creator per week. You can edit your own reviews.':'Set targets by social account and content type. '+(entry.report?'Post reports through '+wkDate(entry.report.through)+'. Observed posts are a partial count. Missing data is unavailable.':'Post counts are unavailable in this view.');
+  const hint=score?'Each reviewer saves one score per creator per week. You can edit your own reviews.':'Set targets by social account and content type. '+(entry.report?'Post reports through '+wkDate(entry.report.through)+'. Counts cover verified accounts only and may be partial. A missing report does not imply zero posts.':'Post counts are unavailable in this view.');
   const opts=[['','All creators'],['done',score?'Reviewed':'Has quotas'],['pending',score?'Awaiting review':'No quotas'],...(!score?[['mapping','Needs mapping']]:[])];
   h+='<section id="wk-live" class="panel"><div class="inline" style="flex-wrap:wrap"><label>Search <input type="search" data-wk-search placeholder="'+(score?'Creator or reviewer':'Creator, platform or handle')+'" value="'+esc(entry.filter||'')+'"></label><label>Status <select data-wk-status>'+opts.map(o=>hubOpt(o[0],o[1],entry.status||'')).join('')+'</select></label></div><p class="muted">'+esc(hint)+'</p>';
   const body=creators.map(c=>{
@@ -135,7 +141,7 @@ document.addEventListener('change',e=>{const el=e.target,d=el.dataset,c=hubState
    const stage=records.length?'done':score||socials.length?'pending':'mapping';
    const find=[c.display_name,...socials.map(wkLabel),...records.map(r=>r.author||r.content_type)].join(' ').toLowerCase();
    const manage=(label,ix='')=>btn(label,'data-wk-edit="'+esc(c.id)+'" data-wk-index="'+ix+'"','small');
-   const summary=score?(records.length?'<strong>'+wkMean(records)+' / 10</strong>':'Awaiting review'):(stage==='mapping'?'Needs mapping':socials.length+' account'+(socials.length===1?'':'s'));
+   const summary=score?(records.length?'<strong>'+wkMean(records)+' / 10</strong>':'Awaiting review'):(stage==='mapping'?'Needs mapping':socials.length+' account'+(socials.length===1?'':'s')+'<br><small class="muted">'+esc(wkObserved(entry.res,socials))+'</small>');
    const details=records.map(r=>score?'<div><strong>'+esc(r.author||'Staff')+' · '+esc(r.score)+'/10</strong>'+(r.notes?'<details><summary>Notes</summary><p style="white-space:pre-wrap;overflow-wrap:anywhere">'+esc(r.notes)+'</p></details>':'')+'</div>':'<div style="padding:4px 0"><strong>'+esc(wkLabel(r))+'</strong> · '+esc(r.content_type)+' · Target '+esc(r.target)+' · '+wkProgress(r)+' '+(edit?manage('Edit',rows.indexOf(r)):'')+'</div>').join('');
    const hidden=(entry.focus&&entry.focus!==c.id)||(entry.status&&entry.status!==stage)||!find.includes((entry.filter||'').trim().toLowerCase());
    return '<tr data-wk-creator="'+esc(c.id)+'" data-wk-row="'+stage+'" data-find="'+esc(find)+'"'+(hidden?' hidden':'')+'><td><strong>'+esc(c.display_name)+'</strong></td><td>'+summary+'</td><td>'+(details||(score?'No score recorded':stage==='mapping'?'Link a social account in Creators.':'No targets set'))+'</td><td>'+(edit&&stage!=='mapping'?manage(score?(mine?'Edit my score':'Add score'):'Add quota'):'')+'</td></tr>';
@@ -211,7 +217,9 @@ document.addEventListener('change',e=>{const el=e.target,d=el.dataset,c=hubState
      if(id==='ccm-scoring')slot.textContent=rows.length?wkMean(rows)+' / 10':'Awaiting review';
      else{
       const tracked=rows.filter(r=>r.target>0&&r.observed!=null&&Number(r.observed)>0);
-      slot.textContent=!rows.length?'No targets set':rows.length+(rows.length===1?' target':' targets')+(tracked.length?' · '+tracked.filter(r=>Number(r.observed)>=Number(r.target)).length+' of '+tracked.length+' tracked met':' · Awaiting results');
+      const observed=wkObserved(res,(res.accounts||[]).filter(a=>a.creator_id===c.id));
+      slot.textContent=observed+' · '+(!rows.length?'No targets set':rows.length+(rows.length===1?' target':' targets')+(tracked.length?' · '+tracked.filter(r=>Number(r.observed)>=Number(r.target)).length+' of '+tracked.length+' tracked met':' · Awaiting results'));
+      slot.title=res.through?'Post reports through '+wkDate(res.through):'Post reports unavailable';
      }
     }catch{if(valid())slot.textContent='Unable to load'}
    });
@@ -528,9 +536,68 @@ function go(p){
  if(signedIn()&&LIVE_PAGES.includes(id))liveTicketing.ensure().then(()=>{if(page===id)render()});
  if(signedIn())liveTicketing.refreshNotifications().then(ch=>{if(ch&&page===id)render()});
  render()}
+
+// Read-only admin report. Access is also enforced by the database.
+function qualityAllowed(){return signedIn()&&currentRole()==='admin'&&!!hubUid()}
+function qualityTime(value){
+ if(!value)return 'Unavailable';
+ const d=new Date(value);if(!Number.isFinite(d.getTime()))return 'Unavailable';
+ const stamp=String(value).includes('T')||String(value).includes(' ');
+ return d.toLocaleString('en-GB',{timeZone:'Africa/Johannesburg',day:'numeric',month:'short',year:'numeric',...(stamp?{hour:'2-digit',minute:'2-digit'}:{})});
+}
+function qualityTable(headers,rows){
+ if(!rows.length)return '<p class="muted">No records to review.</p>';
+ return '<div class="hq-table"><table><thead><tr>'+headers.map(h=>'<th scope="col">'+esc(h)+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+r.map(x=>'<td>'+esc(x??'—')+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>';
+}
+function qualityMatches(rows,query='',reason=''){
+ const term=query.trim().toLowerCase().replace(/^@/,'');
+ const found=rows.filter(x=>(!reason||x.reason===reason)&&[x.creator,x.platform,x.handle].join(' ').toLowerCase().includes(term));
+ return '<p role="status">'+found.length+' of '+rows.length+' accounts</p>'+qualityTable(['Creator','Platform','Handle','Posts','Last post','Review'],found.map(x=>[x.creator,x.platform,x.handle,x.posts,qualityTime(x.last),x.reason]));
+}
+function qualityReport(r){
+ const {failures=[],matches=[],gaps=[],request_review=[],review=[]}=r,cal=r.calendar||{};
+ const section=(name,n,html)=>`<details><summary>${esc(name)} <span>(${esc(n)})</span></summary>${html}</details>`;
+ const sources=[['Social posts',r.social,r.social_import,r.verified+' verified matches'],['Tracking links',r.link_day,r.link_import,r.links+' links'],['Content requests',r.request_day,r.request_import,r.requests+' archived'],['Revenue',r.revenue,r.revenue_updated,r.revenue_ok+' / '+r.infloww+' accounts'],['Scripts',r.scripts,r.scripts_updated,r.scripts_ok+' / '+r.infloww+' accounts'],['Model calendar',cal.source_last_sync,cal.finished_at,cal.status]];
+ const metrics=[['Creators with mapped accounts',r.mapped+' / '+r.creators],['Accounts to review',matches.length],['Accounts with sync errors',failures.length]];
+ return `<p class="muted">Checked ${esc(qualityTime(r.checked))} SAST · Read only</p>
+ <div class="hq-metrics">${metrics.map(([label,n])=>`<div><strong>${esc(n)}</strong>${esc(label)}</div>`).join('')}</div>
+ ${failures.length?'<h3>Sync errors</h3>'+qualityTable(['Account','Type','Revenue error','Scripts error','Last day'],failures.map(x=>[x.display_name,x.account_type,x.revenue,x.scripts,qualityTime(x.last_day)])):''}
+ <h3>Latest data</h3>${qualityTable(['Source','Latest record','Last update (SAST)','Coverage'],sources.map(([source,day,stamp,n])=>[source,qualityTime(day),qualityTime(stamp),n]))}
+ <p class="muted">Dates show the latest available records. Individual accounts may have gaps. The original quota feed runs through ${esc(qualityTime(r.legacy))}.</p>
+ <h3>Review queue</h3>
+ ${section('Social accounts',matches.length,`<p>These accounts are excluded from quota totals. Check the creator and handle in Creators → Account mapping before linking.</p><div class="hq-filters"><input type="search" aria-label="Search social accounts" placeholder="Creator, handle or platform"><select aria-label="Review reason"><option value="">All reasons</option>${[...new Set(matches.map(x=>x.reason))].map(reason=>'<option>'+esc(reason)+'</option>').join('')}</select></div><div data-hq-results>${qualityMatches(matches)}</div>`)}
+ ${section('Creator coverage gaps',gaps.length,qualityTable(['Creator','Mapped','Social data','Links'],gaps.map(x=>[x.display_name,...[x.mapped,x.social,x.linked].map(v=>v?'Yes':'No')])))}
+ ${section('Unmatched content requests',r.unmatched_requests,qualityTable(['Tracker','Source row','Request date'],request_review.map(x=>[String(x.tab).toUpperCase(),x.row,qualityTime(x.date)])))}
+ ${section('Tracking link flags',review.reduce((n,x)=>n+Number(x.n),0),qualityTable(['Reason','Open flags'],review.map(x=>[x.reason,x.n])))}`;
+}
+function showQuality(){
+ if(!qualityAllowed()||document.querySelector('dialog.hq'))return;
+ const uid=hubUid(),dlg=document.createElement('dialog');dlg.className='hq';dlg.setAttribute('aria-labelledby','hq-heading');
+ dlg.innerHTML='<div class="hq-bar"><h2 id="hq-heading">Data quality</h2><button class="small" data-hq-refresh>Refresh</button><button class="small" data-hq-close>Close</button></div><div class="hq-body"></div>';
+ const box=dlg.querySelector('.hq-body'),refresh=dlg.querySelector('[data-hq-refresh]');
+ const dismiss=()=>{dlg.close();dlg.remove();document.removeEventListener('ccm-signedout',dismiss)};
+ dlg.onclose=()=>{dlg.remove();document.removeEventListener('ccm-signedout',dismiss)};
+ document.addEventListener('ccm-signedout',dismiss);dlg.querySelector('[data-hq-close]').onclick=dismiss;
+ const valid=()=>dlg.open&&qualityAllowed()&&hubUid()===uid;
+ async function loadReport(){
+  if(!valid())return dismiss();
+  refresh.disabled=true;box.innerHTML='<p role="status">Checking the Hub’s latest imports…</p>';
+  try{
+   const r=await hubRpc('ccm_hub_data_quality',{});
+   if(!valid())return dismiss();
+   if(!r?.checked)throw Error('Report unavailable');
+   box.innerHTML=qualityReport(r);
+   const input=box.querySelector('input'),filter=box.querySelector('select'),results=box.querySelector('[data-hq-results]');
+   input.oninput=filter.onchange=()=>{if(!valid())return dismiss();results.innerHTML=qualityMatches(r.matches||[],input.value,filter.value)};
+  }catch{if(valid())box.innerHTML='<p role="alert">Unable to load the admin report. Check access and select Refresh to retry.</p>';else dismiss()}
+  finally{refresh.disabled=false}
+ }
+ refresh.onclick=loadReport;document.body.append(dlg);dlg.showModal();loadReport();
+}
+document.addEventListener('click',e=>{if(e.target.closest?.('[data-hq-open]'))showQuality()});
 function render(){document.body.className=theme==="dark"?"dark":"";if(!creatorMaster.isDemo()&&!signedIn()){app.innerHTML=creatorMaster.view();return}if(signedIn()&&(hubState.uid!==hubUid()||!hubState.access)){
  app.innerHTML=hubState.error?'<div class="panel"><h2>Access could not be verified</h2><button data-hub="retry">Retry</button> <button data-cm-action="signout">Sign out</button></div>':'<div class="panel">Checking workspace access…</div>';if(!hubState.error)hubLoad();return}
- if(signedIn()&&!routeAllowed(page))page='overview';if(signedIn()&&bootPage){bootPage=false;liveTicketing.boot();if(page==="social-intelligence")socialLive.run();if(page==="model-calendar")modelCalendarLive.run()}let unread=signedIn()?0:db.notifications.filter(n=>!n.read).length;const route=ROUTES[page]||ROUTES["not-found"];app.innerHTML='<div class="shell"><aside class="side" id="side"><div class="brand"><div class="logo">LM</div><div><strong>CCM Operations</strong><small>Creator management hub</small></div><button class="ghost navclose" data-act="menu">×</button></div>'+navGroups().map(([g,pages])=>'<div class="navgroup"><small>'+g+'</small>'+pages.map(([id,label])=>'<button class="navitem '+(page===id?"active":"")+'" data-page="'+id+'">'+icon(label.includes("Tickets")?"Tickets":label==='Content Requests'?"Content":label)+'<span>'+label+'</span>'+(id==="approvals"&&(!signedIn()||liveTicketing.getState().loaded&&!liveTicketing.getState().error)?'<span class="pillcount">'+(signedIn()?liveTicketing.getState().tickets:db.tickets).filter(t=>t.status==="Ready for Review").length+'</span>':"")+'</button>').join("")+'</div>').join("")+'<div class="sidefoot">'+(signedIn()?"STAFF SESSION<br>Authenticated · Live Supabase records":"DEMO WORKSPACE<br>Browser-only data · No live integrations")+'</div></aside><main class="main"><header class="top"><div class="inline"><button class="hamburger" data-act="menu">☰</button><strong>'+esc(route.label)+'</strong></div><div class="topright"><button class="small" data-ops="search" title="Global search" aria-label="Global search">⌕ Search</button>'+'<span class="rolelabel muted">'+(signedIn()?'Signed in as '+esc(currentDisplayName()||'staff')+' · '+esc(currentRole()):'View as')+'</span>'+(signedIn()?'':'<select name="actor" id="actor" aria-label="Demo user">'+opt(actorOptions(),actor)+'</select>')+'<button class="small" data-act="theme" title="Toggle theme">'+(theme==="dark"?"☀":"☾")+'</button>'+(!signedIn()||routeAllowed('notifications')?'<button class="small" data-page="notifications" title="Notifications">🔔 '+(signedIn()?liveTicketing.unreadCount():unread)+'</button>':'')+'<div class="avatar">'+esc((signedIn()?(currentDisplayName()||currentRole()||'staff'):actor).split(" ").map(x=>x[0]).slice(0,2).join(""))+'</div></div></header>'+'<div class="content"><div class="demo"><span class="dot"></span> '+(creatorMaster.isDemo()?"Demo Mode · Fictional sample data · Changes stay in this browser · No live systems connected &nbsp;"+btn("Exit demo",'data-cm-exitdemo',"small"):signedIn()?"Live data · Authenticated staff session · "+esc(currentDisplayName()||"Staff")+" · "+esc(currentRole())+" · Staff workspace":page==="historical-data"?"Historical data · Demo or authenticated staging read":page==="link-health"?"Fictional link sample · Review changes stay in this browser · No live verification":"Fictional sample data · Changes stay in this browser · No live systems connected")+'</div>'+view()+'</div></main></div>';if(signedIn()){for(const el of app.querySelectorAll('[data-page]')){const id=LEGACY_IDS[el.dataset.page]||el.dataset.page;if(ROUTES[id]&&!routeAllowed(id))el.remove()}if(!routeAllowed('global-search'))app.querySelector('[data-ops="search"]')?.remove();if(!routeAllowed('sla-settings'))app.querySelectorAll('[data-tk-scan],[data-tk-sla-edit],[data-tk-sla-approve]').forEach(el=>el.remove());if(!routeAllowed('department-setup'))app.querySelectorAll('[data-tk-dept-add],[data-tk-member-toggle]').forEach(el=>el.remove());}}
+ if(signedIn()&&!routeAllowed(page))page='overview';if(signedIn()&&bootPage){bootPage=false;liveTicketing.boot();if(page==="social-intelligence")socialLive.run();if(page==="model-calendar")modelCalendarLive.run()}let unread=signedIn()?0:db.notifications.filter(n=>!n.read).length;const route=ROUTES[page]||ROUTES["not-found"];app.innerHTML='<div class="shell"><aside class="side" id="side"><div class="brand"><div class="logo">LM</div><div><strong>CCM Operations</strong><small>Creator management hub</small></div><button class="ghost navclose" data-act="menu">×</button></div>'+navGroups().map(([g,pages])=>'<div class="navgroup"><small>'+g+'</small>'+pages.map(([id,label])=>'<button class="navitem '+(page===id?"active":"")+'" data-page="'+id+'">'+icon(label.includes("Tickets")?"Tickets":label==='Content Requests'?"Content":label)+'<span>'+label+'</span>'+(id==="approvals"&&(!signedIn()||liveTicketing.getState().loaded&&!liveTicketing.getState().error)?'<span class="pillcount">'+(signedIn()?liveTicketing.getState().tickets:db.tickets).filter(t=>t.status==="Ready for Review").length+'</span>':"")+'</button>').join("")+'</div>').join("")+(qualityAllowed()?'<div class="navgroup"><small>Administration</small><button class="navitem" type="button" data-hq-open aria-haspopup="dialog">'+icon('Overview')+'<span>Data quality</span></button></div>':'')+'<div class="sidefoot">'+(signedIn()?"STAFF SESSION<br>Authenticated · Live Supabase records":"DEMO WORKSPACE<br>Browser-only data · No live integrations")+'</div></aside><main class="main"><header class="top"><div class="inline"><button class="hamburger" data-act="menu">☰</button><strong>'+esc(route.label)+'</strong></div><div class="topright"><button class="small" data-ops="search" title="Global search" aria-label="Global search">⌕ Search</button>'+'<span class="rolelabel muted">'+(signedIn()?'Signed in as '+esc(currentDisplayName()||'staff')+' · '+esc(currentRole()):'View as')+'</span>'+(signedIn()?'':'<select name="actor" id="actor" aria-label="Demo user">'+opt(actorOptions(),actor)+'</select>')+'<button class="small" data-act="theme" title="Toggle theme">'+(theme==="dark"?"☀":"☾")+'</button>'+(!signedIn()||routeAllowed('notifications')?'<button class="small" data-page="notifications" title="Notifications">🔔 '+(signedIn()?liveTicketing.unreadCount():unread)+'</button>':'')+'<div class="avatar">'+esc((signedIn()?(currentDisplayName()||currentRole()||'staff'):actor).split(" ").map(x=>x[0]).slice(0,2).join(""))+'</div></div></header>'+'<div class="content"><div class="demo"><span class="dot"></span> '+(creatorMaster.isDemo()?"Demo Mode · Fictional sample data · Changes stay in this browser · No live systems connected &nbsp;"+btn("Exit demo",'data-cm-exitdemo',"small"):signedIn()?"Live data · Authenticated staff session · "+esc(currentDisplayName()||"Staff")+" · "+esc(currentRole())+" · Staff workspace":page==="historical-data"?"Historical data · Demo or authenticated staging read":page==="link-health"?"Fictional link sample · Review changes stay in this browser · No live verification":"Fictional sample data · Changes stay in this browser · No live systems connected")+'</div>'+view()+'</div></main></div>';if(signedIn()){for(const el of app.querySelectorAll('[data-page]')){const id=LEGACY_IDS[el.dataset.page]||el.dataset.page;if(ROUTES[id]&&!routeAllowed(id))el.remove()}if(!routeAllowed('global-search'))app.querySelector('[data-ops="search"]')?.remove();if(!routeAllowed('sla-settings'))app.querySelectorAll('[data-tk-scan],[data-tk-sla-edit],[data-tk-sla-approve]').forEach(el=>el.remove());if(!routeAllowed('department-setup'))app.querySelectorAll('[data-tk-dept-add],[data-tk-member-toggle]').forEach(el=>el.remove());}}
 let overviewMode=localStorage.getItem("ccm-overview-mode")==="kanban"?"kanban":"dashboard";
 let boardFilters={scope:"All tickets",q:"",department:"",priority:"",creator:"",overdue:false};
 const lanesMeta={"New":["#75849e","Incoming requests"],"Acknowledged":["#5488ce","Ownership accepted"],"In Progress":["#7663dd","Work underway"],"Waiting on Creator":["#bd8c2b","Creator response"],"Waiting on Department":["#bd8c2b","Team response"],"Blocked":["#d35467","Action required"],"Ready for Review":["#2f9caa","Awaiting verification"],"Completed":["#1b9a77","Verified outcomes"]};
@@ -848,13 +915,20 @@ const ssDate=iso=>new Date(iso+'T12:00:00Z').toLocaleDateString('en-GB',{day:'nu
 const ssNum=n=>n==null?'—':Number(n).toLocaleString('en-US');
 function ssLink(url,label){try{const u=new URL(url);if(u.protocol==='https:'&&!u.username&&!u.password)return '<a href="'+esc(u.href)+'" target="_blank" rel="noopener noreferrer">'+esc(label)+' ↗</a>'}catch{}return esc(url||'—')}
 function ssDetails(r){return '<dl class="ssh-facts">'+ssHeadings.map((k,i)=>{const value=r.cells[i];return '<div><dt>'+k+'</dt><dd>'+([3,15].includes(i)?ssLink(value,value):esc(value||'—'))+'</dd></div>'}).join('')+'</dl><p class="muted">SS Data · Row '+esc(r.source_row)+'</p>'}
+function ssRange(start,end){
+ const a=start.slice(0,4),b=end.slice(0,4);
+ return (start===end?'':ssDate(start)+(a===b?'':' '+a)+' – ')+ssDate(end)+' '+b;
+}
+function ssPeriod(start,o,f){
+ const end=ssDay(start,6),lo=[start,o.first,f.from].filter(Boolean).sort().pop(),hi=[end,o.last,f.to].filter(Boolean).sort()[0];
+ return {title:ssRange(lo,hi),partial:lo>start||hi<end};
+}
 function ssWeeks(data,f,all){
  const weeks=data.weeks,shown=all?weeks:weeks.slice(0,4),fields=['posts','impressions','engagements','likes','comments','shares'];
  if(!weeks.length)return '<p class="muted" role="status">'+(data.options.last?'No posts match these filters.':'No matched social posts in this import.')+'</p>';
  const header=['KPI week','Posts','Impressions','Engagements','Likes','Comments','Shares'];
  const rows=shown.map(w=>{
-  const d=w.week_start,end=ssDay(d,6),partial=end>'2026-12-31'||(f.from&&f.from>d)||(f.to&&f.to<end);
-  const title=ssDate(d)+' – '+ssDate(end>'2026-12-31'?'2026-12-31':end);
+  const d=w.week_start,{title,partial}=ssPeriod(d,data.options,f);
   return '<tr class="'+(d===f.week?'ssh-current':'')+'"><td><button type="button" data-ssh="week" data-key="'+esc(d)+'" aria-expanded="'+(d===f.week)+'">'+esc(title)+' '+(f.week===d?'▴':'▾')+'</button><small>'+esc(w.kpi_week)+(partial?' · Partial':'')+'</small></td>'+fields.map((k,i)=>{const missing=w['missing_'+k];return '<td data-label="'+header[i+1]+'">'+ssNum(w[k])+(missing&&w[k]!=null?'<span title="'+esc(missing)+' posts missing this metric">*</span>':'')+'</td>'}).join('')+'</tr>';
  }).join('');
  return '<div class="ssh-grid"><table><thead><tr>'+header.map(t=>'<th scope="col">'+t+'</th>').join('')+'</tr></thead><tbody>'+rows+'</tbody></table></div><div class="ssh-foot"><small>'+shown.length+' of '+weeks.length+' weeks with posts · Select dates to see posts</small>'+(weeks.length>4?'<button type="button" class="small" data-ssh="more">'+(all?'Latest 4 weeks':'All '+weeks.length+' weeks')+'</button>':'')+'</div>'+(shown.some(w=>w.missing_impressions||w.missing_engagements)?'<small class="muted">* Total from reported values only. A dash means no figure was supplied.</small>':'');
@@ -870,9 +944,7 @@ function ssPosts(data,f){
 function ssOverview(s){
  const f=s.filters,filtered=Object.keys(f).some(k=>!['week','offset'].includes(k)&&f[k]);
  const w=s.data.weeks[0];if(!w)return '<p class="muted">'+(filtered?'No posts match these filters.':'No matched posts in the import.')+'</p>';
- const start=w.week_start,end=ssDay(start,6),cut='2026-12-31';
- const partial=end>cut||(f.from&&f.from>start)||(f.to&&f.to<end);
- const range=ssDate(start)+' – '+ssDate(end>cut?cut:end)+' '+start.slice(0,4);
+ const {title:range,partial}=ssPeriod(w.week_start,s.data.options,f);
  return '<p class="muted">'+(filtered?'Filtered results':'Latest week with posts')+' · '+esc(range)+(partial?' · Partial week':'')+'</p><div class="v360-social">'+[['posts','Posts'],['impressions','Impressions'],['engagements','Engagements']].map(([k,label])=>'<div><small class="muted">'+label+'</small><strong>'+ssNum(w[k])+'</strong>'+(Number(w['missing_'+k])>0?'<small class="muted">Partial data</small>':'')+'</div>').join('')+'</div>';
 }
 function ssView(s){
@@ -880,7 +952,7 @@ function ssView(s){
  const select=(k,title)=>'<label>'+title+'<select name="'+k+'"><option value="">All</option>'+(o[k]||[]).filter(Boolean).map(value=>'<option '+(f[k]===value?'selected ':'')+'value="'+esc(value)+'">'+esc(value)+'</option>').join('')+'</select></label>';
  const date=(k,title)=>'<label>'+title+'<input type="date" name="'+k+'" value="'+esc(f[k])+'"></label>';
  const extra=['handle','media','placement','service','manager','from','to'],active=extra.filter(k=>f[k]);
- return '<div class="ssh-title"><div><h2>Weekly social history</h2><small>SS Data · Jun–Dec 2026 · Post performance by link placement</small></div><button type="button" class="small" data-ssh="reload">Refresh</button></div>'+
+ return '<div class="ssh-title"><div><h2>Weekly social history</h2><small>SS Data · '+esc(o.first&&o.last?ssRange(o.first,o.last):o.last?'Through '+o.last:'Dates unavailable')+' · Post performance by link placement</small></div><button type="button" class="small" data-ssh="reload">Refresh</button></div>'+
  '<form class="ssh-query"><div class="ssh-tools"><label>Search history<input name="q" type="search" maxlength="200" placeholder="Creator, handle, caption, tag or week" value="'+esc(f.q)+'"></label>'+select('platform','Platform')+'<button type="button" data-ssh="filters" aria-expanded="'+open+'">Filters'+(active.length?' ('+active.length+')':'')+'</button><button class="primary" type="submit">Search</button><button type="button" data-ssh="clear">Reset</button></div>'+
  '<div class="ssh-options" '+(open?'':'hidden')+'>'+select('handle','Account')+select('placement','Link placement')+select('media','Media type')+select('service','Service')+select('manager','Manager')+date('from','From')+date('to','To')+'<button class="primary" type="submit">Apply filters</button></div></form>'+
  (!open&&active.length?'<small>'+active.map(k=>esc(k+' · '+f[k])).join(' &nbsp; / &nbsp; ')+'</small>':'')+ssWeeks(data,f,all)+ssPosts(data,f);
