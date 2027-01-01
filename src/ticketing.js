@@ -20,6 +20,7 @@ function toastMsg(msg){if(hooks.toast)hooks.toast(msg);else toastFallback(msg)}
 function toastFallback(msg){let el=document.querySelector("#toast");if(el){el.textContent=msg;el.style.display="block";setTimeout(()=>el.style.display="none",3500)}}
 
 let state={
+ expandedDepartments:new Set(),memberBusy:false,deptQuery:'',deptScope:'',
  personalSearch:'',personalStage:'all',
  loaded:false,loading:false,error:null,
  tickets:[],templates:[],departments:[],slaRules:[],members:[],staff:[],creators:[],notifications:[],portfolio:[],workload:[],recurring:[],iwAccounts:[],
@@ -36,6 +37,7 @@ function genericError(err){
  if(/Content request creation requires/.test(m))return 'Ask a Super User for View & create access to Content Requests.';
  if(/Creator must be active/.test(m))return 'Select an active creator and try again.';
  if(/Future deadline/.test(m))return 'The deadline and follow-up must both be in the future.';
+ if(/Owner must be enabled/.test(m))return 'The owner is no longer eligible. Refresh the department and choose again.';
  if(/Conflict: reload/.test(m))return "Someone updated this ticket first. Reload the ticket and try again.";
  if(/row-level security|permission denied|42501/i.test(m))return "Your role does not allow this action.";
  return "The request could not be completed. Please try again.";
@@ -314,45 +316,102 @@ async function approveSla(priority){
   await refresh();R();toastMsg("SLA targets for "+priority+" approved and now active.");
  }catch(err){toastMsg(genericError(err))}
 }
-function departmentsView(){
- if(!canManageDepartments())return head("Departments","Department configuration is restricted to administrators.")+'<div class="empty">Your role does not allow department management. Contact an administrator.</div>';
- let departments=state.departments.filter(d=>d.enabled);
- return head("Department management","Members, heads of department and owners. Members are deactivated, never deleted.",btn("＋ Add member",'data-tk-dept-add',"primary"))+
-  '<div class="note" style="margin-bottom:12px">Removing a member switches them off (deactivate). Their history stays in the database; use Reinstate to switch them back on.</div>'+
-  (departments.length?departments.map(d=>{
-   let members=state.members.filter(m=>m.department_id===d.id);
-   if(!members.length)return '<section class="panel"><h2>'+esc(d.name)+'</h2><p class="muted">No members configured yet for this department. Add members so requests can be assigned.</p></section>';
-   return '<section class="panel"><h2>'+esc(d.name)+'</h2><div class="tablewrap"><table><thead><tr><th>Member</th><th>Role</th><th>Status</th><th></th></tr></thead><tbody>'+
-    members.map(m=>'<tr><td>'+esc(staffName(m.user_id))+'</td><td>'+esc(m.role==="hod"?"Head of department":"Member")+'</td><td>'+(m.enabled?badge("Active","green"):badge("Deactivated","gray"))+'</td><td>'+btn(m.enabled?"Deactivate":"Reinstate",'data-tk-member-toggle="'+esc(d.id)+'|'+esc(m.user_id)+'|'+(m.enabled?"0":"1")+'"',"small")+'</td></tr>').join("")+
-    '</tbody></table></div></section>';
-  }).join(""):'<p class="muted">No enabled departments found.</p>');
+
+function deptPeople(){return state.staff.filter(s=>s.enabled&&s.role==='department')}
+function deptLabel(role){return role==='hod'?'Head of department':'Member'}
+function staffShortcut(){return btn('Open Staff','data-page="creators" data-cm-tab="Staff"','small')}
+function deptStats(d){
+ const people=deptPeople(),members=state.members.filter(m=>m.department_id===d.id);
+ const active=members.filter(m=>m.enabled&&people.some(p=>p.user_id===m.user_id));
+ const open=state.tickets.filter(x=>x.department_id===d.id&&x.status!=='Completed');
+ const needsOwner=x=>!x.owner_id||(canManageDepartments()&&!state.membersError&&!active.some(m=>m.user_id===x.owner_id));
+ const late=open.filter(isOverdue).length,waiting=open.filter(needsOwner).length;
+ return {d,members,active,open,late,waiting,needsOwner,available:people.filter(p=>!members.some(m=>m.user_id===p.user_id))};
 }
-function addDepartmentMemberForm(){
- const modal=document.querySelector("#modal");
- const departments=state.departments.filter(d=>d.enabled);
- const candidates=state.staff.filter(s=>s.enabled&&s.role==='department');
- if(!candidates.length){toastMsg('Add a staff member with the department role in Creators → Staff first.');return}
- modal.innerHTML='<div class="modalhead"><h2>Add department member</h2><button data-act="close" aria-label="Close">×</button></div><div class="modalbody"><form id="tk-dept-form" class="fieldgrid">'+
-  '<label>Department<select name="department_id" required>'+departments.map(d=>'<option value="'+esc(d.id)+'">'+esc(d.name)+'</option>').join("")+'</select></label>'+
-  '<label>Member<select name="user_id" required>'+candidates.map(s=>'<option value="'+esc(s.user_id)+'">'+esc(s.display_name||s.user_id)+'</option>').join("")+'</select></label>'+
-  '<label>Role<select name="role" required><option value="member">Member</option><option value="hod">Head of department</option></select></label>'+
-  '<div class="note full">Members can be deactivated later without deleting their history.</div></form></div>'+
-  '<div class="modalfoot"><button data-act="close">Cancel</button><button class="primary" type="submit" form="tk-dept-form">Add member</button></div>';
- if(!modal.open)modal.showModal();
- document.querySelector("#tk-dept-form").onsubmit=async e=>{
-  e.preventDefault();
-  const d=Object.fromEntries(new FormData(e.target));
+function deptMemberList(row){
+ const {d,members,active,open,available}=row;
+ if(state.membersError)return '';
+ const entries=members.map(m=>{
+  const person=deptPeople().find(p=>p.user_id===m.user_id),count=open.filter(x=>x.owner_id===m.user_id).length;
+  const key=esc(d.id)+'|'+esc(m.user_id);
+  const status=!m.enabled?badge('Inactive','gray'):!person?badge('Account unavailable','amber'):badge('Active','green');
+  const edit=active.includes(m)?btn('Edit role','data-tk-dept-edit="'+key+'"','small'):'';
+  const toggle=m.enabled||person?btn(m.enabled?'Deactivate':'Reinstate','data-tk-member-toggle="'+key+'|'+(m.enabled?'0':'1')+'"','small'):'';
+  return '<div class="dept-line"><div><strong>'+esc(staffName(m.user_id))+'</strong> '+status+'<div class="muted">'+deptLabel(m.role)+' · '+count+' open</div></div><div class="actions">'+edit+toggle+'</div></div>';
+ }).join('');
+ const add=available.length?btn('Add member','data-tk-dept-add="'+esc(d.id)+'"','small'):!deptPeople().length?staffShortcut():'';
+ return '<div class="dept-line"><h3>Team</h3>'+add+'</div>'+(entries||'<p class="muted">No members assigned.</p>');
+}
+function deptRow(row,admin){
+ const {d,open,active,waiting,late,needsOwner}=row;
+ const coverage=!admin||state.membersError?'':active.length?badge(active.length+(active.length===1?' member':' members'),'green')+(active.some(m=>m.role==='hod')?'':badge('No head','gray')):badge('Unstaffed','amber');
+ const jobs=open.slice().sort((a,b)=>Number(needsOwner(b))-Number(needsOwner(a))||Number(isOverdue(b))-Number(isOverdue(a))||Date.parse(a.due_at)-Date.parse(b.due_at));
+ const cards=jobs.map(x=>'<div class="dept-line"><div>'+btn('#'+esc(x.ticket_no)+' · '+esc(x.title),'data-tk="'+esc(x.id)+'"','ticket-title')+'<div class="muted">'+esc(x.creator_name)+' · '+esc(staffName(x.owner_id))+' · Due '+fmt(x.due_at)+'</div></div><div class="actions">'+statusBadge(x.status)+overdueBadge(x)+(needsOwner(x)?badge(x.owner_id?'Reassign':'Unassigned','amber'):'')+((admin||isHod(d.id))?btn(x.owner_id?'Reassign':'Assign','data-tk-owner="'+esc(x.id)+'"','small'):'')+'</div></div>').join('');
+ return '<details class="dept-row" data-dept-row="'+esc(d.id)+'" data-dept-search="'+esc([d.name,...(admin?row.members.map(m=>staffName(m.user_id)):[]),...jobs.flatMap(x=>[x.title,x.creator_name,'#'+x.ticket_no])].join(' ').toLowerCase())+'" data-dept-flags="'+[open.length?'open':'',waiting?'owner':'',late?'late':'',!active.length?'empty':''].join(' ')+'" '+(state.expandedDepartments?.has(d.id)?'open':'')+'><summary><span class="dept-title">'+esc(d.name)+'</span><span class="actions">'+coverage+'</span><span class="dept-numbers"><span>'+open.length+' open</span>'+(waiting?badge(waiting+' need ownership','amber'):'')+(late?badge(late+' overdue','red'):'')+'</span></summary><div class="dept-body"><h3>Open tickets</h3>'+(cards||'<p class="muted">No open tickets visible here.</p>')+(admin?deptMemberList(row):'')+'</div></details>';
+}
+function departmentsView(){
+ if(!state.loaded||state.error)return overview();
+ const admin=canManageDepartments(),rows=state.departments.filter(d=>d.enabled).map(deptStats);
+ const total=k=>rows.reduce((n,r)=>n+r[k],0),covered=rows.filter(r=>r.active.length).length;
+ const actions=btn('Refresh','data-tk-retry','small')+(admin?(deptPeople().length?staffShortcut():'')+btn('SLA settings','data-page="sla-settings"','small')+(deptPeople().length&&!state.membersError&&rows.some(r=>r.available.length)?btn('Add member','data-tk-dept-add','primary'):''):'');
+ let html=head('Departments',admin?'Manage teams and assign open tickets. Expand a department for details.':'Open tickets you can access, grouped by department.',actions);
+ if(!rows.length)return html+'<section class="panel">No departments available.</section>';
+ html+='<div class="kpis">'+(admin?kpi('Staffed departments',state.membersError?'—':covered+' / '+rows.length,'Enabled members'):kpi('Departments',rows.length,'Available queues'))+kpi('Open tickets',rows.reduce((n,r)=>n+r.open.length,0),'Excludes completed work')+kpi('Needs an owner',total('waiting'),'Check assignments')+kpi('Overdue',total('late'),'Past the deadline')+'</div>';
+ if(admin&&state.membersError)html+='<p class="note warning" role="alert">Unable to load membership. Refresh before changing teams.</p>';
+ else if(admin&&!deptPeople().length)html+='<section class="panel dept-guide"><h2>Set up your first department</h2><p>Add a staff account with the Department role. After the person sets their password, refresh this page and add them as a member or head of department.</p>'+staffShortcut()+'</section>';
+ else if(admin)html+='<p class="muted">Members can take unassigned tickets. Department heads can assign work within their team. A responsible CCM verifies completion.</p>';
+ const filters=[['','All departments'],['open','With open tickets'],['owner','Needs an owner'],['late','Overdue']];
+ if(admin&&!state.membersError)filters.push(['empty','Unstaffed']);
+ return html+'<section class="panel dept-hub"><div class="actions"><input type="search" aria-label="Search departments" data-dept-search-input value="'+esc(state.deptQuery)+'" placeholder="Search departments, creators or tickets"><select data-dept-scope aria-label="Filter departments">'+filters.map(([v,label])=>'<option value="'+v+'" '+(state.deptScope===v?'selected':'')+'>'+label+'</option>').join('')+'</select></div>'+rows.map(r=>deptRow(r,admin)).join('')+'<p hidden data-dept-none role="status">No departments match these filters.</p></section>';
+}
+
+function addDepartmentMemberForm(dept='',user=''){
+ if(!canManageDepartments()||!state.loaded||state.membersError)return;
+ const uid=t.currentUserId(),modal=document.querySelector('#modal');
+ const member=user&&state.members.find(m=>m.department_id===dept&&m.user_id===user&&m.enabled);
+ const departments=state.departments.filter(d=>d.enabled&&(!dept||d.id===dept)&&(member||deptStats(d).available.length));
+ if(!departments.length||user&&(!member||!deptPeople().some(p=>p.user_id===user))){toastMsg('No eligible members. Check Staff and refresh Departments.');return}
+ const title=member?'Edit department role':'Add department member';
+ const opt=(id,label,sel=false)=>'<option value="'+esc(id)+'" '+(sel?'selected':'')+'>'+esc(label)+'</option>';
+ const peopleFor=id=>member?deptPeople().filter(p=>p.user_id===user):deptStats(departments.find(d=>d.id===id)).available;
+ const options=id=>(member?'':opt('','Choose a member'))+peopleFor(id).map(p=>opt(p.user_id,p.display_name||p.user_id.slice(0,8))).join('');
+ const fixed=member?' disabled':'';
+ modal.innerHTML='<div class="modalhead"><h2>'+title+'</h2><button data-act="close" aria-label="Close">×</button></div><div class="modalbody"><form id="tk-dept-form" class="fieldgrid"><label class="full">Department<select name="department_id" required'+fixed+'>'+departments.map(d=>opt(d.id,d.name)).join('')+'</select></label><label>Staff member<select name="user_id" required'+fixed+'>'+options(departments[0].id)+'</select></label><label>Department role<select name="role" required>'+opt('agent','Member')+opt('hod','Head of department',member?.role==='hod')+'</select></label><div class="note full">Members can take unassigned work. Heads can also assign tickets and work on any ticket in this department.</div><p role="alert" class="full danger"></p><div class="actions full"><button type="button" data-act="close">Cancel</button><button type="submit" class="primary">'+(member?'Save role':'Add member')+'</button></div></form></div>';
+ if(!modal.open)modal.showModal();const f=modal.querySelector('#tk-dept-form');
+ f.elements.department_id.onchange=()=>{f.elements.user_id.innerHTML=options(f.elements.department_id.value)};
+ f.onsubmit=async event=>{
+  event.preventDefault();if(f.dataset.busy)return;
+  const id=f.elements.department_id.value,person=f.elements.user_id.value,role=f.elements.role.value;
+  const fail=msg=>{f.querySelector('[role="alert"]').textContent=msg};
+  if(!canManageDepartments()||uid!==t.currentUserId()||!state.loaded||state.membersError||!departments.some(d=>d.id===id)||!peopleFor(id).some(p=>p.user_id===person)||!['agent','hod'].includes(role)||member&&(member.department_id!==id||member.user_id!==person||!state.members.includes(member)))return fail('Check the selected team and staff member. Refresh if membership changed.');
+  if(member&&member.role===role){modal.close();return}
+  const submit=f.querySelector('button[type="submit"]');submit.disabled=true;f.dataset.busy='1';
   try{
-   await t.departmentMemberInsert({department_id:d.department_id,user_id:d.user_id,role:d.role,enabled:true});
-   modal.close();await refresh();R();toastMsg("Member added.");
-  }catch(err){toastMsg(genericError(err))}
+   if(member)await t.departmentMemberUpdate(id,person,{role});
+   else await t.departmentMemberInsert({department_id:id,user_id:person,role,enabled:true});
+  }catch(err){fail(/23505|duplicate/i.test(err.message)?'Already on this team. Refresh to edit or reinstate the member.':genericError(err));delete f.dataset.busy;submit.disabled=false;return}
+  if(uid!==t.currentUserId())return;
+  if(modal.contains(f))modal.close();state.expandedDepartments.add(id);await refresh();if(uid===t.currentUserId()){R();toastMsg(member?'Department role updated.':'Member added.')}
  };
 }
 async function toggleMember(departmentId,userId,enable){
+ if(!canManageDepartments()||!state.loaded||state.membersError||state.memberBusy||!['0','1'].includes(enable))return;
+ const d=state.departments.find(x=>x.enabled&&x.id===departmentId),uid=t.currentUserId();if(!d)return;
+ const row=deptStats(d),member=row.members.find(m=>m.user_id===userId),on=enable==='1';
+ if(!member||member.enabled===on)return;
+ if(on&&!deptPeople().some(s=>s.user_id===userId)){toastMsg('This staff account needs an active Department role.');return}
+ const prompt=(on?'Reinstate ':'Deactivate ')+staffName(userId)+' as '+deptLabel(member.role)+' in '+d.name+'?';
+ if(!confirm(prompt+(on?'':' Ticket history will be kept.')))return;
+ state.memberBusy=true;
  try{
-  await t.departmentMemberUpdate(departmentId,userId,{enabled:enable==="1"});
-  await refresh();R();toastMsg(enable==="1"?"Member reinstated.":"Member deactivated. History is preserved.");
- }catch(err){toastMsg(genericError(err))}
+  if(!on){
+   const tickets=await t.loadTicketMetrics();
+   if(tickets.some(x=>x.department_id===departmentId&&x.owner_id===userId&&x.status!=='Completed')){toastMsg('Reassign open tickets before deactivating this member.');return}
+  }
+  if(uid!==t.currentUserId()||!canManageDepartments())return;
+  await t.departmentMemberUpdate(departmentId,userId,{enabled:on});
+  if(uid!==t.currentUserId())return;state.expandedDepartments.add(departmentId);await refresh();R();toastMsg(on?'Member reinstated.':'Member deactivated. History is preserved.');
+ }catch(err){toastMsg(genericError(err))}finally{state.memberBusy=false}
 }
 function notificationKind(n){
  // Classified from the ticket event this notification points at.
@@ -413,6 +472,7 @@ function ticketActions(tk){
   }
  }
  if(admin||hod)add('assign',tk.owner_id?'Reassign owner':'Assign owner');
+ else if(member&&!tk.owner_id)add('claim','Assign to me');
  if(work||reviewer||admin)add('follow_up','Set follow-up');
  if(member||reviewer||admin){add('comment','Add comment');add('evidence','Add evidence link')}
  if(tk.status==='Ready for Review'&&reviewer&&!own){
@@ -483,6 +543,7 @@ function newTicketForm(prefill={}){
   '<label>Creator / model *<select name="creator_id" required><option value="">Choose an active creator</option>'+creators.map(c=>'<option value="'+esc(c.id)+'">'+esc(c.display_name)+'</option>').join("")+'</select></label>'+
   (isAdmin&&!dedicated&&state.delegates?.length?'<label>On behalf of an assigned CCM (optional)<select name="requester_id"><option value="">Myself</option>'+state.staff.filter(s=>s.enabled&&s.role==="ccm").map(s=>'<option value="'+esc(s.user_id)+'">'+esc(s.display_name||s.user_id)+'</option>').join("")+'</select></label>':"")+
   '<label>Department *<select name="department_id" id="tk-new-dept" required>'+deptOptions.map(d=>'<option value="'+esc(d.id)+'">'+esc(d.name)+'</option>').join("")+'</select></label>'+
+  (isAdmin?'<div class="note warning full" id="tk-team-hint" role="status" hidden></div>':'')+
   '<label>Request type *<select name="template_id" id="tk-new-template" required></select></label>'+
   '<label>Priority *<select name="priority" id="tk-new-priority" required></select><small id="tk-priority-help">'+esc(PRIORITY_INFO.Normal)+'</small></label>'+
   '<label class="full">Title *<input name="title" type="text" maxlength="150" required></label>'+
@@ -516,6 +577,8 @@ function newTicketForm(prefill={}){
  };
  const syncTemplates=()=>{
   const dept=f.elements.department_id.value;
+  const hint=isAdmin&&document.querySelector('#tk-team-hint');
+  if(hint){hint.hidden=!state.membersError&&isStaffed(dept);hint.textContent=state.membersError?'Staffing could not be checked.':'This department has no active member. You can save the ticket and assign it after staffing the team.'}
   const list=state.templates.filter(x=>x.department_id===dept && (x.code==='content_request'?canContent:!dedicated));
   f.elements.template_id.innerHTML=list.map(x=>'<option value="'+esc(x.id)+'">'+esc(x.name)+'</option>').join("");
   syncFields();
@@ -599,23 +662,27 @@ function whatsappForm(){
   toastMsg("Draft extracted — review every field before submitting.");
  };
 }
-async function handleCommand(action){
- const tk=detailTicket(),uid=t.currentUserId();if(!tk||state.error||!ticketActions(tk).includes('data-tk-cmd="'+action+'"'))return;
+async function handleCommand(action,queueId=''){
+ const current=()=>queueId?state.tickets.find(x=>x.id===queueId):detailTicket();
+ const tk=current(),uid=t.currentUserId();if(!tk||!state.loaded||state.error||!ticketActions(tk).includes('data-tk-cmd="'+action+'"'))return;
  const modal=document.querySelector('#modal'),field=(key,label,kind='text',required=true)=>'<label class="full">'+label+(required?' *':'')+(kind==='area'?'<textarea rows="3" name="'+key+'"':'<input type="'+kind+'" name="'+key+'"')+(required?' required':'')+(kind==='area'?'></textarea>':'>')+'</label>',options=(key,label,values)=>'<label class="full">'+label+' *<select name="'+key+'" required><option value="">Choose…</option>'+values.map(([v,l])=>'<option value="'+esc(v)+'">'+esc(l)+'</option>').join('')+'</select></label>';
  const follow=field('follow_up_at','Next follow-up','datetime-local'),reason=field('reason','Reason','area');
  let roster=[];
  if(action==='assign'){
   try{roster=await t.ticketDepartmentRoster(tk.department_id)||[]}catch{toastMsg('Department members could not be loaded.');return}
-  if(!roster.length){toastMsg('Add an enabled department member in Departments first.');return}
+  if(uid!==t.currentUserId()||tk!==current())return;
+  roster=roster.filter(person=>person.user_id!==tk.owner_id);
+  if(!roster.length){toastMsg(tk.owner_id?'No other eligible owner is available in this department.':'Add an enabled department member in Departments first.');return}
  }
- if(t.currentUserId()!==uid||tk!==detailTicket())return;
+ if(t.currentUserId()!==uid||tk!==current())return;
  const choices=state.staff.filter(s=>s.enabled&&s.role==='ccm'&&s.user_id!==tk.requester_id).map(s=>[s.user_id,s.display_name||'CCM']);
  const forms={
   ack:['Acknowledge ticket','Confirm receipt of this request.'],start:[tk.actioned_at?'Resume work':'Start work','Move this request into progress.'],
   review:['Submit for review',field('resolution','Delivered outcome','area')+field('result_impact','Measured result','area',false)],
   comment:['Add internal comment',field('body','Comment','area')],evidence:['Add internal evidence',field('label','Evidence label')+field('url','Link','url')],follow_up:['Set follow-up',follow],
   waitflag:['Waiting or blocked',options('status','Status',['Waiting on Creator','Waiting on Department','Blocked'].map(x=>[x,x]))+reason+follow],
-  assign:['Assign owner',options('owner_id','Department member',roster.map(s=>[s.user_id,(s.display_name||'Staff member')+' · '+s.department_role]))],
+  claim:['Assign to me','<p class="full">You will own this ticket in '+esc(departmentName(tk.department_id))+'.</p>'],
+  assign:[tk.owner_id?'Reassign owner':'Assign owner','<p class="full">'+esc(departmentName(tk.department_id))+' · Current owner '+esc(staffName(tk.owner_id))+'</p>'+options('owner_id','Department member',roster.map(s=>[s.user_id,(s.display_name||'Staff member')+' · '+deptLabel(s.department_role)]))],
   creator_approval:['Record creator approval',field('evidence','Approval evidence or link','area')],
   verify:['Verify and close','<label class="full check"><input type="checkbox" name="confirmed" required>I have checked the delivered work and confirm this ticket is complete.</label>'],
   return:['Return for changes',reason],handover:['Hand over to CCM',options('to_user_id','Covering CCM',choices)+field('starts_at','Coverage begins','datetime-local')+field('ends_at','Coverage ends','datetime-local')+field('note','Handover note','area')]
@@ -624,19 +691,21 @@ async function handleCommand(action){
  if(!modal.open)modal.showModal();const f=modal.querySelector('#live-ticket-action');
  f.onsubmit=async e=>{
   e.preventDefault();if(f.dataset.busy)return;const problem=f.querySelector('[role="alert"]'),fail=msg=>{problem.textContent=msg};
-  if(uid!==t.currentUserId()||tk!==detailTicket()||!ticketActions(tk).includes('data-tk-cmd="'+action+'"'))return fail('The ticket or your access changed. Close and refresh.');
+  if(uid!==t.currentUserId()||tk!==current()||!ticketActions(tk).includes('data-tk-cmd="'+action+'"'))return fail('The ticket or your access changed. Close and refresh.');
   const p=Object.fromEntries(new FormData(f));for(const k of Object.keys(p)){p[k]=p[k].trim();if(!p[k]&&k!=='result_impact')return fail('Complete all required fields.')}
   for(const k of ['starts_at','ends_at','follow_up_at'])if(k in p){const d=new Date(p[k]);if(!Number.isFinite(d.getTime()))return fail('Enter a valid date and time.');p[k]=d.toISOString()}
   if(p.follow_up_at&&Date.parse(p.follow_up_at)<=Date.now())return fail('Choose a future follow-up.');
   if(action==='handover'&&!(Date.parse(p.ends_at)>Math.max(Date.now(),Date.parse(p.starts_at))))return fail('Coverage must end after it starts and in the future.');
   if(action==='evidence'&&!/^https?:\/\//i.test(p.url))return fail('Use an HTTP or HTTPS link.');
   if(['evidence','comment'].includes(action))p.visibility='internal';
+  if(action==='assign'&&!roster.some(s=>s.user_id===p.owner_id))return fail('Select an eligible member of this department.');
+  if(action==='claim')p.owner_id=uid;
   if(action==='verify'){if(!f.elements.confirmed.checked)return fail('Confirm the work has been checked.');p.confirmed=true}
   const status={ack:'Acknowledged',start:'In Progress',review:'Ready for Review'}[action];if(status)p.status=status;
   f.dataset.busy='1';const submit=f.querySelector('button[type="submit"]');submit.disabled=true;
-  try{await t.ticketCommand(tk.id,tk.version,status||action==='waitflag'?'transition':action,p)}catch(err){fail(genericError(err));delete f.dataset.busy;submit.disabled=false;return}
+  try{await t.ticketCommand(tk.id,tk.version,status||action==='waitflag'?'transition':action==='claim'?'assign':action,p)}catch(err){fail(genericError(err));delete f.dataset.busy;submit.disabled=false;return}
   if(uid!==t.currentUserId())return;if(modal.contains(f))modal.close();await refresh();
-  if(uid!==t.currentUserId())return;if(!state.error&&state.detailId===tk.id)await loadDetail(tk.id);R();toastMsg(state.error?'Update saved. Refresh the ticket list.':'Ticket updated.');
+  if(uid!==t.currentUserId())return;if(!queueId&&!state.error&&state.detailId===tk.id)await loadDetail(tk.id);R();toastMsg(state.error?'Update saved. Refresh the ticket list.':'Ticket updated.');
  };
 }
 export function createLiveTicketing(ctx){
@@ -691,7 +760,7 @@ export function createLiveTicketing(ctx){
   handleCommand,
   attachments:()=>att(),
   reset(){
-   loadNo++;detailNo++;Object.assign(state,{history:[],calendar:null,delegates:[],coverage:[],coverageError:false,membersError:false,iwAccounts:[],myDayScope:'My work',personalSearch:'',personalStage:'all',refreshedAt:0});
+   loadNo++;detailNo++;Object.assign(state,{expandedDepartments:new Set(),memberBusy:false,deptQuery:'',deptScope:'',history:[],calendar:null,delegates:[],coverage:[],coverageError:false,membersError:false,iwAccounts:[],myDayScope:'My work',personalSearch:'',personalStage:'all',refreshedAt:0});
    state.loaded=false;state.loading=false;state.error=null;
    state.tickets=[];state.templates=[];state.departments=[];state.slaRules=[];state.members=[];state.staff=[];state.creators=[];
    state.notifications=[];state.portfolio=[];state.workload=[];state.recurring=[];
