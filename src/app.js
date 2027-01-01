@@ -189,12 +189,36 @@ document.addEventListener('change',e=>{const el=e.target,d=el.dataset,c=hubState
   if(el.hasAttribute('data-wk-edit')){wkEdit(el);return}
   const step=el.dataset.wkStep;wkChange(step==='refresh'?hubState.week:step==='0'?mondayHub():wkShift(hubState.week,Number(step)));
  });
+
+ const pendingProfileWeeks=new Map();
  function wkProfile(c){
   if(!signedIn())return '';
-  const buttons=[['ccm-scoring','Weekly scoring'],['quotas','Quotas']].filter(([id])=>hubLevel(id)>0).map(([id,label])=>btn(label,'data-wk-profile="'+id+'" data-wk-id="'+esc(c.id)+'" data-wk-name="'+esc(c.display_name)+'"','small'));
-  return buttons.length?'<div class="inline" style="flex-wrap:wrap;margin:12px 0"><strong>This week</strong>'+buttons.join('')+'</div>':'';
+  const modules=[['ccm-scoring','CCM score'],['quotas','Quotas']].filter(([id])=>hubLevel(id)>0);
+  if(!modules.length)return '';
+  const uid=hubUid(),week=mondayHub();
+  queueMicrotask(()=>{
+   const root=document.querySelector('[data-v360]');if(!root||root.dataset.v360!==String(c.id))return;
+   modules.forEach(async([id])=>{
+    const slot=root.querySelector('[data-v360-week="'+id+'"]');
+    const valid=()=>slot?.isConnected&&signedIn()&&hubUid()===uid&&hubLevel(id)>0;
+    if(!valid())return;
+    try{
+     const key=[uid,week,id].join('/');
+     if(!pendingProfileWeeks.has(key))pendingProfileWeeks.set(key,hubRpc('ccm_hub_week',{p_module:id,p_week:week,p_data:null}).finally(()=>pendingProfileWeeks.delete(key)));
+     const res=await pendingProfileWeeks.get(key);if(!valid())return;
+     const rows=res.rows.filter(r=>r.creator_id===c.id);
+     if(!res.creators.some(a=>a.id===c.id)){slot.textContent='Unavailable';return}
+     if(id==='ccm-scoring')slot.textContent=rows.length?wkMean(rows)+' / 10':'Awaiting review';
+     else{
+      const tracked=rows.filter(r=>r.target>0&&r.observed!=null&&Number(r.observed)>0);
+      slot.textContent=!rows.length?'No targets set':rows.length+(rows.length===1?' target':' targets')+(tracked.length?' · '+tracked.filter(r=>Number(r.observed)>=Number(r.target)).length+' of '+tracked.length+' tracked met':' · Awaiting results');
+     }
+    }catch{if(valid())slot.textContent='Unable to load'}
+   });
+  });
+  const rows=modules.map(([id,label])=>'<div class="v360-row">'+btn(label+' →','data-wk-profile="'+id+'" data-wk-id="'+esc(c.id)+'" data-wk-name="'+esc(c.display_name)+'"','v360-link')+'<strong data-v360-week="'+id+'">Loading…</strong></div>').join('');
+  return '<section class="panel v360-card"><div class="v360-title"><h2>This week</h2></div><p class="muted">Week of '+wkDate(week)+'</p>'+rows+'</section>';
  }
-
 function canCreateContent(){return signedIn()&&['ccm','admin'].includes(currentRole())&&hubLevel('content-requests')>1}
 function hubContent(creatorId='',embedded=false){
  const s=liveTicketing.getState(),tpl=s.templates.find(t=>t.code==='content_request'&&t.enabled);
@@ -605,7 +629,7 @@ function marketingCoverage(){
 }
 
 const DISPATCH={
- hubAccess:()=>accessView(),workspaceProfile:()=>liveCreatorProfile?liveTicketing.creatorProfile(liveCreatorProfile):creatorMaster.view(),
+ hubAccess:()=>accessView(),workspaceProfile:()=>liveCreatorProfile?(creatorMaster.ticketView(liveCreatorProfile)||liveTicketing.creatorProfile(liveCreatorProfile)):creatorMaster.view(),
  overview:()=>signedIn()?hubOverview():overview(),
  myDay:()=>signedIn()?liveTicketing.myDay():myDay(),
  myTickets:()=>signedIn()?liveTicketing.myTicketsPage():tickets(),
@@ -684,7 +708,7 @@ switch(d.ops){case"search":if(signedIn()){if(routeAllowed('global-search'))go('g
 document.addEventListener("change",e=>{let d=e.target.dataset;if(d.notifyPref){db.ops.prefs[d.notifyPref]=e.target.checked;persist();toast("Notification preference saved")}if(d.subtaskToggle!==undefined){let t=db.tickets.find(t=>t.id===detailId),s=t?.subtasks[+d.subtaskToggle];if(s){s.done=e.target.checked;audit(t,(s.done?"Completed":"Reopened")+" subtask: "+s.title);if(t.status==="Ready for Review"&&!s.done)update(t,{status:"In Progress",creatorApproved:false},"Checklist reopened");persist();showTicket(t.id)}}});
 
 const historical=createHistorical({render,head,button:btn,kpi,table,getPage:()=>page,getActor:()=>actor,toast});
-document.addEventListener("ccm-signedout",()=>{bootPage=true;liveCreatorProfile=null;if(modal.open)modal.close();historical.setSignedOut();liveTicketing.attachments().cleanup();liveTicketing.reset();linkHealthLive.reset();collectionLive.reset();inflowwLive.reset();socialLive.reset();revenueLive.reset();modelCalendarLive.reset();ppvLive.reset();ppvScripts.reset();if(LIVE_PAGES.includes(page)||["my-tickets","all-tickets","approvals","notifications","link-health","link-dashboard","needs-attention","link-import","link-history","link-metrics","collection-targets","infloww-preview","infloww-revenue","revenue-performance","ppv","scripts"].includes(page))page="overview";render()});const creatorMaster=createCreatorMaster({weekPanel:wkProfile,contentPanel:id=>signedIn()&&hubLevel('content-requests')>0?combinedContent(id):'',render,head,button:btn,kpi,table,toast,showModal,label,input,area,select,btn,modal});liveTicketing.setProfilePpv(creatorMaster.profilePpv);
+document.addEventListener("ccm-signedout",()=>{bootPage=true;liveCreatorProfile=null;if(modal.open)modal.close();historical.setSignedOut();liveTicketing.attachments().cleanup();liveTicketing.reset();linkHealthLive.reset();collectionLive.reset();inflowwLive.reset();socialLive.reset();revenueLive.reset();modelCalendarLive.reset();ppvLive.reset();ppvScripts.reset();if(LIVE_PAGES.includes(page)||["my-tickets","all-tickets","approvals","notifications","link-health","link-dashboard","needs-attention","link-import","link-history","link-metrics","collection-targets","infloww-preview","infloww-revenue","revenue-performance","ppv","scripts"].includes(page))page="overview";render()});const creatorMaster=createCreatorMaster({weekPanel:wkProfile,ticketPanel:id=>liveTicketing.profileTickets(id),contentPanel:id=>signedIn()&&hubLevel('content-requests')>0?combinedContent(id):'',render,head,button:btn,kpi,table,toast,showModal,label,input,area,select,btn,modal});liveTicketing.setProfilePpv(creatorMaster.profilePpv);
 const socialIntelligence=createSocialIntelligence({getDb:()=>db,getActor:()=>actor,getPage:()=>page,persist,render,head,btn,kpi,table,select,label,input,area,showModal,toast,modal,download,newForm,notify,ccms,owners});
 const linkHealth=createLinkHealth({getDb:()=>db,getActor:()=>actor,getPage:()=>page,persist,render,head,btn,kpi,table,select,label,input,area,showModal,toast,modal,download,newForm,actorOptions,ccms});
 document.addEventListener("click",e=>{let x=e.target.closest("[data-si-creator]");if(x){socialIntelligence.showCreator(x.dataset.siCreator);go("Social Intelligence")}});
@@ -842,6 +866,15 @@ function ssPosts(data,f){
  return '<div class="ssh-posts" tabindex="-1">'+nav+data.posts.map((r,i)=>{const v=r.cells;return '<article><div><b>'+esc(r.creator)+'</b> · '+esc(v[1])+' · '+ssLink(v[3],v[2])+'<small>'+esc([v[6],v[12],v[24]||'Unspecified',v[26]].filter(Boolean).join(' · '))+'</small></div><div class="ssh-summary">'+esc(v[14]||v[22]||'No caption')+'<small>'+esc(v[16]||'—')+' impressions · '+esc(v[17]||'—')+' engagements</small></div>'+ssLink(v[15],'Post')+'<button type="button" data-ssh="detail" data-key="'+i+'" class="small">Details</button></article>'}).join('')+'</div>';
 }
 
+
+function ssOverview(s){
+ const f=s.filters,filtered=Object.keys(f).some(k=>!['week','offset'].includes(k)&&f[k]);
+ const w=s.data.weeks[0];if(!w)return '<p class="muted">'+(filtered?'No posts match these filters.':'No matched posts in the import.')+'</p>';
+ const start=w.week_start,end=ssDay(start,6),cut='2026-12-31';
+ const partial=end>cut||(f.from&&f.from>start)||(f.to&&f.to<end);
+ const range=ssDate(start)+' – '+ssDate(end>cut?cut:end)+' '+start.slice(0,4);
+ return '<p class="muted">'+(filtered?'Filtered results':'Latest week with posts')+' · '+esc(range)+(partial?' · Partial week':'')+'</p><div class="v360-social">'+[['posts','Posts'],['impressions','Impressions'],['engagements','Engagements']].map(([k,label])=>'<div><small class="muted">'+label+'</small><strong>'+ssNum(w[k])+'</strong>'+(Number(w['missing_'+k])>0?'<small class="muted">Partial data</small>':'')+'</div>').join('')+'</div>';
+}
 function ssView(s){
  const {data,filters:f,all,open}=s,o=data.options;
  const select=(k,title)=>'<label>'+title+'<select name="'+k+'"><option value="">All</option>'+(o[k]||[]).filter(Boolean).map(value=>'<option '+(f[k]===value?'selected ':'')+'value="'+esc(value)+'">'+esc(value)+'</option>').join('')+'</select></label>';
@@ -864,13 +897,13 @@ if(typeof customElements!=='undefined'&&!customElements.get('ccm-social-weeks'))
    if(last.pending)this.load();else if(last.data)this.draw();else this.load();
   }
   valid(){return this.isConnected&&signedIn()&&last===this.state&&hubUid()===this.state.user&&(this.state.creator||routeAllowed('tracking-links'))}
-  draw(scroll=false){if(!this.valid())return;this.innerHTML=ssView(this.state);if(scroll)this.querySelector('.ssh-posts')?.focus()}
+  draw(scroll=false){if(!this.valid())return;this.innerHTML=ssView(this.state);const slot=this.closest?.('[data-v360]')?.querySelector('[data-v360-social]');if(slot)slot.innerHTML=ssOverview(this.state);if(scroll)this.querySelector('.ssh-posts')?.focus()}
   async load(scroll=false){
    const s=this.state;if(!this.valid())return;
    this.innerHTML='<h2>Weekly social history</h2><p role="status">Loading weekly results…</p>';
    const pending=s.pending||hubRpc('ccm_tracking_history',{p_creator:s.creator,p_filters:s.filters});s.pending=pending;
    try{const data=await pending;if(!this.valid()||s.pending!==pending)return;if(!data?.options||!Array.isArray(data.weeks))throw Error('Invalid history');s.data=data;s.at=Date.now();this.draw(scroll)}
-   catch{if(this.valid()){s.data=null;this.innerHTML='<h2>Weekly social history</h2><p role="alert">Unable to load weekly history. <button data-ssh="reload">Retry</button> <button data-ssh="clear">Reset filters</button></p>'}}
+   catch{if(this.valid()){s.data=null;const slot=this.closest?.('[data-v360]')?.querySelector('[data-v360-social]');if(slot)slot.textContent='History unavailable. Open View history to retry.';this.innerHTML='<h2>Weekly social history</h2><p role="alert">Unable to load weekly history. <button data-ssh="reload">Retry</button> <button data-ssh="clear">Reset filters</button></p>'}}
    finally{if(this.isConnected&&s.pending===pending)s.pending=null}
   }
   apply(form){const f=Object.fromEntries(new FormData(form));if(f.from&&f.to&&f.from>f.to){toast('Choose a valid date range');return}const s=this.state;s.filters=f;s.open=false;s.all=Object.values(f).some(Boolean);this.load()}
