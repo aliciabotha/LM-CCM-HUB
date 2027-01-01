@@ -9,10 +9,17 @@ const transport={currentRole:()=>role,currentUserId:()=>uid,signedIn:()=>!!uid,l
 for(const name of ['loadInflowwAccounts','loadSlaRules','loadTicketNotifications','loadTicketPortfolio','loadTicketWorkload','loadTicketRecurring'])transport[name]=async()=>[];
 let form={},alert={},submit={};const modal={showModal(){this.open=true},close(){this.open=false},contains:()=>true,querySelector:()=>form};
 const document={querySelector:()=>modal};function FormData(){return Object.entries(inputs)}
-const mod=Function('t','creatorPhoto','document','FormData','createAttachments', 'confirm',src+';return {createLiveTicketing,ticketActions,covering}')(transport,()=>'',document,FormData,()=>({load:async()=>{},panel:()=>''}),()=>true);
+const mod=Function('t','creatorPhoto','document','FormData','createAttachments', 'confirm',src+';return {createLiveTicketing,ticketActions,covering,prepareRoster,drawRoster,planFromSources}')(transport,()=>'',document,FormData,()=>({load:async()=>{},panel:()=>''}),()=>true);
 const api=mod.createLiveTicketing({toast:()=>{},render:()=>{},canContent:()=>true,canReadHistory:()=>role==='admin'}),s=api.getState();
 await api.boot();assert.equal(s.loaded,true);assert.match(api.overview(),/Event A/);assert.match(api.overview(),/no active owner/);assert.match(api.ticketsPage(),/data-tk-new/);assert.match(api.myTicketsPage(),/data-tk-new/);
 
+
+// A planning record is neither an authenticated user nor a ticket owner.
+const plan=mod.prepareRoster([{id:'p',name:'Planned CCM'},{id:'linked',name:'Existing CCM',user_id:'uid'}],[{department_id:'content',display_name:'<Planner>',source:'profile_header',source_count:2},{department_id:'ppv',display_name:'Calendar tech',source:'calendar',source_count:8},{department_id:'content',display_name:'Existing user',linked_user_id:'uid'}],[{id:'active',display_name:'Creator A',status:'active',ccm_name_id:'p'},{id:'gone',display_name:'Archived creator',status:'active',archived_at:'date',ccm_name_id:'p'}],[{creator_id:'active',ccm:'Different name'}]);
+const html=mod.drawRoster(plan);assert.match(html,/Team roster · 3/);assert.match(html,/No login access/);assert.match(html,/1 active assignment/);assert.match(html,/8 calendar events/);assert.match(html,/&lt;Planner&gt;/);assert.match(html,/Different name/);assert.match(html,/Creator A/);assert.doesNotMatch(html,/Archived creator|Existing user|Existing CCM|<Planner>|data-tk-owner|data-tk-dept-add|data-cm-action/);
+assert.doesNotMatch(mod.drawRoster(plan,true),/Planned CCM/);
+
+const derived=mod.planFromSources([{id:'a',status:'active'},{id:'gone',status:'active',archived_at:'y'}],[{creator_id:'a',content_manager:'Planner'},{creator_id:'gone',content_manager:'Archived only'}],[{creator_id:'a',tech_name:'Neecs'}],[{ppv_tech:'NEECS'},{ppv_tech:'LAV'}]);assert.equal(derived.length,3);assert.equal(derived.find(r=>r.display_name==='Neecs').calendar_events,1);assert.equal(derived.find(r=>r.display_name==='Lav').source,'calendar');
 // Daily operations use isolated fixtures only.
 assert.match(api.overview('Quota panel'),/Quota panel/);
 assert.match(api.overview(),/View request history/);
