@@ -119,3 +119,22 @@ ticket.status='Ready for Review';assert.doesNotMatch(actions(),/Verify and close
 ticket.creator_approved_at=iso(-1);assert.match(actions(),/Verify and close/);await submitAction('verify',{confirmed:'on'});assert.deepEqual(sent.at(-1),['t1',1,'verify',{confirmed:true}]);ticket.status='Completed';assert.equal(actions(),'');assert.doesNotMatch(api.myDay(),/Real brief/);
 api.setFilter('personalSearch','private');api.reset();assert.equal(s.personalSearch,'');assert.equal(s.tickets.length,0);assert.equal(s.history.length,0);assert.equal(s.coverage.length,0);
 console.log('Workspace checks passed for admin, owner, CCM, handovers, history and closure');
+
+// Internal accountability tests use local ticket fixtures only.
+role='admin';uid='me';members=[{user_id:'worker',department_id:'content',role:'hod',enabled:true}];delegations=[];
+const dueSoon={...ticket,id:'phaseF',title:'Review <alert>',priority:'High',status:'In Progress',due_at:iso(235),follow_up_at:iso(360),owner_id:'worker',requester_id:'reviewer',escalation_minutes:240,acknowledged_at:iso(-60),actioned_at:iso(-40),resolution_due_at:iso(235),verified_at:null};
+records=[dueSoon];await api.retry();
+assert.match(api.overview(),/Deadline approaching/);assert.doesNotMatch(api.overview(),/<alert>/);
+assert.doesNotMatch(api.myDay(),/Review &lt;alert&gt;/);api.setDayScope('All tickets');assert.match(api.myDay(),/1 due soon/);
+dueSoon.due_at=iso(245);assert.doesNotMatch(api.notificationsView(),/Deadline approaching/);
+dueSoon.priority='Critical';dueSoon.escalation_minutes=60;assert.match(api.overview(),/Management review/);assert.match(api.myDay(),/1 critical/);
+dueSoon.priority='Normal';dueSoon.due_at=iso(-65);role='department';uid='worker';await api.retry();
+assert.match(api.departmentsView(),/Department head review/);assert.doesNotMatch(api.notificationsView(),/data-tk-scan/);
+role='admin';uid='me';dueSoon.due_at=iso(-125);await api.retry();assert.match(api.departmentsView(),/Management escalation/);
+role='ccm';uid='reviewer';dueSoon.due_at=iso(30);dueSoon.status='Ready for Review';dueSoon.creator_approved_at=null;await api.retry();api.setDayScope('My work');
+assert.match(api.myDay(),/Creator approval needed/);assert.doesNotMatch(api.myDay(),/Verify and close/);dueSoon.creator_approved_at=iso(-1);assert.match(api.myDay(),/Verify and close/);
+s.notifications=[{id:'msg1',ticket_id:'phaseF',recipient_id:'reviewer',created_at:iso(-1),events:{event_type:'hub_reminder',detail:{signals:{verify:'stamp'},level:0}}},{id:'msg2',ticket_id:'phaseF',recipient_id:'reviewer',created_at:iso(-2),events:[{event_type:'hub_reminder',detail:{signals:{},level:2,stages:['action']}}]},{id:'private-msg',recipient_id:'other'}];
+api.setNotifFilter('Reminders');assert.match(api.notificationsView(),/CCM verification needed/);assert.doesNotMatch(api.notificationsView(),/private-msg|Level 2/);
+api.setNotifFilter('Overdue tickets');assert.match(api.notificationsView(),/Action overdue · Level 2/);
+dueSoon.status='Completed';assert.doesNotMatch(api.notificationsView(),/Current priorities/);assert.doesNotMatch(api.myDay(),/Review &lt;alert&gt;/);
+api.reset();console.log('Internal alerts, deadlines, department heads, management, verification, scope and completion passed');
