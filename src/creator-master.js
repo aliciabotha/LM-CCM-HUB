@@ -35,7 +35,7 @@ export function createCreatorMaster({archiveRole=()=>currentRole(),onArchiveChan
  function render(){hostRender();if(expandedCreator&&tab==="Creators")profilePpv.renderAll()}
  if(inviteToken){clearInviteRef();invite={status:"ready"}}
  const isAdmin=()=>currentRole()==="admin";
- const roleLabel=()=>({admin:"Administrator",management:"Management",ccm:"CCM"})[currentRole()]||"Staff";
+ const roleLabel=()=>({admin:"Administrator",management:"Management",ccm:"CCM",department:"Department"})[currentRole()]||"Staff";
  const creator=id=>creators.find(c=>c.id===id);
  const cname=id=>creator(id)?.display_name||"—";
  const membershipsFor=id=>memberships.filter(m=>m.creator_id===id);
@@ -253,7 +253,7 @@ export function createCreatorMaster({archiveRole=()=>currentRole(),onArchiveChan
  function staffView(){
   if(!staffDir.length&&!staffError&&!staffBusy)loadStaffDir();
   if(!nameRoster.length&&!rosterError)loadRoster();
-  let h='<div class="pane"><div class="actions">'+button("Add staff member",'data-cm-action="invite"',"primary")+button("Add CCM name",'data-cm-action="rosteradd"')+button("Refresh",'data-cm-action="staffreload"')+'</div></div>';
+  let h='<div class="pane"><div class="actions">'+button("Add staff member",'data-cm-action="invite"',"primary")+button("Departments",'data-page="departments"')+button("Add CCM name",'data-cm-action="rosteradd"')+button("Refresh",'data-cm-action="staffreload"')+'</div></div>';
   h+='<div class="kpis">'+kpi("Staff members",staffDir.length,staffDir.filter(s=>s.enabled).length+" enabled")+kpi("Pending setup",staffDir.filter(s=>s.enabled&&["temporary","pending"].includes(s.invite_status)).length,"Awaiting password setup")+kpi("Revoked access",staffDir.filter(s=>!s.enabled).length,"Disabled accounts")+kpi("CCM names",nameRoster.length,nameRoster.filter(n=>n.user_id).length+" linked to a login")+'</div>';
   h+=rosterPanel();
   if(staffBusy&&!staffDir.length)return h+'<div class="pane">Loading staff directory…</div>';
@@ -354,7 +354,7 @@ export function createCreatorMaster({archiveRole=()=>currentRole(),onArchiveChan
   try{const data=await staffAdmin(payload);displaySetup(data,payload.email);await loadStaffDir()}finally{if(b)b.disabled=false}
  }
  function inviteForm(){
-  openForm('Add staff member',label('Full name *',input('display_name','','text','required maxlength="80"'))+label('Email *',input('email','','email','required maxlength="254"'))+label('Role',select('role',['ccm','management','admin'],'ccm'))+label('Temporary password *','<input type="password" name="password" required minlength="12" maxlength="128" autocomplete="new-password">')+'<div style="grid-column:1/-1"><p>Use 12–128 characters with uppercase, lowercase, a number and a symbol. Avoid the email name. Share the temporary password privately. The user must change it before entering the Hub.</p><p role="alert" id="add-staff-status"></p></div>',async d=>{
+  openForm('Add staff member',label('Full name *',input('display_name','','text','required maxlength="80"'))+label('Email *',input('email','','email','required maxlength="254"'))+label('Role',select('role',['ccm','department','management','admin'],'ccm'))+label('Temporary password *','<input type="password" name="password" required minlength="12" maxlength="128" autocomplete="new-password">')+'<div style="grid-column:1/-1"><p>Choose the department role for ticket owners. After their first sign-in, add them to a team in Departments.</p><p>Use 12–128 characters with uppercase, lowercase, a number and a symbol. Avoid the email name. Share the temporary password privately. The user must change it before entering the Hub.</p><p role="alert" id="add-staff-status"></p></div>',async d=>{
    const form=document.querySelector('#cm-form'),help=form.querySelector('#add-staff-status'),submit=document.querySelector('button[form="cm-form"]');
    if(submit.disabled)return;submit.disabled=true;help.textContent='Creating account…';
    try{
@@ -367,7 +367,7 @@ export function createCreatorMaster({archiveRole=()=>currentRole(),onArchiveChan
  }
  function staffRoleForm(userId){
   const s=staffDir.find(x=>x.user_id===userId);if(!s)return;
-  openForm("Change role · "+(s.display_name||s.email||"staff member"),label("Role",select("role",["admin","management","ccm"],s.role)),async d=>{
+  openForm("Change role · "+(s.display_name||s.email||"staff member"),label("Role",select("role",["admin","management","ccm","department"],s.role)),async d=>{
    await staffAdmin({action:'update',user_id:userId,role:d.role});
    await loadStaffDir();toast("Role updated.");
   });
