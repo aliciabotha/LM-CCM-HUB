@@ -20,6 +20,7 @@ function toastMsg(msg){if(hooks.toast)hooks.toast(msg);else toastFallback(msg)}
 function toastFallback(msg){let el=document.querySelector("#toast");if(el){el.textContent=msg;el.style.display="block";setTimeout(()=>el.style.display="none",3500)}}
 
 let state={
+ personalSearch:'',personalStage:'all',
  loaded:false,loading:false,error:null,
  tickets:[],templates:[],departments:[],slaRules:[],members:[],staff:[],creators:[],notifications:[],portfolio:[],workload:[],recurring:[],iwAccounts:[],
  filters:{q:"",creator:"",department:"",owner:"",status:"",priority:"",overdue:false,due:""},
@@ -39,7 +40,7 @@ function genericError(err){
  if(/row-level security|permission denied|42501/i.test(m))return "Your role does not allow this action.";
  return "The request could not be completed. Please try again.";
 }
-function isOverdue(tk){return Boolean(tk&&(tk.overdue||(tk.due_at&&tk.status!=="Completed"&&new Date(tk.due_at)<new Date())))}
+function isOverdue(tk){return Boolean(tk&&tk.status!=="Completed"&&(tk.overdue||(tk.due_at&&new Date(tk.due_at)<new Date())))}
 function isFollowUpDue(tk){return Boolean(tk.follow_up_at&&tk.status!=="Completed"&&new Date(tk.follow_up_at)<=new Date())}
 
 let attachments=null;
@@ -96,6 +97,47 @@ function statusBadge(s){const kind=s==="Completed"?"green":s==="Blocked"?"red":[
 function priorityBadge(p){return badge(p,{Critical:"red",High:"amber",Normal:"",Low:"gray"}[p]||"")}
 function overdueBadge(tk){return isOverdue(tk)?badge("Overdue","red"):""}
 
+
+function matchesTicket(tk,query){
+ const q=String(query||'').toLowerCase().trim();
+ return !q||['#'+tk.ticket_no,tk.title,tk.description,tk.creator_name,tk.request_type,tk.status,tk.priority,departmentName(tk.department_id),staffName(tk.requester_id),staffName(tk.owner_id)].join(' ').toLowerCase().includes(q);
+}
+function personalTickets(){
+ const today=localDay(Date.now());
+ return state.tickets.filter(x=>{
+  if(!mine(x)||!matchesTicket(x,state.personalSearch))return false;
+  if(state.personalStage==='all')return true;
+  if(state.personalStage==='completed')return x.status==='Completed';
+  if(x.status==='Completed')return false;
+  switch(state.personalStage){
+   case 'late':return isOverdue(x);
+   case 'today':return dateKey(x.due_at)===today&&!isOverdue(x);
+   case 'follow':return isFollowUpDue(x)||dateKey(x.follow_up_at)===today;
+   case 'review':return x.status==='Ready for Review';
+   case 'blocked':return x.status==='Blocked';
+   default:return true;
+  }
+ });
+}
+function personalBar(){
+ const options=[['all','All my tickets'],['open','Open'],['late','Overdue'],['today','Due today'],['follow','Follow-ups due'],['review','Ready for review'],['blocked','Blocked'],['completed','Completed']];
+ return '<section class="panel actions" style="margin-bottom:12px;flex-wrap:wrap"><input type="search" style="flex:1 1 240px;min-width:0" placeholder="Search by ticket, creator or department" aria-label="Search my tickets" data-tk-filter="personalSearch" value="'+esc(state.personalSearch)+'"><select style="width:auto" data-tk-filter="personalStage" aria-label="My ticket status">'+options.map(([value,label])=>'<option value="'+value+'" '+(value===state.personalStage?'selected':'')+'>'+label+'</option>').join('')+'</select>'+btn('Clear','data-tk-clear','small')+'</section>';
+}
+function queueResult(mode){
+ const personal=mode==='personal',rows=personal?personalTickets():filtered();
+ if(!rows.length)return '<section class="panel" role="status">No tickets match these filters. '+btn('Clear filters','data-tk-clear','small')+'</section>';
+ return mode==='board'&&state.overviewMode!=='table'?boardLanes(rows):ticketTable(rows,personal?'My requests':'Tickets');
+}
+function emptyQueue(personal=false){
+ const title=personal?'No tickets involve you yet':'No tickets are visible yet';
+ const message=personal?'Requests you submit, own or cover will appear here.':canCreate()?'Choose New request to log work for an active creator.':'Work shared with your team will appear here.';
+ const history=hooks.canReadHistory?.()?btn('View request history','data-ops-history','small'):'';
+ return '<section class="panel"><h2>'+title+'</h2><p class="muted">'+message+'</p><div class="actions">'+(personal?btn('All tickets','data-page="all-tickets"','small'):'')+history+'</div></section>';
+}
+function setQueueFilter(k,v){
+ if(k==='personalSearch'||k==='personalStage')state[k]=v;
+ else state.filters[k]=v;
+}
 function filtered(){
  let q=(state.filters.q||"").toLowerCase().trim();
  return state.tickets.filter(tk=>{
@@ -106,7 +148,7 @@ function filtered(){
   if(state.filters.priority&&tk.priority!==state.filters.priority)return false;
   if(state.filters.overdue&&!isOverdue(tk))return false;
   if(state.filters.due&&!(tk.due_at&&dateKey(tk.due_at)<=state.filters.due))return false;
-  return !q||[tk.ticket_no,tk.title,tk.description,tk.creator_name,tk.request_type,departmentName(tk.department_id),staffName(tk.requester_id),staffName(tk.owner_id)].join(" ").toLowerCase().includes(q);
+  return matchesTicket(tk,q);
  });
 }
 function detailTicket(){return state.tickets.find(x=>x.id===state.detailId)||null}
@@ -169,27 +211,27 @@ function todayActivity(){
  if(cal&&cal.day===localDay(Date.now()))body='<p>'+cal.events.length+' events · '+cal.complaints+' complaints · '+cal.notes+' notes</p>'+cal.events.slice(0,3).map(e=>'<div class="listitem"><strong>'+esc(e.model_name||'Creator')+'</strong><span>'+esc(e.event_name||'Event')+'</span></div>').join('');
  return '<section class="panel"><h2>Creator activity today</h2>'+body+btn('Open model calendar','data-page="model-calendar"','small')+'</section>';
 }
-function overview(){
+function overview(weekly=''){
  if(state.error)return head('Operations overview','Tickets are unavailable.',btn('Retry','data-tk-retry'));
  if(!state.loaded)return '<div role="status">Loading ticket activity…</div>';
  const open=state.tickets.filter(x=>x.status!=='Completed'),creators=state.creators.filter(c=>!c.archived_at&&c.status==='active'),ids=new Set(creators.map(c=>c.id));
  const late=open.filter(isOverdue),review=open.filter(x=>x.status==='Ready for Review'),approval=review.filter(x=>x.approval_required&&!x.creator_approved_at),unowned=open.filter(x=>!x.owner_id);
  let h=head('Operations overview','Live work visible to you · Updated '+fmt(state.refreshedAt),topActions());
  h+='<div class="kpis">'+kpi('Active creators',creators.length,state.iwUnavailable?'Infloww accounts unavailable':state.iwAccounts.filter(a=>!a.archived_at&&ids.has(a.creator_id)).length+' linked Infloww accounts')+kpi('Open tickets',open.length,unowned.length+' unassigned')+kpi('Overdue',late.length,open.filter(isFollowUpDue).length+' follow-ups due')+kpi('Ready for review',review.length,approval.length+' need creator approval')+'</div>'+teamSetup();
- const urgent=open.filter(x=>isOverdue(x)||isFollowUpDue(x)||x.status==='Ready for Review'||x.status==='Blocked'||!x.owner_id).sort((a,b)=>Number(isOverdue(b))-Number(isOverdue(a))||Date.parse(a.due_at)-Date.parse(b.due_at));
- h+='<div class="grid" style="margin-bottom:14px"><section class="panel"><h2>Needs attention</h2>'+(urgent.length?urgent.slice(0,4).map(x=>'<div class="listitem">'+btn(esc(x.creator_name)+' · '+esc(x.title),'data-tk="'+esc(x.id)+'"','ticket-title')+badge(isOverdue(x)?'Overdue':x.status==='Ready for Review'?'Review':isFollowUpDue(x)?'Follow-up':x.status==='Blocked'?'Blocked':'Unassigned','amber')+'</div>').join(''):'<p class="muted">No work needs attention right now.</p>')+'<div class="actions">'+btn('My Day','data-page="my-day"','small')+btn('Approvals','data-page="approvals"','small')+btn('All tickets','data-page="all-tickets"','small')+'</div></section>'+todayActivity()+'</div>';
- if(!state.tickets.length)return h+'<section class="panel"><h2>Ticket activity</h2><p>No tickets are visible yet. '+(canCreate()?'Choose New request to log the first one.':'Requests in your queue will appear here.')+'</p></section>';
- const rows=filtered();
- return h+'<h2>Ticket board</h2>'+filterBar()+'<div class="overview-switch" role="group" aria-label="Layout">'+['kanban','table'].map(m=>btn(m==='kanban'?'Kanban':'Table','data-tk-overview="'+m+'" aria-pressed="'+(state.overviewMode===m)+'"',state.overviewMode===m?'selected':'')).join('')+'</div><div id="tk-results" data-mode="board">'+(state.overviewMode==='table'?ticketTable(rows,'Tickets'):boardLanes(rows))+'</div>';
+ const urgent=open.filter(x=>isOverdue(x)||isFollowUpDue(x)||x.ack_overdue||x.action_overdue||x.resolution_overdue||x.status==='Ready for Review'||x.status==='Blocked'||!x.owner_id).sort((a,b)=>Number(isOverdue(b))-Number(isOverdue(a))||Date.parse(a.due_at)-Date.parse(b.due_at));
+ h+='<div class="grid" style="margin-bottom:14px"><section class="panel"><h2>Needs attention</h2>'+(urgent.length?urgent.slice(0,4).map(x=>'<div class="listitem">'+btn(esc(x.creator_name)+' · '+esc(x.title),'data-tk="'+esc(x.id)+'"','ticket-title')+badge(isOverdue(x)?'Overdue':x.status==='Ready for Review'?'Review':isFollowUpDue(x)?'Follow-up':x.status==='Blocked'?'Blocked':x.ack_overdue||x.action_overdue||x.resolution_overdue?'SLA overdue':'Unassigned','amber')+'</div>').join(''):'<p class="muted">No work needs attention right now.</p>')+'<div class="actions">'+btn('My Day','data-page="my-day"','small')+btn('Approvals','data-page="approvals"','small')+btn('All tickets','data-page="all-tickets"','small')+'</div></section>'+todayActivity()+'</div>';
+ h+=weekly;
+ if(!state.tickets.length)return h+emptyQueue();
+ return h+'<h2>Ticket board</h2>'+filterBar()+'<div class="overview-switch" role="group" aria-label="Layout">'+['kanban','table'].map(m=>btn(m==='kanban'?'Kanban':'Table','data-tk-overview="'+m+'" aria-pressed="'+(state.overviewMode===m)+'"',state.overviewMode===m?'selected':'')).join('')+'</div><div id="tk-results" data-mode="board">'+queueResult('board')+'</div>';
 }
 function ticketsPage(){
  if(!state.loaded||state.error)return overview();
- return head('All tickets','Search and manage requests you can access.',topActions(true))+teamSetup()+(state.tickets.length?filterBar()+'<div id="tk-results">'+ticketTable(filtered(),'Tickets')+'</div>':'<div class="panel">No tickets are visible yet.</div>');
+ return head('All tickets','Search and manage requests you can access.',topActions(true))+teamSetup()+(state.tickets.length?filterBar()+'<div id="tk-results">'+queueResult('all')+'</div>':emptyQueue());
 }
 function myTicketsPage(){
  if(!state.loaded||state.error)return overview();
  const rows=state.tickets.filter(mine);
- return head('My tickets','Requests you submitted, own or currently cover.',topActions())+(state.coverageError?'<div class="note warning">Coverage information is unavailable.</div>':'')+(rows.length?ticketTable(rows,'My requests'):'<div class="panel">No tickets involve you yet.</div>');
+ return head('My tickets','Requests you submitted, own or currently cover.',topActions())+(state.coverageError?'<div class="note warning">Coverage information is unavailable.</div>':'')+(rows.length?personalBar()+'<div id="tk-results" data-mode="personal">'+queueResult('personal')+'</div>':emptyQueue(true));
 }
 
 function approvalsPage(){
@@ -199,17 +241,21 @@ function approvalsPage(){
 }
 function refreshResults(){
  const el=document.getElementById('tk-results');if(!el){R();return}
- el.innerHTML=el.dataset.mode==='board'&&state.overviewMode!=='table'?boardLanes(filtered()):ticketTable(filtered(),'Tickets');
+ el.innerHTML=queueResult(el.dataset.mode);
 }
 function myDay(){
  if(!state.loaded||state.error)return overview();
  const uid=t.currentUserId(),scope=state.myDayScope,today=localDay(Date.now());
- const rows=state.tickets.filter(x=>x.status!=='Completed'&&(scope==='All tickets'||(scope==='My portfolio'?x.requester_id===uid:scope==='Assigned to me'?x.owner_id===uid:scope==='Covering'?covering(x):mine(x))));
+ const rows=state.tickets.filter(x=>x.status!=='Completed'&&(scope==='All tickets'||(scope==='Requested by me'?x.requester_id===uid:scope==='Assigned to me'?x.owner_id===uid:scope==='Covering'?covering(x):mine(x))));
  const due=x=>localDay(x.due_at)===today,follow=x=>isFollowUpDue(x)||localDay(x.follow_up_at)===today;
  const reasons=x=>[isOverdue(x)?'Overdue':due(x)?'Due today':'',x.status==='Ready for Review'?(x.approval_required&&!x.creator_approved_at?'Creator approval needed':'Ready for verification'):'',isFollowUpDue(x)?'Follow-up due':follow(x)?'Follow up today':'',x.ack_overdue?'Acknowledgement overdue':'',x.action_overdue?'Action overdue':'',x.resolution_overdue?'Resolution overdue':'',x.status==='Blocked'?'Blocked':'',covering(x)?'Covering':''].filter(Boolean);
  let h=head('My Day',new Date().toLocaleDateString('en-GB',{weekday:'long',day:'numeric',month:'long'})+' · Times in your local time zone',topActions());
- h+='<div class="kan-scope" role="group" aria-label="Scope">'+['My work','My portfolio','Assigned to me','Covering','All tickets'].map(s=>btn(s,'data-tk-day-scope="'+s+'" aria-pressed="'+(s===scope)+'"',s===scope?'selected':'')).join('')+'</div>';
+ h+='<div class="kan-scope" role="group" aria-label="Scope">'+['My work','Requested by me','Assigned to me','Covering','All tickets'].map(s=>btn(s,'data-tk-day-scope="'+s+'" aria-pressed="'+(s===scope)+'"',s===scope?'selected':'')).join('')+'</div>';
  if(state.coverageError)h+='<div class="note warning">Handover information could not be loaded. Refresh to retry.</div>';
+ if(!rows.length){
+  const missing=state.coverageError&&scope==='Covering';
+  return h+'<section class="panel"><h2>'+(missing?'Coverage unavailable':'No open tickets in this view')+'</h2><p class="muted">'+(missing?'Refresh to check your handovers.':'Due dates, follow-ups and verification requests will appear here.')+'</p><div class="actions">'+btn('My tickets','data-page="my-tickets"','small')+btn('All tickets','data-page="all-tickets"','small')+'</div></section>';
+ }
  h+='<div class="kpis">'+kpi('Overdue',rows.filter(isOverdue).length,'Past the deadline')+kpi('Due today',rows.filter(x=>due(x)&&!isOverdue(x)).length,'Still due today')+kpi('Follow-ups',rows.filter(follow).length,'Due now or today')+kpi('Ready for review',rows.filter(x=>x.status==='Ready for Review').length,'Verification queue')+'</div>';
  const rank=x=>isOverdue(x)?0:isFollowUpDue(x)||x.status==='Blocked'||x.ack_overdue||x.action_overdue||x.resolution_overdue?1:x.status==='Ready for Review'?2:due(x)||follow(x)?3:4;
  rows.sort((a,b)=>rank(a)-rank(b)||PRIORITIES.indexOf(a.priority)-PRIORITIES.indexOf(b.priority)||Date.parse(a.due_at)-Date.parse(b.due_at));
@@ -594,7 +640,7 @@ async function handleCommand(action){
  };
 }
 export function createLiveTicketing(ctx){
- hooks.canContent=ctx.canContent;hooks.render=ctx.render||null;hooks.toast=ctx.toast||null;hooks.navigate=ctx.navigate||null;
+ hooks.canReadHistory=ctx.canReadHistory;hooks.canContent=ctx.canContent;hooks.render=ctx.render||null;hooks.toast=ctx.toast||null;hooks.navigate=ctx.navigate||null;
  async function boot(){
   if(state.loaded||state.loading)return;
   loadSavedFilters();
@@ -605,10 +651,10 @@ export function createLiveTicketing(ctx){
   boot,ensure:boot,overview,ticketsPage,myTicketsPage,approvalsPage,myDay,dashboards,globalSearch,runGlobalSearch,slaRulesView,editSla,approveSla,
   setProfilePpv:p=>{hooks.profilePpv=p},
   refreshResults,
-  setFilterQuiet:(k,v)=>{state.filters[k]=v;refreshResults()},
+  setFilterQuiet:(k,v)=>{setQueueFilter(k,v);refreshResults()},
   departmentsView,addDepartmentMemberForm,toggleMember,notificationsView,profileTickets,creatorProfile,detail,newTicketForm,whatsappForm,
   openTicket:loadDetail,clearDetail:()=>{detailNo++;state.detailId=null;state.people=[];state.history=[]},
-  setFilter:(k,v)=>{state.filters[k]=v;R()},
+  setFilter:(k,v)=>{setQueueFilter(k,v);R()},
   setOverviewMode:m=>{state.overviewMode=m;R()},
   setDayScope:s=>{state.myDayScope=s;R()},
   saveCurrentView(name){
@@ -638,14 +684,14 @@ export function createLiveTicketing(ctx){
     if(loadNo!==token||!t.signedIn())return false;state.notifications=rows;return changed;
    }catch{return false}
   },
-  clearFilters(){state.filters={q:"",creator:"",department:"",owner:"",status:"",priority:"",overdue:false,due:""};R()},
+  clearFilters(personal=false){if(personal){state.personalSearch='';state.personalStage='all';R();return}state.filters={q:"",creator:"",department:"",owner:"",status:"",priority:"",overdue:false,due:""};R()},
   async retry(){if(state.loading)return;const id=state.detailId;await refresh();if(id&&state.detailId===id&&!state.error&&detailTicket())await loadDetail(id);R()},
   async updateQueue(){if(!state.loaded||state.loading||Date.now()-(state.refreshedAt||0)<20000)return;await refresh();R()},
   async scan(){try{const n=await t.scanSla();await refresh();R();toastMsg("SLA scan complete. Escalations created: "+(n??0))}catch(err){toastMsg(genericError(err))}},
   handleCommand,
   attachments:()=>att(),
   reset(){
-   loadNo++;detailNo++;Object.assign(state,{history:[],calendar:null,delegates:[],coverage:[],coverageError:false,membersError:false,iwAccounts:[],myDayScope:'My work',refreshedAt:0});
+   loadNo++;detailNo++;Object.assign(state,{history:[],calendar:null,delegates:[],coverage:[],coverageError:false,membersError:false,iwAccounts:[],myDayScope:'My work',personalSearch:'',personalStage:'all',refreshedAt:0});
    state.loaded=false;state.loading=false;state.error=null;
    state.tickets=[];state.templates=[];state.departments=[];state.slaRules=[];state.members=[];state.staff=[];state.creators=[];
    state.notifications=[];state.portfolio=[];state.workload=[];state.recurring=[];
