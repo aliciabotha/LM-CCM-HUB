@@ -1,7 +1,7 @@
 // Creator profile Scripts/PPV/PPV-Tech tests: the profile page renders the three new
 // sections; Scripts load snapshot-first with live fallback and render grouped by tag
 // with per-tag and per-script totals (No description provided fallback, Spent column
-// only when the API supplies it); PPV loads the last 12 completed months month by
+// only when the API supplies it); PPV loads the current and previous months month by
 // month with explicit loading/empty/error states, month filter, search, purchase and
 // price filters, canceled/media indicators and the "Waiting for PRO" note; PPV Tech
 // loads through the staff RPC, admins get an edit form that writes through the audited
@@ -27,7 +27,9 @@ const makeEl=()=>({
 });
 const modalEl=makeEl();const appEl=makeEl();const toastEl=makeEl();const contentEl=makeEl();
 const scriptBodyEl=makeEl(),ppvBodyEl=makeEl(),techBodyEl=makeEl(),cmFormEl=makeEl();
+globalThis.MutationObserver=class{observe(){} disconnect(){}};
 globalThis.document={
+ getElementById:()=>null,dispatchEvent(ev){for(const f of listeners[ev.type]||[])f(ev)},
  addEventListener:(type,fn)=>{(listeners[type]??=[]).push(fn)},
  removeEventListener(){},
  querySelector:sel=>{
@@ -62,7 +64,7 @@ function test(name,fn){results.push({name,run:fn})}
 const json=(status,body)=>({ok:status<400,status:status,text:async()=>JSON.stringify(body),json:async()=>body});
 
 // ---- fixtures: one creator with two linked Infloww accounts ----
-const CREATOR='c-profile';
+const CREATOR='12345678-1234-4234-8234-123456789abc';
 let creatorsRows=[{id:CREATOR,display_name:'Rowan Hale',fin_creator_id:'F9',infloww_creator_id:'IW-9',status:'active',archived_at:null,ccm_name_id:null,ccm_name_assigned_at:null,created_at:'2026-12-01T00:00:00Z',updated_at:'2026-12-01T00:00:00Z'}];
 let iwRows=[
  {id:'iw1',creator_id:CREATOR,external_account_id:'7001',platform:'OnlyFans',source_name:'Rowan Main',source_nickname:null,source_username:'@rowan',account_type:'main',archived_at:null,version:1,linked_by:null,linked_at:null,updated_by:null,updated_at:null,last_verified_at:null},
@@ -74,7 +76,8 @@ let techRows=[],techWriteLog=[];
 let ppvStub=body=>defaultPpvStub(body);
 
 globalThis.fetch=async(url,opts)=>{
- if(url.includes('/auth/v1/token?grant_type=password'))return json(200,{access_token:'h.'+Buffer.from(JSON.stringify({sub:'uid-1',role:'authenticated'})).toString('base64url')+'.s',refresh_token:'r'});
+ if(url.includes('/auth/v1/token?grant_type=password'))return json(200,{access_token:'h.'+Buffer.from(JSON.stringify({sub:'uid-1',role:'authenticated'})).toString('base64url')+'.s',refresh_token:'r',user:{id:'uid-1'}});
+ if(url.includes('/rest/v1/rpc/ccm_hub_access'))return json(200,{base:staffSessionRows[0].role,levels:{},revision:1});
  if(url.includes('/rest/v1/ccm_staff?select=role,enabled,display_name'))return json(200,staffSessionRows);
  if(url.includes('/rest/v1/ccm_staff?'))return json(200,staffDirRows);
  if(url.includes('/rest/v1/rpc/ccm_creator_ppv_tech_read'))return json(200,techRows);
@@ -155,8 +158,9 @@ test('T-CP01 profile page renders all three new sections',async()=>{
  fireClick('[data-cm-open]',open[1]);
  await flush(2500);
  const p=html();
+ assert.ok(p.includes('data-creator-photo="'+CREATOR+'"')&&p.includes('data-v360-pane="overview"'),'creator photo and overview');
  assert.ok(p.includes('Scripts (by tag)'),'Scripts section present');
- assert.ok(p.includes('PPV (paid messages · last 12 months)'),'PPV section present');
+ assert.ok(p.includes('PPV history')&&p.includes('PPV at a glance')&&p.includes('Current and previous month'),'PPV section present');
  assert.ok(p.includes('PPV Tech'),'PPV Tech panel present');
  assert.ok(ppvBodyEl.innerHTML.includes('data-cpp-month'),'month filter present');
 });
