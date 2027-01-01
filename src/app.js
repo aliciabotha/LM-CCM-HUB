@@ -44,7 +44,7 @@ const workspaceIds=new Set(['overview','my-day','my-tickets','all-tickets','cale
 const sharedOps=['content-requests','ccm-scoring','quotas'];
 const hubState={uid:null,access:null,busy:false,error:false,draft:null,role:'ccm',person:'',preview:false,weekly:null,week:'',serial:0};
 function hubLevel(id){if(!signedIn())return 0;if(currentRole()==='admin')return 3;if(workspaceIds.has(id)||id==="workspace-profile")return 1;return hubState.uid===hubUid()?hubState.access?.levels?.[id]||0:0}
-function initHub(data){clearRequestHistory();hubState.access=data;hubState.uid=hubUid();hubState.draft=data.config?structuredClone(data.config):null;hubState.error=false;hubState.weekly=null;hubState.preview=false}
+function initHub(data){clearRequestHistory();livePageCache.delete(hubUid()+'|overview');hubState.access=data;hubState.uid=hubUid();hubState.draft=data.config?structuredClone(data.config):null;hubState.error=false;hubState.weekly=null;hubState.preview=false}
 async function hubLoad(){if(hubState.busy||!signedIn())return;const uid=hubUid();hubState.busy=true;try{const a=await hubRpc('ccm_hub_access',{});if(!signedIn()||hubUid()!==uid)return;if(a.base!==currentRole())throw Error('Role changed');if(hubState.uid!==uid||a.revision!==hubState.access?.revision||JSON.stringify(a.levels)!==JSON.stringify(hubState.access?.levels)||hubState.error){initHub(a);if(!routeAllowed(page))page='overview';render()}}catch{if(signedIn()&&hubUid()===uid){hubState.error=true;hubState.access=null;hubState.uid=null;hubState.weekly=null;render()}}finally{hubState.busy=false}}
 document.addEventListener('ccm-signedout',()=>{Object.assign(hubState,{uid:null,access:null,draft:null,weekly:null,week:'',weekFilter:'',weekFocus:null,error:false,person:'',role:'ccm',preview:false});hubState.serial++});
 setInterval(()=>{if(signedIn()&&!document.hidden)hubLoad()},60000);
@@ -513,7 +513,7 @@ function navGroups(){
  return out;
 }
 const LIVE_PAGES=["content-requests","live-tickets","sla-settings","department-setup","global-search","live-tickets-detail","integration-centre","collection-targets"];
-const liveTicketing=createLiveTicketing({canContent:canCreateContent,render,toast,navigate:p=>{go(p)}});
+const liveTicketing=createLiveTicketing({canReadHistory:()=>canReadArchive(),canContent:canCreateContent,render,toast,navigate:p=>{go(p)}});
 function go(p){
  let id=LEGACY_IDS[p]||p;
  if(!ROUTES[id]){id="not-found"}
@@ -659,20 +659,57 @@ function notFound(){return head("Page not found","The address you opened does no
 
 import {mcAll as readHubRows,loadMappingAccounts as readHubSocial} from './supabase-historical.js';
 const livePageCache=new Map();
-function livePanel(key,request,paint){
+function livePanel(key,request,paint,period='',pending='Loading records…'){
  const user=hubUid(),slot=user+'|'+key;
  let item=livePageCache.get(slot);
+ if(item&&period&&(item.period!==period||(!item.loading&&Date.now()-item.start>300000)))item=null;
  if(!item){
-  item={loading:true};livePageCache.set(slot,item);
+  item={loading:true,period,start:Date.now()};livePageCache.set(slot,item);
   Promise.resolve().then(request).then(rows=>{item.rows=rows}).catch(()=>{item.failed=true}).finally(()=>{item.loading=false;if(hubUid()===user&&livePageCache.get(slot)===item&&page===key)render()});
  }
- if(item.loading)return '<div class="panel" role="status">Loading records…</div>';
+ if(item.loading)return '<div class="panel" role="status">'+esc(pending)+'</div>';
  if(item.failed)return '<div class="panel" role="alert">Records are unavailable for this account. '+btn('Retry','data-page="'+key+'"','small')+'</div>';
  return paint(item.rows);
 }
 document.addEventListener('ccm-signedout',()=>livePageCache.clear());
 function ticketReady(){const s=liveTicketing.getState();return s.error?'<div class="panel" role="alert">Tickets could not be refreshed. '+btn('Retry','data-tk-retry="1"')+'</div>':!s.loaded?'<div class="panel" role="status">Loading tickets…</div>':''}
-function hubOverview(){return ticketReady()||liveTicketing.overview()}
+
+function summarizeWorkWeek(res){
+ if(!Array.isArray(res?.creators)||!Array.isArray(res.accounts)||!Array.isArray(res.rows))throw Error('Incomplete quota report');
+ const creators=new Set(res.creators.map(c=>c.id));
+ const accounts=new Map(res.accounts.filter(a=>creators.has(a.creator_id)).map(a=>[a.id,a.creator_id]));
+ const rows=res.rows.filter(r=>r.target>0&&accounts.has(r.account_id)&&accounts.get(r.account_id)===r.creator_id);
+ const tracked=rows.filter(r=>Number(r.observed)>0);
+ return {total:rows.reduce((sum,r)=>sum+Number(r.target),0),accounts:new Set(rows.map(r=>r.account_id)).size,creators:new Set(rows.map(r=>r.creator_id)).size,met:tracked.filter(r=>Number(r.observed)>=Number(r.target)).length,tracked:tracked.length,targets:rows.length,through:res.through,posts:(res.counts||[]).reduce((sum,c)=>accounts.has(c.account)?sum+Number(c.n):sum,0)};
+}
+function workWeekCard(week,next,stats){
+ const title=next?'Next week':'This week';
+ const number=n=>n.toLocaleString('en-US');
+ const range=wkDate(week)+' – '+wkDate(wkShift(week,6));
+ const open=btn('View quotas','data-ops-week="'+week+'" aria-label="View quotas for '+range+'"','small');
+ let label='Quota data unavailable',detail='Open quotas to try again.';
+ if(stats){
+  label=stats.targets?number(stats.total)+(stats.total===1?' planned post':' planned posts'):'No targets set';
+  detail=stats.targets?[stats.creators+(stats.creators===1?' creator':' creators'),stats.accounts+(stats.accounts===1?' account':' accounts')].join(' · '):'';
+  if(!next){
+   const result=stats.tracked?stats.met+' of '+stats.tracked+' tracked targets met'+(stats.tracked<stats.targets?' · '+(stats.targets-stats.tracked)+' awaiting results':''):stats.targets?'Awaiting results':'';
+   const posts=stats.posts>0?number(stats.posts)+' verified posts across all visible accounts':'No verified posts reported yet';
+   detail=[detail,result,posts,stats.through?'Reports through '+wkDate(stats.through):''].filter(Boolean).join(' · ');
+  }
+ }
+ return '<section class="panel"><div class="day-panel-title"><h2>'+title+'</h2>'+open+'</div><small class="muted">'+esc(range)+'</small><p><strong>'+esc(label)+'</strong></p>'+(detail?'<div class="muted">'+esc(detail)+'</div>':'')+'</section>';
+}
+function overviewQuotas(){
+ if(!signedIn()||!hubLevel('quotas'))return '';
+ const first=mondayHub(),weeks=[first,wkShift(first,7)],user=hubUid();
+ const read=async week=>{
+  if(!signedIn()||user!==hubUid()||!hubLevel('quotas'))return null;
+  try{return summarizeWorkWeek(await hubRpc('ccm_hub_week',{p_module:'quotas',p_week:week,p_data:null}))}catch{return null}
+ };
+ return '<section aria-label="Weekly quotas" style="margin-bottom:14px"><h2>Weekly quotas</h2>'+livePanel('overview',()=>Promise.all(weeks.map(read)),results=>'<div class="grid">'+weeks.map((week,i)=>workWeekCard(week,i===1,results[i])).join('')+'</div>',first,'Loading weekly quotas…')+'</section>';
+}
+function hubOverview(){return ticketReady()||liveTicketing.overview(overviewQuotas())}
+
 function liveDueRows(){
  const uid=hubUid();return liveTicketing.getState().tickets.filter(x=>x.status!=='Completed'&&(calendarScope==='All tickets'||(calendarScope==='My portfolio'?x.requester_id===uid:calendarScope==='Assigned to me'?x.owner_id===uid:x.owner_id===uid||x.requester_id===uid))).map(x=>({...x,due:x.due_at||undefined,follow:x.follow_up_at||undefined}));
 }
@@ -851,15 +888,20 @@ document.addEventListener("input",e=>{
 });
 // Live ticketing event delegation
 document.addEventListener("click",async e=>{
- let el=e.target.closest("[data-tk],[data-tk-new],[data-tk-whatsapp],[data-tk-back],[data-tk-retry],[data-tk-clear],[data-tk-save-view],[data-tk-view-load],[data-tk-view-remove],[data-tk-creator],[data-tk-cmd],[data-tk-scan],[data-tk-sla-edit],[data-tk-sla-approve],[data-tk-dept-add],[data-tk-member-toggle],[data-tk-notify-read],[data-tk-notify-all],[data-tk-day-scope],[data-tk-overview]");
+ let el=e.target.closest("[data-ops-week],[data-ops-history],[data-tk],[data-tk-new],[data-tk-whatsapp],[data-tk-back],[data-tk-retry],[data-tk-clear],[data-tk-save-view],[data-tk-view-load],[data-tk-view-remove],[data-tk-creator],[data-tk-cmd],[data-tk-scan],[data-tk-sla-edit],[data-tk-sla-approve],[data-tk-dept-add],[data-tk-member-toggle],[data-tk-notify-read],[data-tk-notify-all],[data-tk-day-scope],[data-tk-overview]");
  if(!el)return;
  let d=el.dataset;
+ if(d.opsHistory!==undefined){if(canReadArchive()){archiveView.mode='history';go('content-requests')}return}
+ if(d.opsWeek){
+  if(!signedIn()||!hubLevel('quotas')||!/^\d{4}-\d{2}-\d{2}$/.test(d.opsWeek))return;
+  hubState.week=d.opsWeek;hubState.weekFilter='';hubState.weekFocus=null;go('quotas');return;
+ }
  if(d.tk){e.preventDefault();page="live-tickets-detail";detailId=d.tk;await liveTicketing.openTicket(d.tk);render();return}
  if(d.tkNew!==undefined){if(signedIn())liveTicketing.ensure().then(()=>{if(signedIn()&&liveTicketing.getState().loaded)liveTicketing.newTicketForm()});return}
  if(d.tkWhatsapp!==undefined){liveTicketing.ensure().then(()=>liveTicketing.whatsappForm());return}
  if(d.tkBack!==undefined){liveTicketing.clearDetail();go("all-tickets");return}
- if(d.tkRetry!==undefined){await liveTicketing.retry();return}
- if(d.tkClear!==undefined){liveTicketing.clearFilters();return}
+ if(d.tkRetry!==undefined){if(page==='overview')livePageCache.delete(hubUid()+'|overview');await liveTicketing.retry();return}
+ if(d.tkClear!==undefined){liveTicketing.clearFilters(page==='my-tickets');return}
  if(d.tkOverview){liveTicketing.setOverviewMode(d.tkOverview);return}
  if(d.tkDayScope){liveTicketing.setDayScope(d.tkDayScope);return}
 if(d.tkCreator){modal.close();await liveTicketing.ensure();liveCreatorProfile=d.tkCreator;go("workspace-profile");return}
@@ -886,12 +928,12 @@ document.addEventListener("click",e=>{
 document.addEventListener("change",e=>{
  if(e.target.dataset.tkNotifFilter!==undefined){liveTicketing.setNotifFilter(e.target.value);return}
  let k=e.target.dataset.tkFilter;
- if(!k)return;
+ if(!k||k==="q"||k==="personalSearch")return;
  liveTicketing.setFilter(k,e.target.type==="checkbox"?e.target.checked:e.target.value);
 });
 document.addEventListener("input",e=>{
  let k=e.target.dataset.tkFilter;
- if(k==="q")liveTicketing.setFilterQuiet("q",e.target.value);
+ if(k==="q"||k==="personalSearch")liveTicketing.setFilterQuiet(k,e.target.value);
  if(e.target.id==="tk-global-search")liveTicketing.runGlobalSearch(e.target.value);
 });
 try{const v=localStorage.getItem("ccm-page");if(v){const pid=LEGACY_IDS[v]||v;page=ROUTES[pid]?pid:"overview"}}catch{}
