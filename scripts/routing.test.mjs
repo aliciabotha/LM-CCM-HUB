@@ -107,6 +107,16 @@ test('T-R03 sidebar, topbar heading and content all correspond to the route',()=
  assert.ok(html().includes('<strong>Overview</strong>'),'topbar shows Overview after navigating back');
 });
 
+test('Daily workspace shows real empty states, weekly planning and no demo tickets',async()=>{
+ clickNav('overview');await flush();
+ assert.ok(html().includes('Weekly quotas'),'weekly planning visible to admin');
+ assert.ok(html().includes('No targets set'),'missing goals stay distinct from zero activity');
+ assert.ok(html().includes('View request history'),'history is available separately');
+ clickNav('my-day');assert.ok(html().includes('No open tickets in this view'),'empty personal queue');
+ clickNav('my-tickets');assert.ok(html().includes('No tickets involve you yet'),'personal tickets stay separate');
+ clickNav('all-tickets');assert.ok(html().includes('No tickets are visible yet'),'no sample tickets');
+});
+
 test('T-R04 Collection Targets route renders the targets module',async()=>{
  clickNav('collection-targets');
  await flush(400);
@@ -159,6 +169,7 @@ test('T-R10 CCM role cannot open the Integration Centre',async()=>{
  clickNav('integration-centre');
  const h=html();
  assert.ok(!h.includes('Check balance'),'ccm gets no centre');
+ assert.ok(!h.includes('Weekly quotas')&&!h.includes('View request history'),'ungranted modules remain hidden');
  assert.ok(!h.includes('data-page="integration-centre"'),'centre removed from ccm navigation');
 });
 
