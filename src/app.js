@@ -1,4 +1,4 @@
-import {revenuePanel} from './revenue-performance.js';
+import {revenuePanel,aggregate as reportAggregate,growth as reportGrowth} from './revenue-performance.js';
 import {signedIn,currentRole,currentDisplayName} from './supabase-historical.js';
 import {createHistorical} from './historical.js';
 import {createCreatorMaster} from './creator-master.js';
@@ -13,7 +13,7 @@ import {createInflowwLive} from './infloww-live.js';
 import {createSocialLive} from './social-live.js';
 import {createRevenueLive} from './revenue-live.js';
 import {createPpvLive} from './ppv-live.js';
-import {createModelCalendarLive} from './model-calendar-live.js';
+import {createModelCalendarLive,calendarName as reportCalendarKey} from './model-calendar-live.js';
 import {createPpvScripts} from './ppv-scripts.js';
 let db=migrateOperations(repository.load()), page=localStorage.getItem("ccm-page")||"overview", actor=localStorage.getItem("ccm-actor")||"Sarah Morgan", role=localStorage.getItem("ccm-role")||"CCM",theme=localStorage.getItem("ccm-theme")||"light", filters={},sort={key:"due",asc:true}, marketingView="Creator",marketStart="2026-12-01",marketEnd="2026-12-31",expanded=new Set(),detailId=null,creatorId=null,detailTab="Overview",bootPage=true;
 const app=document.querySelector("#app"),modal=document.querySelector("#modal"),esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])),cname=id=>db.creators.find(c=>c.id==id)?.name||"Unknown",persist=()=>{try{repository.save(db)}catch{toast("Storage limit reached. Export your data before refreshing.")}},openTickets=()=>db.tickets.filter(t=>t.status!=="Completed"),actorOptions=()=>[...ccms,...Object.values(owners),"Management","Administrator","Creator portal"],safeURL=s=>/^https?:\/\//i.test(s)?esc(s):"#";
@@ -44,7 +44,7 @@ const workspaceIds=new Set(['overview','my-day','my-tickets','all-tickets','cale
 const sharedOps=['content-requests','ccm-scoring','quotas'];
 const hubState={uid:null,access:null,busy:false,error:false,draft:null,role:'ccm',person:'',preview:false,weekly:null,week:'',serial:0};
 function hubLevel(id){if(!signedIn())return 0;if(currentRole()==='admin')return 3;if(workspaceIds.has(id)||id==="workspace-profile")return 1;return hubState.uid===hubUid()?hubState.access?.levels?.[id]||0:0}
-function initHub(data){clearRequestHistory();livePageCache.delete(hubUid()+'|overview');hubState.access=data;hubState.uid=hubUid();hubState.draft=data.config?structuredClone(data.config):null;hubState.error=false;hubState.weekly=null;hubState.preview=false}
+function initHub(data){resetManagement();clearRequestHistory();livePageCache.delete(hubUid()+'|overview');hubState.access=data;hubState.uid=hubUid();hubState.draft=data.config?structuredClone(data.config):null;hubState.error=false;hubState.weekly=null;hubState.preview=false}
 async function hubLoad(){if(hubState.busy||!signedIn())return;const uid=hubUid();hubState.busy=true;try{const a=await hubRpc('ccm_hub_access',{});if(!signedIn()||hubUid()!==uid)return;if(a.base!==currentRole())throw Error('Role changed');if(hubState.uid!==uid||a.revision!==hubState.access?.revision||JSON.stringify(a.levels)!==JSON.stringify(hubState.access?.levels)||hubState.error){initHub(a);if(!routeAllowed(page))page='overview';render()}}catch{if(signedIn()&&hubUid()===uid){hubState.error=true;hubState.access=null;hubState.uid=null;hubState.weekly=null;render()}}finally{hubState.busy=false}}
 document.addEventListener('ccm-signedout',()=>{Object.assign(hubState,{uid:null,access:null,draft:null,weekly:null,week:'',weekFilter:'',weekFocus:null,error:false,person:'',role:'ccm',preview:false});hubState.serial++});
 setInterval(()=>{if(signedIn()&&!document.hidden)hubLoad()},60000);
@@ -502,7 +502,7 @@ function navGroups(){
    const r=ROUTES[id];
    if(!routeAllowed(id))continue;
    seen.add(id);
-   items.push([id,r.label]);
+   items.push([id,id==='reports'&&managementAllowed()?'Management dashboard':r.label]);
   }
   if(items.length)out.push([g,items]);
  }
@@ -680,7 +680,7 @@ function view(){
 }
 function notFound(){return head("Page not found","The address you opened does not match any page in the hub.",btn("Go to Overview",'data-page="overview"'))+'<div class="panel"><p class="muted">Use the sidebar to pick a page, or return to the Operations Overview.</p></div>'}
 
-import {mcAll as readHubRows,loadMappingAccounts as readHubSocial} from './supabase-historical.js';
+import {mcAll as readHubRows,loadMappingAccounts as readHubSocial,loadCcmNameRoster as readReportNames} from './supabase-historical.js';
 const livePageCache=new Map();
 function livePanel(key,request,paint,period='',pending='Loading records…'){
  const user=hubUid(),slot=user+'|'+key;
@@ -731,6 +731,168 @@ function overviewQuotas(){
  };
  return '<section aria-label="Weekly quotas" style="margin-bottom:14px"><h2>Weekly quotas</h2>'+livePanel('overview',()=>Promise.all(weeks.map(read)),results=>'<div class="grid">'+weeks.map((week,i)=>workWeekCard(week,i===1,results[i])).join('')+'</div>',first,'Loading weekly quotas…')+'</section>';
 }
+
+// Management reporting. Keep data within the signed-in user's existing module grants.
+const managementAllowed=()=>signedIn()&&['admin','management'].includes(currentRole())&&routeAllowed('reports');
+const initialManagement=()=>({days:7,currency:'USD',scope:'all',sort:'sales',search:'',ccm:'',tab:'summary'});
+let mg=initialManagement();
+function resetManagement(){mg=initialManagement();livePageCache.delete(hubUid()+'|reports')}
+document.addEventListener('ccm-signedout',()=>{mg=initialManagement()});
+function managementRange(){
+ const end=new Date().toISOString().slice(0,10),week=mondayHub();
+ return {start:wkShift(end,-mg.days),end,week,next:wkShift(week,7),prior:wkShift(end,-2*mg.days)};
+}
+function mgAccess(){return {sales:routeAllowed('revenue-performance'),score:routeAllowed('ccm-scoring'),quota:routeAllowed('quotas'),requests:routeAllowed('content-requests'),calendar:routeAllowed('model-calendar')}}
+async function managementRead(range,access,uid){
+ if(!managementAllowed()||hubUid()!==uid)throw Error('Scope changed');
+ const jobs={ccms:()=>readReportNames(),flags:()=>readHubRows('ccm_profile_headers','creator_id,watch_label','creator_id',{watch_label:'not.is.null'})};
+ if(access.sales)jobs.sales=()=>hubRpc('ccm_performance_read',{p_from:range.start,p_to:range.end,p_creator:null});
+ if(access.calendar)jobs.complaints=()=>readHubRows('ccm_model_calendar_complaints','id,model_name,model_matched,complaint_at','complaint_at.desc,id',{and:'(complaint_at.gte.'+range.start+'T00:00:00Z,complaint_at.lt.'+range.end+'T00:00:00Z)'});
+ const weekly=(p_module,p_week)=>hubRpc('ccm_hub_week',{p_module,p_week,p_data:null});
+ if(access.quota){jobs.quota=()=>weekly('quotas',range.week);jobs.next=()=>weekly('quotas',range.next)}
+ if(access.score)jobs.score=()=>weekly('ccm-scoring',range.week);
+ const output={failed:[],loaded:0};
+ await Promise.all(Object.entries(jobs).map(async([key,read])=>{
+  try{
+   const value=await read();
+   if(key==='sales'){
+    if(!Array.isArray(value?.days)||!Array.isArray(value.accounts)||value.from!==range.start||value.to!==range.end||value.previous_from!==range.prior)throw Error('Invalid period');
+   }else if(['quota','next','score'].includes(key)){
+    if(!Array.isArray(value?.rows))throw Error('Invalid week');
+    if(key!=='score')summarizeWorkWeek(value);
+   }else if(!Array.isArray(value))throw Error('Unavailable');
+   output[key]=value;
+  }catch{output.failed.push(key)}
+ }));
+ if(!managementAllowed()||hubUid()!==uid)throw Error('Scope changed');
+ output.loaded=Date.now();return output;
+}
+function managementStats(data,range,access){
+ const state=liveTicketing.getState(),active=state.creators.filter(c=>!c.archived_at&&c.status==='active'),ids=new Set(active.map(c=>c.id));
+ const names=new Map((data.ccms||[]).map(n=>[n.id,n.name]));
+ const flagged=new Map((data.flags||[]).map(f=>[f.creator_id,f.watch_label]));
+ const keys=new Map();for(const c of active){const k=reportCalendarKey(c.display_name);if(k)keys.set(k,keys.has(k)?null:c.id)}
+ const complaints=new Map();let unmatched=0;
+ for(const c of data.complaints||[]){const id=keys.get(reportCalendarKey(c.model_name));if(!id||c.model_matched===false){unmatched++;continue}complaints.set(id,(complaints.get(id)||0)+1)}
+ const contentIds=new Set(state.templates.filter(t=>t.code==='content_request').map(t=>t.id));
+ const open=state.tickets.filter(t=>t.status!=='Completed'&&(access.requests||!contentIds.has(t.template_id)));
+ const requests=open.filter(t=>contentIds.has(t.template_id)),late=t=>t.overdue||Date.parse(t.due_at)<Date.now();
+ const sales=data.sales,accounts=(sales?.accounts||[]).filter(a=>ids.has(a.creator_id)),allIds=accounts.map(a=>a.id),allowed=new Set(allIds);
+ const currencies=[...new Set((sales?.days||[]).filter(d=>allowed.has(d.account_id)).flatMap(d=>Object.keys(d.summary?.currencies||{})).filter(k=>/^[A-Z]{3}$/.test(k)))].sort();
+ const currency=currencies.includes(mg.currency)?mg.currency:currencies[0]||'USD';
+ function totals(accountIds){
+  if(!sales||!accountIds.length)return null;
+  const now=reportAggregate(sales,accountIds,currency,range.start,range.end),before=reportAggregate(sales,accountIds,currency,range.prior,range.start);
+  return {now,before,change:reportGrowth(now,before)};
+ }
+ const total=totals(allIds),quotaRows=(data.quota?.rows||[]).filter(q=>ids.has(q.creator_id)&&Number(q.target)>0);
+ const scoreRows=(data.score?.rows||[]).filter(v=>ids.has(v.creator_id)&&v.score!=null&&Number.isFinite(Number(v.score)));
+ const mean=rows=>rows.length?(rows.reduce((sum,r)=>sum+Number(r.score),0)/rows.length).toFixed(1):null;
+ const rows=active.map(c=>{
+  const mapped=accounts.filter(a=>a.creator_id===c.id),rev=totals(mapped.map(a=>a.id));
+  const work=open.filter(t=>t.creator_id===c.id),overdue=work.filter(late).length,critical=work.filter(t=>t.priority==='Critical').length;
+  const recorded=complaints.get(c.id)||0,flag=flagged.get(c.id),drop=rev?.change.percent<=-10;
+  const reasons=[flag,critical&&critical+' critical',overdue&&overdue+' overdue',recorded&&recorded+' complaints',drop&&'Sales down 10% or more'].filter(Boolean);
+  const quotas=quotaRows.filter(q=>q.creator_id===c.id),tracked=quotas.filter(q=>Number(q.observed)>0);
+  return {id:c.id,name:c.display_name,ccm:names.get(c.ccm_name_id)||(c.ccm_name_id?'Name unavailable':'Unassigned'),ccmId:c.ccm_name_id||'none',mapped:mapped.length,rev,open:work.length,overdue,critical,recorded,flag,drop,reasons,score:mean(scoreRows.filter(s=>s.creator_id===c.id)),targets:quotas.length,tracked:tracked.length,met:tracked.filter(q=>Number(q.observed)>=Number(q.target)).length};
+ });
+ const teams=new Map();for(const r of rows){if(!teams.has(r.ccmId))teams.set(r.ccmId,{name:r.ccm,id:r.ccmId,count:0,open:0,late:0,review:0});const g=teams.get(r.ccmId);g.count++;g.open+=r.open;g.late+=r.overdue;g.review+=Number(r.reasons.length>0)}
+ const trend=total?Array.from({length:mg.days},(_,i)=>{const day=wkShift(range.start,i);return {day,...reportAggregate(sales,allIds,currency,day,wkShift(day,1))}}):[];
+ return {state,rows,total,trend,currency,currencies,teams:[...teams.values()].sort((a,b)=>b.open-a.open||b.count-a.count||a.name.localeCompare(b.name)),open,overdue:open.filter(late),requests,matched:[...complaints.values()].reduce((a,b)=>a+b,0),unmatched,scored:rows.filter(r=>r.score!==null).length,mean:mean(scoreRows),late};
+}
+
+function mgMoney(n,c){return new Intl.NumberFormat('en-US',{style:'currency',currency:c,currencyDisplay:'code',maximumFractionDigits:2,minimumFractionDigits:2}).format(n/100)}
+function mgCompare(g){return g?'<span class="badge '+esc(g.kind)+'" title="'+esc(g.detail)+'">'+esc(g.text)+'</span>':'—'}
+function mgAmount(r,c,k='gross'){return r?.tx?esc(mgMoney(r[k],c))+(!r.full?' <small>partial</small>':''):'—'}
+function mgLink(id,label){return routeAllowed(id)?btn(esc(label),'data-page="'+esc(id)+'"','small'):''}
+function mgHeading(label,action=''){return '<div class="mg-title"><h2>'+esc(label)+'</h2>'+action+'</div>'}
+function mgSales(s,range){
+ const {total,trend,currency,currencies}=s,now=total?.now;
+ const select=currencies.length>1?'<select aria-label="Sales currency" data-mg-select="currency">'+currencies.map(c=>'<option '+(c===currency?'selected':'')+'>'+esc(c)+'</option>').join('')+'</select>':'';
+ const top=Math.max(1,...trend.map(d=>d.gross));
+ const chart=now?.tx?'<div class="mg-plot" aria-label="Daily gross sales">'+trend.map((d,i)=>{
+  const desc=wkDate(d.day)+' · '+(d.tx?mgMoney(d.gross,currency)+(d.full?'':' · partial'):'Awaiting data');
+  return '<div tabindex="0" aria-label="'+esc(desc)+'" title="'+esc(desc)+'" class="mg-day '+(!d.full?'incomplete':'')+'"><span class="mg-stick" style="height:'+Math.max(1,100*d.gross/top)+'%"></span><span class="mg-tooltip">'+esc(desc)+'</span></div>';
+ }).join('')+'</div><div class="mg-axis"><small>'+wkDate(range.start)+'</small><small>'+wkDate(wkShift(range.end,-1))+'</small></div>':'<p class="muted">No synced sales for this period.</p>';
+ return '<section class="panel mg-sales">'+mgHeading('Infloww gross sales',select+mgLink('revenue-performance','Revenue details'))+'<div class="mg-gross"><strong>'+mgAmount(now,currency)+'</strong>'+mgCompare(total?.change)+'</div><small>Previous '+mg.days+' days · '+mgAmount(total?.before,currency)+' · '+(now?now.tx+' / '+now.expected+' account-days synced':'No mapped account data')+'</small>'+chart+'<div class="mg-mix">'+[['Messages','messages'],['Tips','tips'],['Subscriptions','subscriptions']].map(([label,key])=>'<div><small>'+label+'</small><b>'+mgAmount(now,currency,key)+'</b></div>').join('')+'</div></section>';
+}
+function mgCreatorTable(s,access,data){
+ const rows=s.rows.filter(r=>(!mg.ccm||mg.ccm===r.ccmId)&&(mg.scope==='all'||mg.scope==='attention'&&r.reasons.length||mg.scope==='drop'&&r.drop||mg.scope==='late'&&r.overdue||mg.scope==='complaints'&&r.recorded||mg.scope==='flags'&&r.flag));
+ const sales=r=>r.rev?.now.tx?r.rev.now.gross:-Infinity;
+ rows.sort((a,b)=>(mg.sort==='name'?0:mg.sort==='change'?(a.rev?.change.percent??Infinity)-(b.rev?.change.percent??Infinity):mg.sort==='open'?b.open-a.open:mg.sort==='complaints'?b.recorded-a.recorded:sales(b)-sales(a))||a.name.localeCompare(b.name));
+ const select=(key,label,items)=>'<select data-mg-select="'+key+'" aria-label="'+label+'">'+items.map(([k,l])=>'<option value="'+esc(k)+'" '+(mg[key]===k?'selected':'')+'>'+esc(l)+'</option>').join('')+'</select>';
+ const filters=[['all','All creators'],['attention','Needs attention'],['flags','Profile flags'],['late','Overdue tickets']],sorts=[['name','Creator A–Z'],['open','Most open tickets']];
+ if(access.sales){filters.push(['drop','Sales down ≥10%']);sorts.unshift(['sales','Highest sales'],['change','Largest declines'])}
+ if(data.complaints){filters.push(['complaints','With complaints']);sorts.push(['complaints','Most complaints'])}
+ const controls='<div class="mg-filters"><input type="search" aria-label="Search creators and CCMs" placeholder="Search creator or CCM" data-mg-find value="'+esc(mg.search)+'">'+select('ccm','Filter by CCM',[['','All CCMs'],...s.teams.map(g=>[g.id,g.name])])+select('scope','Filter creator activity',filters)+select('sort','Sort creators',sorts)+btn('Reset','data-mg-reset','small')+'</div>';
+ const th=['Creator','CCM',...(access.sales?['Gross sales','Change']:[]),'Open',...(access.calendar?['Complaints']:[]),...(access.quota?['Targets met']:[]),...(access.score?['Score / 10']:[]),'Review'];
+ let visible=0;
+ const body=rows.map(r=>{
+  const key=(r.name+' '+r.ccm).toLowerCase(),hit=key.includes(mg.search.trim().toLowerCase());if(hit)visible++;
+  const title=btn(esc(r.name),'data-tk-creator="'+esc(r.id)+'"','ticket-title');
+  const mark=r.reasons.length?r.reasons.map(v=>'<div class="mg-reason">'+esc(v)+'</div>').join(''):'—';
+  const values=[title,esc(r.ccm),...(access.sales?[mgAmount(r.rev?.now,s.currency),mgCompare(r.rev?.change)]:[]),String(r.open),...(access.calendar?[data.complaints?String(r.recorded):'—']:[]),...(access.quota?[r.tracked?r.met+' / '+r.tracked+(r.tracked<r.targets?' tracked':''):'—']:[]),...(access.score?[r.score??'—']:[]),mark];
+  return '<tr data-mg-row="'+esc(key)+'" '+(hit?'':'hidden')+'><td>'+values.join('</td><td>')+'</td></tr>';
+ }).join('');
+ return '<section class="panel mg-creators" id="mg-creators">'+mgHeading('Creator performance','<span class="muted" data-mg-count aria-live="polite">'+visible+' of '+s.rows.length+'</span>')+controls+'<div class="tablewrap"><table><thead><tr>'+th.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+body+'</tbody></table></div><p data-mg-empty '+(visible?'hidden':'')+'>No creators match these filters.</p><small>Open a name to view the creator profile. Sales and complaints use the selected period. Open work is current. Scores and targets use this week. A dash means no result is available.</small></section>';
+}
+function mgWork(s){
+ const list=(label,n,detail,act)=>'<div class="mg-stat"><span>'+esc(label)+'<small>'+esc(detail)+'</small></span>'+btn(String(n),'data-page="'+act+'" aria-label="'+esc(label)+' · '+n+'"','mg-number')+'</div>';
+ const queue=s.open.slice().sort((a,b)=>Number(b.priority==='Critical')-Number(a.priority==='Critical')||Number(s.late(b))-Number(s.late(a))||Date.parse(a.due_at)-Date.parse(b.due_at));
+ const urgent=queue.filter(t=>s.late(t)||t.priority==='Critical'||!t.owner_id||t.status==='Blocked');
+ return '<section class="panel">'+mgHeading('Outstanding work',mgLink('all-tickets','All tickets'))+list('Open tickets',queue.length,queue.filter(t=>!t.owner_id).length+' unassigned','all-tickets')+list('Overdue',s.overdue.length,queue.filter(t=>t.priority==='Critical').length+' critical','all-tickets')+list('Ready for review',queue.filter(t=>t.status==='Ready for Review').length,'Awaiting approval or verification','approvals')+(routeAllowed('content-requests')?list('Content requests',s.requests.length,'Open Hub requests only','content-requests'):'')+(urgent.length?'<div class="mg-urgent">'+urgent.slice(0,3).map(t=>'<div>'+ticketJump(t)+'</div>').join('')+'</div>':'<small>No urgent, blocked or unassigned work.</small>')+'</section>';
+}
+
+function managementPaint(data,range,access){
+ const s=managementStats(data,range,access),stats=data.quota?summarizeWorkWeek(data.quota):null,next=data.next?summarizeWorkWeek(data.next):null;
+ const modules={ccms:'CCM names',flags:'Profile flags',quota:'This week’s quotas',next:'Next week’s quotas',sales:'Revenue',complaints:'Calendar complaints',score:'Weekly scores'};
+ const warning=data.failed.length?'<div role="alert" class="note warning">Unavailable · '+data.failed.map(k=>modules[k]).join(' · ')+' '+btn('Retry','data-mg-refresh','small')+'</div>':'';
+ const metric=(label,n,detail,id)=>'<button class="mg-card" '+(id==='attention'?'data-mg-focus="attention"':'data-page="'+id+'"')+'><span>'+esc(label)+'</span><b>'+esc(n)+'</b><small>'+esc(detail)+'</small></button>';
+ const flagged=s.rows.filter(r=>r.reasons.length),drop=s.rows.filter(r=>r.drop),flags=s.rows.filter(r=>r.flag);
+ const cards=metric('Creators to review',flagged.length,'Of '+s.rows.length+' active · '+flags.length+' profile flags','attention')+
+ (access.calendar?metric('Calendar complaints',data.complaints?s.matched:'—',data.complaints?s.rows.filter(r=>r.recorded).length+' active creators'+(s.unmatched?' · '+s.unmatched+' excluded':''):'Calendar unavailable','model-calendar'):'')+
+ (access.quota?metric('Weekly targets met',stats?.tracked?Math.round(100*stats.met/stats.tracked)+'%':'—',!stats?'Quota data unavailable':stats.tracked?stats.met+' of '+stats.tracked+' tracked · '+(stats.targets-stats.tracked)+' pending':stats.targets?'Awaiting observations':'No targets this week','quotas'):'')+
+ (access.score?metric('Weekly score',s.mean===null?'—':s.mean+' / 10',data.score?s.scored+' of '+s.rows.length+' creators scored':'Scores unavailable','ccm-scoring'):'');
+ const teamRows=s.teams.map(g=>'<tr><td>'+btn(esc(g.name),'data-mg-team="'+esc(g.id)+'"','ticket-title')+'</td><td>'+g.count+'</td><td>'+g.open+'</td><td>'+g.late+'</td><td>'+g.review+'</td></tr>').join('');
+ const deptRows=s.state.departments.filter(d=>d.enabled).map(d=>{
+  const jobs=s.open.filter(x=>x.department_id===d.id),done=s.state.tickets.filter(x=>x.department_id===d.id&&x.status==='Completed'&&x.verified_at&&x.verified_at.slice(0,10)>=range.start&&x.verified_at.slice(0,10)<range.end);
+  return {d,jobs,done};
+ }).sort((a,b)=>b.jobs.length-a.jobs.length||a.d.name.localeCompare(b.d.name)).map(({d,jobs,done})=>'<tr><td>'+esc(d.name)+'</td><td>'+jobs.length+'</td><td>'+jobs.filter(x=>!x.owner_id).length+'</td><td>'+jobs.filter(s.late).length+'</td><td>'+done.length+'</td></tr>').join('');
+ const grid=(title,cols,body,desc)=>'<section class="panel">'+mgHeading(title)+'<small>'+esc(desc)+'</small><div class="tablewrap"><table><thead><tr>'+cols.map(x=>'<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+body+'</tbody></table></div></section>';
+ const weekly=access.quota?'<section class="panel mg-week">'+mgHeading('Weekly delivery',mgLink('quotas','Quotas'))+'<div>'+[[range.week,stats,'This week'],[range.next,next,'Next week']].map(([week,a,label],i)=>'<button data-ops-week="'+week+'"><strong>'+label+' · '+wkDate(week)+'</strong><span>'+(!a?'Unavailable':a.targets?a.targets.toLocaleString()+' targets · '+a.total.toLocaleString()+' planned posts':'No targets set')+'</span><small>'+(!a?'Try again later':i?a.creators+' creators · '+a.accounts+' accounts':(a.posts?a.posts.toLocaleString()+' verified posts':'No verified posts reported')+(a.through?' · Data through '+wkDate(a.through):''))+'</small></button>').join('')+'</div></section>':'';
+ return warning+'<div class="mg-cards">'+cards+'</div><div class="mg-main '+(access.sales?'':'mg-single')+'">'+(access.sales?mgSales(s,range):'')+mgWork(s)+'</div>'+weekly+mgCreatorTable(s,access,data)+'<div class="mg-split">'+grid('CCM portfolios',['CCM','Creators','Open','Late','Review'],teamRows,'Select a CCM to see their creators. Counts follow creator allocations.')+grid('Department performance',['Team','Open','Unowned','Late','Closed'],deptRows,'Open work is current. Closed counts use the selected period.')+'</div><div class="mg-foot">Updated '+esc(new Date(data.loaded).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'}))+' · Review includes profile flags, critical or overdue work, complaints and sales declines of 10% or more. Comparisons require complete data.</div>';
+}
+function managementReport(){
+ if(!managementAllowed())return liveTicketing.dashboards();
+ const range=managementRange(),access=mgAccess(),uid=hubUid();
+ const tab=(key,label)=>btn(label,'data-mg-tab="'+key+'" aria-pressed="'+(mg.tab===key)+'"',mg.tab===key?'selected':'');
+ const nav='<div class="kan-scope" role="group" aria-label="Report views">'+tab('summary','Management')+tab('tickets','Ticket reports')+'</div>';
+ if(mg.tab==='tickets')return nav+liveTicketing.dashboards();
+ const period='<div class="mg-actions"><select aria-label="Management reporting period" data-mg-select="days">'+[7,14,30].map(n=>'<option value="'+n+'" '+(mg.days===n?'selected':'')+'>Last '+n+' days</option>').join('')+'</select>'+btn('Refresh','data-mg-refresh','small')+'</div>';
+ const key=JSON.stringify([range,access,currentRole(),hubState.access?.revision]);
+ return '<div class="mg-dashboard"><div class="mg-title"><div><h1>Management dashboard</h1><p>'+wkDate(range.start)+' – '+wkDate(wkShift(range.end,-1))+' · Complete UTC days compared with the previous '+mg.days+' days</p></div>'+period+'</div>'+nav+livePanel('reports',()=>managementRead(range,access,uid),d=>managementPaint(d,range,access),key,'Loading management reports…')+'</div>';
+}
+function onManagement(){return page==='reports'&&managementAllowed()}
+function mgFocus(){render();document.querySelector('#mg-creators')?.scrollIntoView?.({block:'start'})}
+document.addEventListener('input',e=>{
+ if(!e.target.matches?.('[data-mg-find]')||!onManagement())return;
+ mg.search=e.target.value;const root=e.target.closest('#mg-creators'),rows=root.querySelectorAll('[data-mg-row]');let count=0;
+ for(const r of rows){r.hidden=!r.dataset.mgRow.includes(mg.search.trim().toLowerCase());if(!r.hidden)count++}
+ root.querySelector('[data-mg-count]').textContent=count+' shown';root.querySelector('[data-mg-empty]').hidden=count>0;
+});
+document.addEventListener('change',e=>{
+ const key=e.target.dataset?.mgSelect;if(!key||!onManagement())return;
+ if(key==='days'){const days=Number(e.target.value);if(![7,14,30].includes(days))return;mg.days=days;render();return}
+ if(!['ccm','scope','sort','currency'].includes(key))return;mg[key]=e.target.value;if(key==='currency')render();else mgFocus();
+});
+document.addEventListener('click',e=>{
+ const b=e.target.closest?.('[data-mg-tab],[data-mg-team],[data-mg-focus],[data-mg-reset],[data-mg-refresh]');if(!b||!onManagement())return;
+ const d=b.dataset;
+ if(d.mgRefresh!==undefined){livePageCache.delete(hubUid()+'|reports');liveTicketing.retry();return}
+ if(d.mgTab){mg.tab=d.mgTab;render();return}
+ Object.assign(mg,{scope:d.mgFocus||'all',ccm:d.mgTeam||'',search:'',sort:'sales'});mgFocus();
+});
+
 function hubOverview(){return ticketReady()||liveTicketing.overview(overviewQuotas())}
 
 function liveDueRows(){
@@ -786,7 +948,7 @@ const DISPATCH={
  slaSettings:()=>liveTicketing.slaRulesView(),
  departmentSetup:()=>signedIn()?departmentScreen():departmentsView(),
  globalSearchPage:()=>liveTicketing.globalSearch(),
- reports:()=>signedIn()?liveTicketing.dashboards():reports(),
+ reports:()=>signedIn()?managementReport():reports(),
  recurringView:()=>signedIn()?liveRecurring():recurringView(),
  notifications:()=>signedIn()?liveTicketing.notificationsView():notifications(),
  settings:()=>signedIn()?head('Workspace settings','Manage staff access, departments and service levels.')+'<section class="panel"><div class="actions">'+btn('Access Management','data-page="access-management"')+btn('Department setup','data-page="department-setup"')+btn('SLA settings','data-page="sla-settings"')+'</div></section>':settings(),
@@ -966,7 +1128,7 @@ try{const h=String(location.hash||"").replace(/^#/,"");if(h){const id=LEGACY_IDS
 scan();render();
 setInterval(async()=>{
  if(!signedIn()||document.hidden||modal.open)return;
- if(['overview','my-day','my-tickets','all-tickets','approvals','notifications','departments','department-setup'].includes(page)){
+ if(['overview','my-day','my-tickets','all-tickets','approvals','notifications','departments','department-setup','reports'].includes(page)){
   if(document.querySelector('.hub-alert-more[open],.work-person[open]'))return;
   if(!document.activeElement?.closest('input,textarea,select,[contenteditable],.kanban-scroll'))await liveTicketing.updateQueue();
   return;
