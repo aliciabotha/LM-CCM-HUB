@@ -62,6 +62,7 @@ globalThis.fetch=async(url)=>{
  if(url.includes('/auth/v1/token?grant_type=password'))return json(200,{access_token:'h.'+Buffer.from(JSON.stringify({sub:'uid-1',role:'authenticated'})).toString('base64url')+'.s',refresh_token:'r',user:{id:'uid-1'}});
  if(url.includes('/rest/v1/ccm_departments?'))return json(200,[{id:'content',name:'Content team',enabled:true}]);
  if(url.includes('/rest/v1/ccm_staff?select=user_id'))return json(200,staffRows);
+ if(url.includes('/rest/v1/rpc/ccm_team_roster'))return json(200,{version:1,people:[{id:'p',team:'content',label:'Planned name',source:'Profile'}],creators:[],history:[],plans:{}});
  if(url.includes('/rest/v1/rpc/ccm_hub_access')){
   const base=staffRows[0].role;
   const levels=base==='management'?{'integration-centre':1,'infloww-revenue':1}:base==='ccm'?{'infloww-revenue':1}:{};
@@ -123,7 +124,7 @@ test('Admin can reach staffing from the empty department queue',async()=>{
  clickNav('departments');await flush();
  assert.match(html(),/Set up your first department/);assert.match(html(),/data-cm-tab="Staff"/);
  assert.match(html(),/Content team/);assert.match(html(),/data-dept-scope/);
- clickNav('department-setup');await flush();assert.match(html(),/Staffed departments/);
+ clickNav('department-setup');await flush();assert.match(html(),/Staffed departments/);assert.match(html(),/Team and allocations/);assert.match(html(),/Planned name/);
 });
 
 test('T-R04 Collection Targets route renders the targets module',async()=>{
@@ -264,7 +265,7 @@ test('Department and CCM staff see queues without staff management',async()=>{
   staffRows=[{user_id:'uid-1',role,enabled:true,display_name:'Test user'}];
   await transport.login('a@b.c','pw');clickNav('overview');await flush();clickNav('departments');await flush();
   assert.match(html(),/Content team/);assert.match(html(),/data-dept-search-input/);
-  assert.doesNotMatch(html(),/Open Staff|data-tk-dept-add|data-tk-member-toggle|data-tk-dept-edit|data-tk-owner/);
+  assert.doesNotMatch(html(),/Team and allocations|Planned name|Open Staff|data-tk-dept-add|data-tk-member-toggle|data-tk-dept-edit|data-tk-owner/);
  }
  await transport.logout();fire('ccm-signedout',{});
 });
