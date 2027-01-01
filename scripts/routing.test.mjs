@@ -369,6 +369,42 @@ test('Creator health distinguishes verified outcomes from missing data, filters 
   assert.ok(!html().includes('data-health="healthy"')&&!html().includes('USD sales'),'no prior session details');
  }finally{globalThis.fetch=original;await logout()}
 });
+
+test('Creator actions: planned names, follow-up validation, progress, closure, session isolation',async()=>{
+ const prev=globalThis.fetch,fd=globalThis.FormData,sel=modalEl.querySelector;
+ const c={id:'creator-a',display_name:'Example Creator',status:'active'};
+ let draft={},form,warning,writes=0;
+ const signOut=async()=>{if(transport.signedIn()){await transport.logout();fire('ccm-signedout',{});await flush()}};
+ const login=async role=>{await signOut();staffRows=[{user_id:'uid-1',role,enabled:true,display_name:'Test'}];await transport.login('a@b.c','pw');clickNav('overview');await flush(450)};
+ globalThis.fetch=async(url,opts={})=>{
+  if(url.includes('/ccm_creators?'))return json(200,[c]);
+  if(url.includes('/ccm_ticket_metrics?'))return json(200,[{id:'demo-alert',creator_id:c.id,title:'Attention needed',priority:'Critical',status:'New'}]);
+  if(url.includes('/rpc/ccm_creator_actions')||url.includes('/rpc/ccm_ticket_create'))writes++;
+  return prev(url,opts);
+ };
+ globalThis.FormData=class{constructor(){return Object.entries(draft)}};
+ modalEl.querySelector=s=>s==='#creator-action-form'?form:makeEl();
+ const open=(op,id)=>{form=makeEl();warning=makeEl();form.querySelector=()=>warning;
+  fire('click',{target:{closest:s=>s==='[data-plan-op]'?{dataset:{planOp:op,planId:id}}:null}});
+  assert.equal(typeof form.onsubmit,'function','opens '+op);
+ };
+ const submit=async fields=>{draft=fields;await form.onsubmit({preventDefault(){}});await flush(250)};
+ try{
+  await login('admin');assert.ok(html().includes('data-mg-tab="plans"')&&html().includes('data-plan-id="creator-a"'),'quick action from warning');
+  open('create',c.id);assert.ok(modalEl.innerHTML.includes('Planned name')&&modalEl.innerHTML.includes('No login')&&modalEl.innerHTML.includes('value="creator-a" selected'));
+  const payload={title:'Review <schedule>',detail:'Discuss goals',creator:c.id,person:'p',follow:'2099-05-03',due:'2099-05-02'};
+  await submit(payload);assert.ok(warning.textContent.includes('follow-up'),'blocks follow-up after deadline');
+  await submit({...payload,follow:'2099-05-01'});clickOverviewTab('plans');await flush();
+  assert.ok(html().includes('Review &lt;schedule&gt;')&&!html().includes('Review <schedule>'),'saved and escaped');
+  const id=html().match(/data-plan-op="progress" data-plan-id="([^"]+)"/)?.[1];assert.ok(id,'can update action');
+  open('progress',id);await submit({status:'For review',note:'Work delivered'});assert.ok(html().includes('Work delivered')&&html().includes('For review'));
+  clickNav('my-day');await flush();assert.ok(html().includes('Work delivered'),'My Day includes action');
+  open('complete',id);await submit({note:'Reviewed and checked'});assert.ok(html().includes('Reviewed and checked')&&html().includes('History (3)'));
+  assert.equal(writes,0,'no live requests from rehearsal');
+  await login('ccm');clickNav('my-day');await flush();assert.ok(!html().includes('Reviewed and checked')&&!html().includes('data-plan-op="create"'));
+  await login('admin');clickOverviewTab('plans');await flush();assert.ok(!html().includes('Review &lt;schedule&gt;'));
+ }finally{modalEl.querySelector=sel;globalThis.FormData=fd;globalThis.fetch=prev;await signOut()}
+});
 let pass=0,fail=0;
 for(const r of results){
  try{await r.run();pass++;console.log('PASS '+r.name)}
