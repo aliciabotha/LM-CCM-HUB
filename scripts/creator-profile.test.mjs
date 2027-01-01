@@ -77,6 +77,7 @@ let ppvStub=body=>defaultPpvStub(body);
 
 globalThis.fetch=async(url,opts)=>{
  if(url.includes('/auth/v1/token?grant_type=password'))return json(200,{access_token:'h.'+Buffer.from(JSON.stringify({sub:'uid-1',role:'authenticated'})).toString('base64url')+'.s',refresh_token:'r',user:{id:'uid-1'}});
+ if(url.includes('/rest/v1/rpc/ccm_team_roster'))return json(200,{people:[{id:'p',team:'ccm',label:'Planned owner'}]});
  if(url.includes('/rest/v1/rpc/ccm_hub_access'))return json(200,{base:staffSessionRows[0].role,levels:{},revision:1});
  if(url.includes('/rest/v1/ccm_staff?select=role,enabled,display_name'))return json(200,staffSessionRows);
  if(url.includes('/rest/v1/ccm_staff?'))return json(200,staffDirRows);
@@ -183,6 +184,7 @@ test('T-CP01 profile page renders all three new sections',async()=>{
  const p=html();
  assert.ok(p.includes('data-creator-photo="'+CREATOR+'"')&&p.includes('data-v360-pane="overview"'),'creator photo and overview');
  assert.ok(p.includes('aria-label="Creator health"')&&p.includes('data-health="unknown"')&&p.includes('How health is assessed'),'creator health and reason shown in profile');
+ assert.ok(p.includes('<h2>Action plan</h2>')&&p.includes('data-plan-op="create" data-plan-id="'+CREATOR+'"'),'action plan on correct creator');
  assert.ok(p.includes('Scripts (by tag)'),'Scripts section present');
  assert.ok(p.includes('PPV history')&&p.includes('PPV at a glance')&&p.includes('Current and previous month'),'PPV section present');
  assert.ok(p.includes('PPV Tech'),'PPV Tech panel present');
