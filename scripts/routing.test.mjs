@@ -269,6 +269,46 @@ test('Department and CCM staff see queues without staff management',async()=>{
  }
  await transport.logout();fire('ccm-signedout',{});
 });
+
+// Isolated reporting checks. The app renders against a mock transport only.
+test('Management dashboard respects active scope, periods, permissions and partial data',async()=>{
+ const original=globalThis.fetch;let revenueReads=0,scoreReads=0,missing=false;
+ const signOut=async()=>{if(transport.signedIn()){await transport.logout();fire('ccm-signedout',{});await flush()}};
+ const signIn=async role=>{await signOut();staffRows=[{user_id:'uid-1',role,enabled:true,display_name:'Test staff'}];await transport.login('a@b.c','pw');clickNav('overview');await flush();clickNav('reports');await flush(320)};
+ const creator={id:'live1',display_name:'Sue Lien MAIN',status:'active',ccm_name_id:'ccm1'};
+ const dt=(day,n)=>new Date(Date.parse(day)+n*86400000).toISOString().slice(0,10);
+ globalThis.fetch=async(url,opts={})=>{
+  if(url.includes('/rpc/ccm_hub_access'))return json(200,{base:staffRows[0].role,levels:{reports:1},revision:77});
+  if(url.includes('/ccm_creators?'))return json(200,[creator,{id:'old',display_name:'Unlisted past model',status:'active',archived_at:'2026-01-01'}]);
+  if(url.includes('/rpc/load_ccm_name_roster'))return json(200,[{id:'ccm1',name:'Alex & Team'}]);
+  if(url.includes('/ccm_profile_headers?'))return json(200,[{creator_id:creator.id,watch_label:'Review <flag>'}]);
+  if(url.includes('/ccm_ticket_metrics?'))return json(200,[{id:'ct',ticket_no:'41',request_type:'Content request',creator_id:creator.id,creator_name:creator.display_name,template_id:'req',department_id:'content',title:'Fixture priority',priority:'Critical',status:'New',due_at:'2020-01-01T00:00:00Z'}]);
+  if(url.includes('/ccm_ticket_templates?'))return json(200,[{id:'req',code:'content_request',enabled:true}]);
+  if(url.includes('/ccm_model_calendar_complaints?'))return json(200,[{model_name:'Sue',model_matched:true},{model_name:'Unknown',model_matched:false}]);
+  if(url.includes('/rpc/ccm_hub_week')){
+   const p=JSON.parse(opts.body||'{}');if(p.p_module==='ccm-scoring'){scoreReads++;return json(200,{creators:[creator],rows:[{creator_id:'live1',score:8}]})}
+   return json(200,{creators:[creator],accounts:[{id:'a1',creator_id:creator.id}],rows:[{account_id:'a1',creator_id:creator.id,target:5,observed:null}],counts:[]});
+  }
+  if(url.includes('/rpc/ccm_performance_read')){
+   revenueReads++;const {p_from:from,p_to:to}=JSON.parse(opts.body),n=(Date.parse(to)-Date.parse(from))/86400000,accounts=[{creator_id:creator.id,id:'a'},{creator_id:creator.id,id:'b'},{creator_id:'old',id:'c'}],days=[];
+   for(let i=-n;i<n;i++)for(const a of accounts){if(missing&&i===0&&a.id==='a')continue;
+    days.push({account_id:a.id,day:dt(from,i),endpoint:'transactions',summary:{sales_basis:'booked_v2',currencies:{USD:{gross:a.id==='c'?600000:i<0?2000:1000},EUR:{gross:500}}}});
+   }
+   return json(200,{accounts,from,to,previous_from:dt(from,-n),days});
+  }
+  return original(url,opts);
+ };
+ try{
+  await signIn('admin');const h=html().replaceAll('\u00a0',' ');
+  for(const expected of ['Management dashboard','USD 140.00','USD 280.00','↓ -50.0%','8.0 / 10','Awaiting observations','1 active creators · 1 excluded','Alex &amp; Team','Review &lt;flag&gt;','data-tk-creator="live1"','Fixture priority','data-mg-select="currency"','CCM portfolios','Department performance'])assert.ok(h.includes(expected),'missing '+expected);
+  assert.ok(!h.includes('Unlisted past model')&&!h.includes('Review <flag>'),'archived or unescaped record');
+  missing=true;clickNav('reports');await flush(340);assert.ok(html().includes('Incomplete comparison')&&!html().includes('↓ -50.0%'),'no growth for partial intervals');
+  const before=[revenueReads,scoreReads];await signIn('management');assert.ok(html().includes('Management dashboard'));assert.ok(!html().includes('Infloww gross sales')&&!html().includes('Weekly score')&&!html().includes('Fixture priority'),'manager sees only granted sections');assert.deepEqual([revenueReads,scoreReads],before);
+  await signIn('ccm');assert.ok(!html().includes('Management dashboard')&&!html().includes('mg-dashboard'));assert.equal(revenueReads,before[0]);
+  await signOut();assert.ok(!html().includes('mg-dashboard'));
+ }finally{globalThis.fetch=original}
+});
+
 let pass=0,fail=0;
 for(const r of results){
  try{await r.run();pass++;console.log('PASS '+r.name)}
