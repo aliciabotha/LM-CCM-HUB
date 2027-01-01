@@ -144,7 +144,12 @@ function fireClick(attr,value){const key=attr.replace(/^\[data-/,'').replace(/\]
 // The compact view creates the child rows only when the user requests them.
 function expandScripts(){
  const sheet=makeEl();sheet.dataset.sg='profile-'+CREATOR;
- sheet.replaceWith=box=>{scriptBodyEl.innerHTML=box.innerHTML};
+ sheet.replaceWith=box=>{
+  const before=scriptBodyEl.innerHTML;
+  const start=before.indexOf('<div data-sg='),end=before.lastIndexOf('<p class="muted"');
+  assert.ok(start>=0&&end>start);
+  scriptBodyEl.innerHTML=before.slice(0,start)+box.innerHTML+before.slice(end);
+ };
  const button={dataset:{sgAction:'all'},closest:()=>sheet};
  const create=document.createElement;
  document.createElement=()=>{const node=makeEl();node.firstElementChild=node;return node};
@@ -284,6 +289,15 @@ test('T-CP07 non-admin staff see the PPV Tech name but never the edit button',as
  assert.ok(!tb.includes('data-cpp-tech-edit'),'non-admin never sees the edit affordance');
  techRows=[];
  staffSessionRows=[{user_id:'uid-1',role:'admin',enabled:true,display_name:'Alex Rivera'}];
+});
+
+test('T-CP08 ticket navigation opens the same Creator 360 with photo and ticket return',async()=>{
+ await signIn();
+ fireClick('[data-tk-creator]',CREATOR);
+ await flush(600);
+ const view=appEl.innerHTML;
+ assert.ok(view.includes('data-tk-back')&&view.includes('data-creator-photo="'+CREATOR+'"'),'ticket entry shows creator photo and return');
+ for(const key of ['overview','sales','social','scripts','requests','team'])assert.ok(view.includes('data-v360-pane="'+key+'"'),key);
 });
 
 let pass=0,fail=0;
