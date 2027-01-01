@@ -16,7 +16,7 @@ const accountStatusLabels={unverified:"Unverified",active:"Active",restricted:"R
 const mappingKey=v=>String(v||"").toLowerCase().replace(/@/g," ").replace(/[^a-z0-9]+/g," ").trim();
 const mappingActionValue=(...parts)=>parts.map(v=>encodeURIComponent(String(v??""))).join("|");
 const parseMappingAction=value=>value.split("|").map(v=>decodeURIComponent(v));
-export function createCreatorMaster({archiveRole=()=>currentRole(),onArchiveChange=()=>{},weekPanel=()=>'',contentPanel=()=>'',ticketPanel=()=>'',rosterActive=()=>true,teamPanel=()=>'',resetTeamPanel=()=>{},render:hostRender,head,button,kpi,table,toast,showModal,modal,label,input,area,select,btn}){
+export function createCreatorMaster({directoryHealth=()=>({options:[],badge:()=>'',profile:()=>'',level:()=>''}),refreshHealth=()=>{},archiveRole=()=>currentRole(),onArchiveChange=()=>{},weekPanel=()=>'',contentPanel=()=>'',ticketPanel=()=>'',rosterActive=()=>true,teamPanel=()=>'',resetTeamPanel=()=>{},render:hostRender,head,button,kpi,table,toast,showModal,modal,label,input,area,select,btn}){
  let booted=false,mode=null,staff=[],creators=[],memberships=[],accounts=[],audit=[],directoryError="",loading=false,refreshing=false;
  let iwAccounts=[],iwAccountsError="";
  let tab="Creators",creatorFilter={q:"",status:"",archive:"active"},mappingFilter={q:"",platform:"",status:"",queue:"suggested"},selected=new Set(),confirmState=null,results=null,expandedCreator=null,histAccountId=null;
@@ -66,11 +66,12 @@ export function createCreatorMaster({archiveRole=()=>currentRole(),onArchiveChan
   else if(linkedLogins.length)namePart+='<br><small class="muted">Linked: '+esc(linkedLogins.join(", "))+'</small>';
   return namePart;
  };
- function filterCreators(){
+ function filterCreators(health){
   const q=creatorFilter.q.trim().toLowerCase();
   return creators.filter(c=>{
    if(creatorFilter.status&&c.status!==creatorFilter.status)return false;
    if(c.archived_at)return false;
+   if(creatorFilter.health&&health.level(c)!==creatorFilter.health)return false;
    return !q||[c.display_name,c.fin_creator_id,c.infloww_creator_id].join(" ").toLowerCase().includes(q);
   });
  }
@@ -116,22 +117,23 @@ export function createCreatorMaster({archiveRole=()=>currentRole(),onArchiveChan
  function directorySwitch(){
   return '<div class="cr-switch" role="group" aria-label="Creator view">'+['grid','list'].map(v=>'<button type="button" data-cm-action="layout" data-layout="'+v+'" aria-pressed="'+(creatorLayout()===v)+'"><svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true" fill="currentColor"><path d="'+(v==='grid'?'M1 1h6v6H1zM9 1h6v6H9zM1 9h6v6H1zM9 9h6v6H9z':'M1 2h2v2H1zM5 2h10v2H5zM1 7h2v2H1zM5 7h10v2H5zM1 12h2v2H1zM5 12h10v2H5z')+'"/></svg>'+(v==='grid'?'Grid':'List')+'</button>').join('')+'</div>';
  }
- function creatorCards(rows){
+ function creatorCards(rows,health){
   return '<div class="cr-cards">'+rows.map(c=>{
    const id=esc(c.id),manager=nameRoster.find(n=>n.id===c.ccm_name_id)?.name||activeMembershipsFor(c.id).map(m=>staffName(m.user_id)).join(', ')||(c.ccm_name_id?(loading?'Loading…':'Assigned'):'Unassigned');
    const count=(v,txt)=>'<div><b>'+esc(v)+'</b><span class="cr-sub">'+txt+'</span></div>';
-   return '<article class="cr-card" data-cm-expand="'+id+'" aria-label="'+esc(c.display_name)+'"><div class="cr-top">'+creatorPhoto(c.id,c.display_name,68)+'<div><h3>'+esc(c.display_name)+'</h3><div class="cr-sub">CCM · '+esc(manager)+'</div>'+(c.archived_at?'<span class="badge gray">Archived</span>':statusPill(c.status))+'</div></div><div class="cr-counts">'+count(loading&&!iwAccounts.length?'…':iwAccountsError?'—':iwFor(c.id).filter(a=>!a.archived_at).length,'Active Infloww')+count(accountsFor(c.id).filter(a=>!a.archived_at).length,'Active social')+'</div>'+creatorDaySummary(c.display_name)+'<button class="cr-open" type="button" data-cm-open="'+id+'" aria-label="Open profile for '+esc(c.display_name)+'">Open profile</button></article>';
+   return '<article class="cr-card" data-cm-expand="'+id+'" aria-label="'+esc(c.display_name)+'"><div class="cr-top">'+creatorPhoto(c.id,c.display_name,68)+'<div><h3>'+esc(c.display_name)+'</h3><div class="cr-sub">CCM · '+esc(manager)+'</div>'+(c.archived_at?'<span class="badge gray">Archived</span>':statusPill(c.status))+' '+health.badge(c)+'</div></div><div class="cr-counts">'+count(loading&&!iwAccounts.length?'…':iwAccountsError?'—':iwFor(c.id).filter(a=>!a.archived_at).length,'Active Infloww')+count(accountsFor(c.id).filter(a=>!a.archived_at).length,'Active social')+'</div>'+creatorDaySummary(c.display_name)+'<button class="cr-open" type="button" data-cm-open="'+id+'" aria-label="Open profile for '+esc(c.display_name)+'">Open profile</button></article>';
   }).join('')+'</div>';
  }
  function creatorsView(){
-  const rows=filterCreators(),available=creators.filter(c=>!c.archived_at),ids=new Set(available.map(c=>c.id)),visibleAccounts=accounts.filter(a=>!a.archived_at&&(!a.creator_id||ids.has(a.creator_id)));
-  let h='<div class="pane"><div class="cr-toolbar"><label>Find<input data-cm-cfilter="q" value="'+esc(creatorFilter.q)+'" placeholder="Name or ID"></label><label>Status<select data-cm-cfilter="status">'+["","active","inactive","departed"].map(s=>'<option value="'+esc(s)+'" '+(creatorFilter.status===s?"selected":"")+'>'+esc(s||"All statuses")+'</option>').join("")+'</select></label>'+directorySwitch()+button('Refresh','data-cm-action="reload"','small')+(isAdmin()?button("＋ New creator",'data-cm-action="newcreator"',"primary"):"")+'</div></div>';
+  const health=directoryHealth(),rows=filterCreators(health),available=creators.filter(c=>!c.archived_at),ids=new Set(available.map(c=>c.id)),visibleAccounts=accounts.filter(a=>!a.archived_at&&(!a.creator_id||ids.has(a.creator_id)));
+  let h='<div class="pane"><div class="cr-toolbar"><label>Find<input data-cm-cfilter="q" value="'+esc(creatorFilter.q)+'" placeholder="Name or ID"></label><label>Status<select data-cm-cfilter="status">'+["","active","inactive","departed"].map(s=>'<option value="'+esc(s)+'" '+(creatorFilter.status===s?"selected":"")+'>'+esc(s||"All statuses")+'</option>').join("")+'</select></label><label>Health<select data-cm-cfilter="health">'+[['','All health levels'],...health.options].map(([key,label])=>'<option value="'+key+'" '+(key===creatorFilter.health?'selected':'')+'>'+esc(label)+'</option>').join('')+'</select></label>'+directorySwitch()+button('Refresh','data-cm-action="reload"','small')+(isAdmin()?button("＋ New creator",'data-cm-action="newcreator"',"primary"):"")+'</div></div>';
   if(isAdmin()&&unmapped().length)h+='<div class="pane"><div class="actions"><strong>'+unmapped().length+' source accounts still need a creator</strong>'+button("Review account mapping",'data-cm-tab="Account mapping"',"primary")+'</div><p class="muted">Open the mapping review to approve safe name-based suggestions. Accounts without a reliable match stay unmapped for manual review.</p></div>';
   h+='<div class="kpis">'+kpi("Creators shown",rows.length,available.length+" available to you")+kpi("Mapped accounts",visibleAccounts.filter(a=>a.creator_id).length,"of "+visibleAccounts.length+" active source accounts")+kpi("Unmapped",unmapped().length,"Awaiting review")+'</div>';
+  if(creatorFilter.health&&health.pending)return h+'<div class="pane" role="status">Checking creator health…</div>';
   if(!rows.length)return h+'<div class="pane">No creators match. '+(creators.length?"Adjust the filters.":"No records available for this account.")+'</div>';
-  if(creatorLayout()==="grid")return h+creatorCards(rows);
-  return h+table(["Creator","Status","FIN ID","Infloww ID","Infloww accounts","Social accounts","CCMs",""],rows.map(c=>{
-   return '<tr data-cm-expand="'+c.id+'"><td><span class="inline">'+creatorPhoto(c.id,c.display_name)+'<strong>'+esc(c.display_name)+'</strong></span>'+(c.archived_at?' <span class="badge gray">Archived '+dayOnly(c.archived_at)+'</span>':"")+'</td><td>'+statusPill(c.status)+'</td><td>'+esc(c.fin_creator_id||"—")+'</td><td>'+esc(c.infloww_creator_id||"—")+'</td><td>'+iwFor(c.id).length+'</td><td>'+accountsFor(c.id).length+'</td><td>'+ccmCell(c)+'</td><td class="si-actions">'+button("Open profile",'data-cm-open="'+c.id+'"',"small")+'</td></tr>';
+  if(creatorLayout()==="grid")return h+creatorCards(rows,health);
+  return h+table(["Creator","Status","Health","FIN ID","Infloww ID","Infloww accounts","Social accounts","CCMs",""],rows.map(c=>{
+   return '<tr data-cm-expand="'+c.id+'"><td><span class="inline">'+creatorPhoto(c.id,c.display_name)+'<strong>'+esc(c.display_name)+'</strong></span>'+(c.archived_at?' <span class="badge gray">Archived '+dayOnly(c.archived_at)+'</span>':"")+'</td><td>'+statusPill(c.status)+'</td><td>'+health.badge(c)+'</td><td>'+esc(c.fin_creator_id||"—")+'</td><td>'+esc(c.infloww_creator_id||"—")+'</td><td>'+iwFor(c.id).length+'</td><td>'+accountsFor(c.id).length+'</td><td>'+ccmCell(c)+'</td><td class="si-actions">'+button("Open profile",'data-cm-open="'+c.id+'"',"small")+'</td></tr>';
   }));
  }
  function ticketView(id){
@@ -163,7 +165,7 @@ export function createCreatorMaster({archiveRole=()=>currentRole(),onArchiveChan
   h+='<section class="panel"><h2>Audit history (recorded by the database)</h2>'+(events.length?table(["When","Event","Detail"],events.slice(0,50).map(e=>'<tr><td>'+fmt(e.occurred_at)+'</td><td>'+esc(e.event_type)+'</td><td class="audit-detail">'+esc(JSON.stringify(e.detail||{}).slice(0,180))+'</td></tr>')):'<p class="muted">No recorded changes yet.</p>')+'</section>';
   const history=histAccountId&&acs.some(a=>a.id===histAccountId)?histPanel(histAccountId):'';
   return profilePpv.dashboard(id,profilePpv.state.accounts,{
-   header:mainProfileHeader(c,back+(!fromTicket&&mayArchive()?button('Archive creator','type="button" data-cm-archive="'+esc(c.id)+'"','small'):'')),calendar:profileCalendar(c),weekly:weekPanel(c),
+   header:mainProfileHeader(c,back+(!fromTicket&&mayArchive()?button('Archive creator','type="button" data-cm-archive="'+esc(c.id)+'"','small'):''))+directoryHealth().profile(c),calendar:profileCalendar(c),weekly:weekPanel(c),
    requests:contentPanel(id),tickets:ticketPanel(id),revenue:revenuePanel(id),team:h+'</details>'+history
   });
  }
@@ -428,7 +430,7 @@ export function createCreatorMaster({archiveRole=()=>currentRole(),onArchiveChan
  function mayArchive(){return signedIn()&&(isAdmin()||archiveRole()==='management')}
  let archiveState=null;
  function clearCreatorArchive(){archiveState=null;if(tab==='Archive')tab='Creators'}
- document.addEventListener('ccm-signedout',clearCreatorArchive);
+ document.addEventListener('ccm-signedout',()=>{creatorFilter={q:'',status:'',archive:'active'};clearCreatorArchive()});
  async function loadCreatorArchive(){
   if(!mayArchive())return;
   const state={owner:currentUserId(),busy:true,rows:[],query:archiveState?.owner===currentUserId()?archiveState.query:''};
@@ -779,7 +781,7 @@ export function createCreatorMaster({archiveRole=()=>currentRole(),onArchiveChan
   if(d.cmCfilter!==undefined)return;
   if(d.cmMfilter!==undefined){mappingFilter[d.cmMfilter]=el.value;render();return}
   if(d.cmAction==="signout"){const b=el;b.disabled=true;logout().finally(()=>{disconnect();mode=null;booted=false;loading=false;refreshing=false;creators=[];accounts=[];memberships=[];staff=[];audit=[];iwAccounts=[];iwAccountsError="";nameRoster=[];rosterError="";rejections=[];rejectionsError="";selected.clear();mappingPage=0;expandedCreator=null;profilePpv.resetFor(null);results=null;confirmState=null;staffDir=[];staffError="";document.dispatchEvent(new Event("ccm-signedout"));render()});return}
-  if(d.cmAction==="reload"){refreshData();return}
+  if(d.cmAction==="reload"){if(tab==='Creators')refreshHealth();refreshData();return}
   if(d.cmAction==="back"){expandedCreator=null;histAccountId=null;profilePpv.resetFor(null);render();return}
   if(!signedIn())return;
   if(d.cmAction==="staffreload"){resetTeamPanel();loadStaffDir();loadRoster();return}
@@ -815,9 +817,14 @@ export function createCreatorMaster({archiveRole=()=>currentRole(),onArchiveChan
   const replacement=document.querySelector('[data-cm-cfilter="q"]');if(replacement){replacement.focus({preventScroll:true});replacement.setSelectionRange(start,end)}
  });
  document.addEventListener('change',e=>{
-  const key=e.target.dataset.cmCfilter;if(!['q','status','archive'].includes(key)||creatorFilter[key]===e.target.value)return;
+  const key=e.target.dataset.cmCfilter;if(!['q','status','archive','health'].includes(key)||creatorFilter[key]===e.target.value)return;
   creatorFilter[key]=e.target.value;render();
  });
  document.addEventListener('ccm-team-updated',()=>{if(!signedIn()||!isAdmin()||!booted)return;profilePpv.resetFor(null);refreshCore()});
- return {view,ticketView,isDemo:()=>mode==="demo",exitDemo(){mode=null;render()},profilePpv};
+ return {view,ticketView,healthReady(){
+  const input=document.querySelector('[data-cm-cfilter="q"]'),focused=input&&input===document.activeElement;
+  const caret=focused?[input.selectionStart,input.selectionEnd]:null;
+  render();
+  if(focused){const replacement=document.querySelector('[data-cm-cfilter="q"]');if(replacement){replacement.focus({preventScroll:true});replacement.setSelectionRange(...caret)}}
+ },isDemo:()=>mode==="demo",exitDemo(){mode=null;render()},profilePpv};
 }
