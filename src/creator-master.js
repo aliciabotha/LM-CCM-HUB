@@ -16,7 +16,7 @@ const accountStatusLabels={unverified:"Unverified",active:"Active",restricted:"R
 const mappingKey=v=>String(v||"").toLowerCase().replace(/@/g," ").replace(/[^a-z0-9]+/g," ").trim();
 const mappingActionValue=(...parts)=>parts.map(v=>encodeURIComponent(String(v??""))).join("|");
 const parseMappingAction=value=>value.split("|").map(v=>decodeURIComponent(v));
-export function createCreatorMaster({archiveRole=()=>currentRole(),onArchiveChange=()=>{},weekPanel=()=>'',contentPanel=()=>'',ticketPanel=()=>'',render:hostRender,head,button,kpi,table,toast,showModal,modal,label,input,area,select,btn}){
+export function createCreatorMaster({archiveRole=()=>currentRole(),onArchiveChange=()=>{},weekPanel=()=>'',contentPanel=()=>'',ticketPanel=()=>'',teamPanel=()=>'',render:hostRender,head,button,kpi,table,toast,showModal,modal,label,input,area,select,btn}){
  let booted=false,mode=null,staff=[],creators=[],memberships=[],accounts=[],audit=[],directoryError="",loading=false,refreshing=false;
  let iwAccounts=[],iwAccountsError="";
  let tab="Creators",creatorFilter={q:"",status:"",archive:"active"},mappingFilter={q:"",platform:"",status:"",queue:"suggested"},selected=new Set(),confirmState=null,results=null,expandedCreator=null,histAccountId=null;
@@ -255,7 +255,7 @@ export function createCreatorMaster({archiveRole=()=>currentRole(),onArchiveChan
   if(!nameRoster.length&&!rosterError)loadRoster();
   let h='<div class="pane"><div class="actions">'+button("Add staff member",'data-cm-action="invite"',"primary")+button("Departments",'data-page="departments"')+button("Add CCM name",'data-cm-action="rosteradd"')+button("Refresh",'data-cm-action="staffreload"')+'</div></div>';
   h+='<div class="kpis">'+kpi("Staff members",staffDir.length,staffDir.filter(s=>s.enabled).length+" enabled")+kpi("Pending setup",staffDir.filter(s=>s.enabled&&["temporary","pending"].includes(s.invite_status)).length,"Awaiting password setup")+kpi("Revoked access",staffDir.filter(s=>!s.enabled).length,"Disabled accounts")+kpi("CCM names",nameRoster.length,nameRoster.filter(n=>n.user_id).length+" linked to a login")+'</div>';
-  h+=rosterPanel();
+  h+=teamPanel()+rosterPanel();
   if(staffBusy&&!staffDir.length)return h+'<div class="pane">Loading staff directory…</div>';
   if(staffError)return h+'<div class="note warning"><strong>Staff directory could not be loaded.</strong><p>'+esc(staffError)+'</p></div><button data-cm-action="staffreload">Retry</button>';
   if(!staffDir.length)return h+'<div class="pane">No staff members yet. Invite the first team member.</div>';
