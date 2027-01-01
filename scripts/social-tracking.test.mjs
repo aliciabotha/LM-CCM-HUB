@@ -64,3 +64,24 @@ panel.reset();empty=true;panel.panel(id);await tick();assert.ok(root.innerHTML.i
  assert.match(report(),/14\.00/);assert.match(report(),/v360-chart/);assert.match(report(),/Main/);assert.match(report(),/Other/);days.pop();assert.doesNotMatch(report(),/v360-chart/);assert.match(report(),/Partial/);
  console.log('Creator 360 photos, six tabs, PPV, filters, creator isolation and revenue coverage passed');
 }
+
+// Live data quality and reporting regressions. No credentials or network calls.
+{
+ const source=readFileSync('src/app.js','utf8');
+ const section=(from,to)=>source.slice(source.indexOf(from),source.indexOf(to,source.indexOf(from)));
+ const helper=section('function qualityAllowed()', 'function showQuality()')+section('function wkObserved(', 'function wkProgress(');
+ let role='ccm',uid='staff';
+ const {qualityAllowed,qualityReport,qualityMatches,wkObserved}=new Function('signedIn','currentRole','hubUid',code.split('\n').find(l=>l.startsWith('const esc='))+';'+helper+';return {qualityAllowed,qualityReport,qualityMatches,wkObserved}')(()=>!!uid,()=>role,()=>uid);
+ assert.equal(qualityAllowed(),false);role='admin';assert.equal(qualityAllowed(),true);uid=null;assert.equal(qualityAllowed(),false);
+ const matches=[{creator:'<img src=x>',handle:'test1',platform:'Instagram',reason:'Needs confirmation'},{creator:'Beta',handle:'two',reason:'No directory account'}];
+ const html=qualityReport({checked:'2027-01-01T00:00:00Z',failures:[{display_name:'<img>',scripts:'HTTP 502'}],matches,calendar:null});
+ assert.match(html,/HTTP 502/);assert.doesNotMatch(html,/<img/);assert.match(html,/02:00/);
+ const filtered=qualityMatches(matches,'@TEST1','Needs confirmation');assert.match(filtered,/1 of 2 accounts/);assert.doesNotMatch(filtered,/Beta/);
+ const report={counts:[{account:'abc',kind:'reel',n:3},{account:'abc',kind:'image',n:2},{account:'other',n:12}]};
+ assert.equal(wkObserved(report,[{id:'abc'}]),'5 observed posts');assert.equal(wkObserved(report,[]),'Needs mapping');assert.match(wkObserved(report,[{id:'unknown'}]),/No verified posts reported/);
+ const dates=source.split('\n').filter(l=>/^const ss(Day|Date)=/.test(l.trim())).join('\n');
+ const period=new Function(dates+';'+section('function ssRange(', 'function ssWeeks(')+';return ssPeriod')();
+ assert.deepEqual(period('2026-12-28',{last:'2027-01-03'},{}),{title:'28 Dec 2026 – 3 Jan 2027',partial:false});
+ assert.deepEqual(period('2027-01-04',{last:'2027-01-08'},{from:'2027-01-06'}),{title:'6 Jan – 8 Jan 2027',partial:true});
+ console.log('Admin visibility, safe rendering, account isolation and year boundaries passed');
+}
