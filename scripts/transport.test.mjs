@@ -25,6 +25,7 @@ let calls=[],responder=null,queue=[];
 globalThis.fetch=async (url,opts={})=>{
  const call={url:String(url),method:opts.method||'GET',body:opts.body?JSON.parse(opts.body):null,headers:opts.headers||{}};
  calls.push(call);
+ if(call.url.includes('/ccm_staff?select=must_change_password,setup_suspended&user_id=eq.'))return json(200,[{must_change_password:false,setup_suspended:false}]);
  return queue.length?queue.shift()():responder(call);
 };
 const when=fn=>{queue.push(fn)};
@@ -35,7 +36,7 @@ const json=(status,body,headers={})=>({ok:status<400,status,text:async()=>JSON.s
 function reset(){calls=[];responder=null;queue=[]}
 const last=()=>calls[calls.length-1];
 const jwtWith=claims=>'h.'+Buffer.from(JSON.stringify(claims)).toString('base64url')+'.s';
-const okAuth=()=>json(200,{access_token:jwtWith({sub:'uid-1',role:'authenticated'})});
+const okAuth=()=>json(200,{user:{id:'uid-1'},access_token:jwtWith({sub:'uid-1',role:'authenticated'})});
 
 test('T01 login sends password grant and keeps token in memory',async()=>{
  reset();loginDefault();
@@ -134,7 +135,7 @@ test('T12 legacy anon JWT key is accepted, secret keys rejected',async()=>{
 
 test('T13 invite acceptance exchanges refresh token for session and loads role',async()=>{
  reset();const t=await importTransport();
- when(()=>json(200,{access_token:jwtWith({sub:'uid-9',role:'authenticated'}),refresh_token:'r2'}));
+ when(()=>json(200,{user:{id:'uid-9'},access_token:jwtWith({sub:'uid-9',role:'authenticated'}),refresh_token:'r2'}));
  when(()=>json(200,[{user_id:'uid-9',role:'ccm',enabled:true,display_name:'N'}]));
  await t.acceptInvite('r1');
  assert.equal(t.signedIn(),true);
@@ -175,7 +176,7 @@ test('T16 invite token is read from URL hash and cleared afterwards',async()=>{
 });
 
 test('T17 disallowed role after invite acceptance clears session',async()=>{
- reset();when(()=>json(200,{access_token:jwtWith({sub:'uid-9',role:'authenticated'})}));
+ reset();when(()=>json(200,{user:{id:'uid-9'},access_token:jwtWith({sub:'uid-9',role:'authenticated'})}));
  when(()=>json(200,[]));
  const t=await importTransport();
  await assert.rejects(()=>t.acceptInvite('r1'),/not on the approved staff list/);
@@ -388,7 +389,7 @@ test('T36 retry of an expired reservation finalizes first instead of re-uploadin
  // Attachments.js must share the un-busted transport instance, so log in through it.
  const hist=await import(pathToFileURL(path.resolve(root,'src','supabase-historical.js')).href);
  const attMod=await import(pathToFileURL(path.resolve(root,'src','attachments.js')).href);
- when(()=>json(200,{access_token:jwtWith({sub:'uid-1',role:'authenticated'})}));
+ when(()=>json(200,{user:{id:'uid-1'},access_token:jwtWith({sub:'uid-1',role:'authenticated'})}));
  when(()=>json(200,[{user_id:'uid-1',role:'admin',enabled:true}]));
  await hist.login('a@b.c','pw');
  reset();
@@ -406,7 +407,7 @@ test('T37 busy entry is never re-submitted (double-click guard)',async()=>{
  reset();
  const hist=await import(pathToFileURL(path.resolve(root,'src','supabase-historical.js')).href);
  const attMod=await import(pathToFileURL(path.resolve(root,'src','attachments.js')).href);
- when(()=>json(200,{access_token:jwtWith({sub:'uid-1',role:'authenticated'})}));
+ when(()=>json(200,{user:{id:'uid-1'},access_token:jwtWith({sub:'uid-1',role:'authenticated'})}));
  when(()=>json(200,[{user_id:'uid-1',role:'admin',enabled:true}]));
  await hist.login('a@b.c','pw');
  reset();
@@ -435,7 +436,7 @@ test('T39 unread count counts only the signed-in user and only unread rows',asyn
  reset();
  const hist=await import(pathToFileURL(path.resolve(root,'src','supabase-historical.js')).href);
  const tk=await import(pathToFileURL(path.resolve(root,'src','ticketing.js')).href);
- when(()=>json(200,{access_token:jwtWith({sub:'uid-1',role:'authenticated'})}));
+ when(()=>json(200,{user:{id:'uid-1'},access_token:jwtWith({sub:'uid-1',role:'authenticated'})}));
  when(()=>json(200,[{user_id:'uid-1',role:'admin',enabled:true}]));
  await hist.login('a@b.c','pw');
  const live=tk.createLiveTicketing({render:()=>{},toast:()=>{},navigate:()=>{}});
@@ -2241,6 +2242,18 @@ test('P8A-6 revenue aggregation never sums across currencies or mixes missing wi
  assert.equal(byCur.get('USD').missing,0);
 });
 
+
+ test('3F notification reads request the event and keep newest first',async()=>{
+  reset();loginDefault();when(()=>json(200,[{events:{event_type:'hub_reminder',detail:{level:2}}}]));
+  const api=await importTransport();await api.login('a@b.c','pw');
+  const items=await api.loadTicketNotifications(),request=new URL(last().url);
+  assert.equal(items[0].events.detail.level,2);assert.equal(last().method,'GET');assert.ok(request.searchParams.get('select').includes('events:ccm_ticket_events(event_type,detail)'));assert.equal(request.searchParams.get('order'),'created_at.desc,id.desc');
+ });
+ test('3F notification fallback keeps the same user and only reads the inbox',async()=>{
+  reset();loginDefault();when(()=>json(400,{}));when(()=>json(200,[{id:'old'}]));
+  const api=await importTransport();await api.login('a@b.c','pw');
+  assert.deepEqual(await api.loadTicketNotifications(),[{id:'old'}]);assert.equal(last().method,'GET');assert.equal(new URL(last().url).pathname,'/rest/v1/ccm_ticket_notifications');
+ });
 let pass=0,fail=0;for(const r of results){
  try{await r.run();pass++;console.log('PASS '+r.name)}
  catch(e){fail++;console.log('FAIL '+r.name+' — '+e.message)}
