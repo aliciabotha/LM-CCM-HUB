@@ -66,6 +66,7 @@ async function refresh(){
    t.loadTicketMetrics(),t.loadTicketTemplates(),t.loadDepartments(),t.loadSlaRules(),t.loadStaffDirectory(),t.loadMasterCreators(),t.loadTicketNotifications(),t.loadTicketPortfolio(),t.loadTicketWorkload(),t.loadTicketRecurring(),t.loadInflowwAccounts().catch(()=>null),t.loadDepartmentMembers().catch(()=>null),t.mcAll('ccm_ticket_handovers','id,ticket_id,to_user_id,starts_at,ends_at','id',{to_user_id:'eq.'+uid}).catch(()=>null),calendarSummary().catch(()=>null),t.currentRole()==='admin'?t.mcAll('ccm_creator_memberships','id,creator_id,user_id,role,coverage_start,coverage_until','id',{ended_at:'is.null'}).catch(()=>[]):[]
   ]);
   if(!valid())return;
+  if(teamCache?.plan&&tickets?.some?.(x=>!x.owner_id&&x.status!=='Completed'&&planTeam(x)&&Date.parse(x.submitted_at)>teamCache.start))teamCache=null;
   if(![tickets,templates,departments,creators,staff].every(Array.isArray))throw Error('Invalid ticket response');
   Object.assign(state,{tickets,templates:templates.filter(x=>x.enabled),departments,slaRules,staff,creators,notifications,portfolio,workload,recurring,iwAccounts:iwAccounts||[],iwUnavailable:!iwAccounts,members:members||[],membersError:!members,coverage:coverage||[],coverageError:!coverage,calendar,delegates,loaded:true,refreshedAt:Date.now()});
  }catch(err){if(valid()){state.error=genericError(err);state.loaded=false;state.tickets=[]}}
@@ -74,8 +75,11 @@ async function refresh(){
 async function loadDetail(id){
  const serial=++detailNo,uid=t.currentUserId();state.detailId=id;state.detailError=null;state.people=[];state.history=[];state.historyError=false;
  const read=(table,cols)=>t.mcAll(table,cols,'created_at.desc,id',{ticket_id:'eq.'+id});
- const [people,notes,links,events]=await Promise.all([t.ticketPeople(id).catch(()=>null),read('ccm_ticket_notes','id,author_id,body,created_at,visibility').catch(()=>null),read('ccm_ticket_evidence','id,author_id,label,url,created_at,visibility').catch(()=>null),read('ccm_ticket_events','id,actor_id,event_type,created_at').catch(()=>null)]);
+ const item=state.tickets.find(x=>x.id===id);
+ const needPlan=teamAdmin()&&item&&!item.owner_id&&item.status!=='Completed'&&planTeam(item)&&!currentRoster()&&typeof t.rpc==='function';
+ const [people,notes,links,events,roster]=await Promise.all([t.ticketPeople(id).catch(()=>null),read('ccm_ticket_notes','id,author_id,body,created_at,visibility').catch(()=>null),read('ccm_ticket_evidence','id,author_id,label,url,created_at,visibility').catch(()=>null),read('ccm_ticket_events','id,actor_id,event_type,created_at').catch(()=>null),needPlan?t.rpc('ccm_team_roster',{p:{op:'read'}}).catch(()=>null):null]);
  if(serial!==detailNo||uid!==t.currentUserId()||state.detailId!==id)return [];
+ if(roster&&Array.isArray(roster.people)&&teamAdmin()&&(!currentRoster()||currentRoster().version<roster.version))teamCache={user:uid,start:Date.now(),plan:roster};
  state.people=people||[];state.historyError=![notes,links,events].every(Array.isArray);
  state.history=[...(notes||[]),...(links||[]),...(events||[]).filter(e=>!['comment','evidence'].includes(e.event_type))].sort((a,b)=>Date.parse(b.created_at)-Date.parse(a.created_at));
  try{await att().load(id)}catch{if(serial===detailNo)state.detailError='Attachments could not be loaded.'}
@@ -327,10 +331,45 @@ function rosterBtn(label,op,id='',key='',cls='small'){
  return btn(esc(label),'data-team-op="'+op+'" data-team-id="'+esc(id)+'" data-team-key="'+esc(key)+'"',cls);
 }
 function plannedPeople(dept){return (currentRoster()?.people||[]).filter(x=>x.team===dept&&!x.archived&&!x.staff).map(x=>x.label)}
+
+function planTeam(tk){
+ if(tk.department_id==='operations'&&(tk.request_type==='Creator complaint'||state.templates.some(x=>x.id===tk.template_id&&x.code==='creator_complaint')))return 'ccm';
+ return ['ppv','content'].includes(tk.department_id)?tk.department_id:null;
+}
 function ticketPlan(tk){
- const plan=currentRoster();if(!plan||tk.owner_id||!['ppv','content'].includes(tk.department_id))return '';
+ const plan=currentRoster(),key=planTeam(tk);if(!plan||!key||tk.owner_id||tk.status==='Completed')return '';
  const person=plan.people.find(p=>p.id===plan.plans?.[tk.id]);
- return rosterBtn(person?'Planned · '+person.label:'Plan work','plan',tk.id,tk.department_id);
+ return rosterBtn(person?(key==='ccm'?'CCM follow-up · ':'Planned · ')+person.label:'Plan work','plan',tk.id,key);
+}
+function workloadRows(plan,row){
+ const now=Date.now(),day=86400000,local=new Date(now+7200000);
+ const monday=Date.UTC(local.getUTCFullYear(),local.getUTCMonth(),local.getUTCDate()-(local.getUTCDay()+6)%7)-7200000;
+ const people=plan.people.filter(p=>!p.archived).map(p=>({...p,jobs:[],models:plan.creators.filter(c=>c[p.team]===p.id).map(c=>c.name)}));
+ const byId=new Map(people.map(p=>[p.id,p])),owners=new Map(people.filter(p=>p.staff&&p.team!=='ccm').map(p=>[p.staff+'|'+p.team,p]));
+ for(const x of state.tickets){
+  const done=x.status==='Completed',end=Date.parse(x.verified_at||x.resolved_at);
+  if(done&&!(end>=monday&&end<=now))continue;
+  const key=x.owner_id+'|'+x.department_id;
+  let person=x.owner_id?owners.get(key):!done&&byId.get(plan.plans?.[x.id]);
+  if(x.owner_id&&!person){
+   person={id:key,team:x.department_id,staff:x.owner_id,label:staffName(x.owner_id),jobs:[],models:[]};owners.set(key,person);people.push(person);
+  }
+  if(person)person.jobs.push(x);
+ }
+ const targets=[['acknowledged_at','ack_due_at'],['actioned_at','action_due_at'],['resolved_at','resolution_due_at']];
+ const link=x=>'<div class="work-job">'+btn('#'+esc(x.ticket_no)+' · '+esc(x.title),'data-tk="'+esc(x.id)+'"','ticket-title')+'<small>'+esc(x.creator_name)+' · '+(x.status==='Completed'?'Closed '+fmt(x.verified_at||x.resolved_at):(x.owner_id?'Owned':'Planned')+' · Due '+fmt(x.due_at))+'</small></div>';
+ return people.map(p=>{
+  const open=p.jobs.filter(x=>x.status!=='Completed').sort((a,b)=>Date.parse(a.due_at)-Date.parse(b.due_at)),done=p.jobs.filter(x=>x.status==='Completed');
+  const overdue=open.filter(isOverdue).length,soon=open.filter(x=>!isOverdue(x)&&Date.parse(x.due_at)>=now&&Date.parse(x.due_at)<=now+day*7).length;
+  const times=done.map(x=>Date.parse(x.resolved_at)-Date.parse(x.submitted_at)).filter(v=>Number.isFinite(v)&&v>=0);
+  const minutes=times.length?Math.round(times.reduce((a,b)=>a+b,0)/times.length/60000):null;
+  const scored=done.filter(x=>targets.every(([a,b])=>Number.isFinite(Date.parse(x[a]))&&Number.isFinite(Date.parse(x[b]))));
+  const met=scored.filter(x=>targets.every(([a,b])=>Date.parse(x[a])<=Date.parse(x[b]))).length;
+  const planned=open.filter(x=>!x.owner_id).length;
+  const team=teamTitles[p.team]||departmentName(p.team);
+  const details='<details class="work-person"><summary>'+esc(p.label)+'</summary><small>'+p.models.length+' creators · '+(p.staff?'Linked':'No login')+'</small>'+(p.models.length?'<div class="team-models">'+p.models.map(esc).join(' · ')+'</div>':'')+(p.jobs.length?[...open,...done].map(link).join(''):'<small>No tickets in this period</small>')+'</details><small>'+esc(team)+'</small>';
+  return {overdue,open:open.length,label:p.label,html:row([p.label,team,...p.models,...p.jobs.flatMap(x=>[x.title,x.creator_name,x.ticket_no])],[p.team,overdue?'late':'',planned?'planned':'',open.length?'busy':''],[details,'<strong>'+open.length+'</strong><small>'+planned+' planned</small>',overdue?badge(overdue+' overdue','red'):'0',String(soon),String(done.length),minutes===null?'—':Math.floor(minutes/60)+'h '+minutes%60+'m',scored.length?Math.round(100*met/scored.length)+'%<small>'+met+' of '+scored.length+'</small>':'—'])};
+ }).sort((a,b)=>b.overdue-a.overdue||b.open-a.open||a.label.localeCompare(b.label)).map(x=>x.html);
 }
 function drawRoster(plan,staffPage=false){
  const {people,creators,history}=plan,keys=Object.keys(teamTitles),active=people.filter(p=>!p.archived);
@@ -339,14 +378,37 @@ function drawRoster(plan,staffPage=false){
  const gaps=c=>keys.filter(k=>!c[k]||byId(c[k])?.archived);
  const review=creators.filter(c=>mismatch(c));
  const tab=teamView.tab;
- const tabs=[['people','Roster',active.length],['creators','Allocations',creators.length],['review','CCM review',review.length],['archived','Archived',people.length-active.length],['history','History',null]];
+ const tabs=[['people','Roster',active.length],['creators','Allocations',creators.length],['suggestions','PPV suggestions',plan.suggestions?.length||0],['workload','Workload',null],['review','CCM review',review.length],['archived','Archived',people.length-active.length],['history','History',null]];
  const summary=keys.map(k=>teamTitles[k]+' '+creators.filter(c=>!!c[k]&&!byId(c[k])?.archived).length+'/'+creators.length).join(' · ');
  let html='<section class="panel plan-roster" data-team-panel><div class="day-panel-title"><h2>Team and allocations</h2><div class="actions">'+rosterBtn('Refresh','reload')+rosterBtn('Add name','add','','','primary')+'</div></div><p class="muted">'+esc(summary)+' · '+active.filter(p=>!p.staff).length+' names without a linked account</p>';
  html+='<div class="kan-scope" role="group" aria-label="Team views">'+tabs.map(([k,title,n])=>btn(title+(n===null?'':' · '+n),'data-team-op="tab" data-team-id="'+k+'" aria-pressed="'+(k===tab)+'"',tab===k?'selected':'')).join('')+'</div>';
- html+='<div class="actions team-search"><input type="search" aria-label="Search team records" placeholder="Search people, creators or history" data-team-find value="'+esc(teamView.q)+'">'+(['people','archived','creators'].includes(tab)?'<select aria-label="Team filter" data-team-scope><option value="">'+(tab==='creators'?'All creators':'All teams')+'</option>'+keys.map(k=>'<option value="'+k+'" '+(teamView.team===k?'selected':'')+'>'+(tab==='creators'?'Missing ':'')+teamTitles[k]+'</option>').join('')+'</select>':'')+'</div>';
+ 
+ if(tab==='suggestions'||tab==='workload'){
+  const reviewMode=tab==='suggestions';
+  const scopes=reviewMode?[['','All open PPV roles'],['suggested','With suggestions'],['check','Check model name'],['manual','Choose manually']]:[['','All people'],['busy','Open work'],['late','Overdue'],['planned','Planned work'],...keys.map(k=>[k,teamTitles[k]])];
+  html+='<div class="actions team-search"><input type="search" data-team-find aria-label="Search team records" placeholder="Search by name or creator" value="'+esc(teamView.q)+'"><select aria-label="Team filter" data-team-scope>'+scopes.map(([k,label])=>'<option value="'+k+'" '+(teamView.team===k?'selected':'')+'>'+label+'</option>').join('')+'</select></div>';
+ }
+else html+='<div class="actions team-search"><input type="search" aria-label="Search team records" placeholder="Search people, creators or history" data-team-find value="'+esc(teamView.q)+'">'+(['people','archived','creators'].includes(tab)?'<select aria-label="Team filter" data-team-scope><option value="">'+(tab==='creators'?'All creators':'All teams')+'</option>'+keys.map(k=>'<option value="'+k+'" '+(teamView.team===k?'selected':'')+'>'+(tab==='creators'?'Missing ':'')+teamTitles[k]+'</option>').join('')+'</select>':'')+'</div>';
  const row=(terms,groups,cells)=>'<tr data-team-row="'+esc(terms.filter(Boolean).join(' ').toLowerCase())+'" data-team-groups="'+groups.join(' ')+'"><td>'+cells.join('</td><td>')+'</td></tr>';
  let rows=[],cols=[];
- if(tab==='people'||tab==='archived'){
+ 
+ if(tab==='suggestions'){
+  cols=['Creator','Suggested PPV tech','Calendar evidence','Review'];
+  const pending=creators.filter(c=>!c.ppv);
+  const matches=new Map((plan.suggestions||[]).map(s=>[s.creator,s]));
+  const total=pending.filter(c=>matches.has(c.id)).length;
+  html+='<p class="muted">'+total+' suggested · '+(pending.length-total)+' need a manual choice. Only confirmed assignments route new PPV tickets.</p>';
+  rows=pending.sort((a,b)=>Number(matches.has(b.id))-Number(matches.has(a.id))||a.name.localeCompare(b.name)).map(c=>{
+   const s=matches.get(c.id),tech=s&&name(s.person);
+   return row([c.name,tech,s?.last_day],[s?'suggested':'manual',s&&!s.matched?'check':''],['<strong>'+esc(c.name)+'</strong>',s?esc(tech):'—',s?badge(s.matched?(s.days>1?'Repeated match':'Single day'):'Check model name',s.matched&&s.days>1?'green':'amber')+'<small>'+esc(s.events)+' events · '+esc(s.days)+' day'+(s.days===1?'':'s')+' · Latest '+esc(s.last_day)+'</small>':'No clear match',rosterBtn(s?'Review suggestion':'Choose tech',s?'suggest':'assign',c.id,'ppv')]);
+  });
+ }else if(tab==='workload'){
+  cols=['Team member','Open','Overdue','Due in 7 days','Closed this week','Avg. turnaround','SLA met'];
+  if(!state.loaded||state.error)return html+'<p class="muted" role="status">'+(state.error?'Tickets unavailable. Refresh to retry.':'Loading ticket activity…')+'</p><p data-team-empty hidden></p></section>';
+  rows=workloadRows(plan,row);
+  html+='<p class="muted">Expand a name for creators and tickets. Open totals include planned work. Unplanned tickets stay in department queues.</p><details class="work-guide"><summary>How performance is measured</summary>Since Monday, South African time. Closures count for the ticket owner. Turnaround runs from submission to resolution. SLA requires acknowledgement, action and resolution on time. A dash means there is no measurable result.</details>';
+ }
+else if(tab==='people'||tab==='archived'){
   cols=['Name','Team','Creators','Account',''];
   rows=people.filter(p=>!!p.archived===(tab==='archived')).sort((a,b)=>a.team.localeCompare(b.team)||a.label.localeCompare(b.label)).map(p=>{
    const models=creators.filter(c=>c[p.team]===p.id).map(c=>c.name);
@@ -393,9 +455,9 @@ function teamPanel(staffPage=false){
 
 function teamAction(op,id='',key=''){
  if(!teamAdmin())return;
- if(op==='reload'){teamCache=null;R();return}
+ if(op==='reload'){teamCache=null;if(teamView.tab==='workload')refresh().then(R);R();return}
  const plan=currentRoster();if(!plan)return;
- if(op==='tab'){teamView={tab:id,q:'',team:''};R();return}
+ if(op==='tab'){teamView={tab:id,q:'',team:''};if(id==='workload'&&(!state.loaded||Date.now()-state.refreshedAt>20000))refresh().then(R);R();return}
  const user=t.currentUserId(),person=plan.people.find(p=>p.id===id),creator=plan.creators.find(c=>c.id===id),ticket=state.tickets.find(x=>x.id===id);
  const modal=document.querySelector('#modal'),payload={op,version:plan.version};
  const option=(value,label,active=false)=>'<option value="'+esc(value)+'" '+(active?'selected':'')+'>'+esc(label)+'</option>';
@@ -403,7 +465,16 @@ function teamAction(op,id='',key=''){
  const input=label=>'<label class="full">Name<input name="label" required maxlength="80" value="'+esc(label)+'"></label>';
  const people=(team,selected)=>option('','Unassigned',!selected)+plan.people.filter(p=>p.team===team&&!p.archived).map(p=>option(p.id,p.label,p.id===selected)).join('');
  let title='',fields='',hint='';
- if(op==='add'){
+ 
+ if(op==='suggest'){
+  const s=plan.suggestions?.find(x=>x.creator===id),candidate=s&&plan.people.find(p=>p.id===s.person&&p.team==='ppv'&&!p.archived);
+  if(!creator||creator.ppv||!candidate||key!=='ppv')return;
+  Object.assign(payload,{creator:id,team:key,suggested:s.person,evidence:s});
+  title='Review PPV tech · '+creator.name;
+  fields=pick('person','Confirm or choose a different tech',people(key,s.person)).replace('<select ','<select required ');
+  hint=(s.matched?'':'Check the model name. The calendar did not confirm this match. ')+'Calendar suggestion · '+candidate.label+' · '+s.days+' day'+(s.days===1?'':'s')+' · Latest '+s.last_day+'. Saving applies this choice to the Hub profile and future PPV requests.';
+ }
+else if(op==='add'){
   title='Add roster name';fields=pick('team','Team',Object.keys(teamTitles).map(k=>option(k,teamTitles[k])).join(''))+input('');hint='This saves a name only. No email, invite or account is created.';
  }else if(op==='assign'||op==='align'){
   if(!creator||!teamTitles[key])return;payload.creator=id;payload.team=key;payload.header=creator.header;
@@ -411,7 +482,7 @@ function teamAction(op,id='',key=''){
   if(op==='align'){payload.person=creator.ccm;hint='Replace the header CCM '+(creator.header||'(blank)')+' with '+plan.people.find(p=>p.id===creator.ccm)?.label+'. The assigned CCM stays the same.'}
   else{fields=pick('person','Assigned person',people(key,creator[key]));hint=key==='ccm'?'Updates the named CCM and the Hub profile header. Current header is '+(creator.header||'blank')+'.':'Updates the Hub profile. No changes are sent to external systems.'}
  }else if(op==='plan'){
-  if(!ticket||ticket.department_id!==key||ticket.owner_id||ticket.status==='Completed')return;
+  if(!ticket||!key||planTeam(ticket)!==key||ticket.owner_id||ticket.status==='Completed')return;
   title='Plan work · #'+ticket.ticket_no;payload.ticket=id;fields=pick('person','Planned for',people(key,plan.plans[id]));hint='This records planned work only. The ticket remains unassigned until an eligible owner takes it.';
  }else{
   if(!person)return;payload.person=person.id;
@@ -424,13 +495,14 @@ function teamAction(op,id='',key=''){
    title=(op==='archive'?'Archive ':'Restore ')+person.label;hint=op==='archive'?'Reassign creators and planned tickets and unlink the account first. History will be kept.':'This name will be available for new allocations. No access is granted.';
   }else return;
  }
- modal.innerHTML='<div class="modalhead"><h2>'+esc(title)+'</h2><button data-act="close" aria-label="Close">×</button></div><div class="modalbody"><form class="fieldgrid" id="team-edit">'+fields+'<p class="note full">'+esc(hint)+'</p><label class="full">Reason for change<input name="reason" maxlength="350" required></label><div role="alert" class="danger full"></div><div class="actions full"><button type="button" data-act="close">Cancel</button><button type="submit" class="primary">Save change</button></div></form></div>';
+ modal.innerHTML='<div class="modalhead"><h2>'+esc(title)+'</h2><button data-act="close" aria-label="Close">×</button></div><div class="modalbody"><form class="fieldgrid" id="team-edit">'+fields+'<p class="note full">'+esc(hint)+'</p><label class="full">Reason for change<input name="reason" maxlength="350" required></label><div role="alert" class="danger full"></div><div class="actions full"><button type="button" data-act="close">Cancel</button><button type="submit" class="primary">'+(op==='suggest'?'Confirm assignment':'Save change')+'</button></div></form></div>';
  if(!modal.open)modal.showModal();const f=modal.querySelector('#team-edit');
  f.onsubmit=async e=>{
   e.preventDefault();if(f.dataset.saving)return;
   const submit=f.querySelector('button[type="submit"]'),fail=msg=>{f.querySelector('[role="alert"]').textContent=msg};
   if(user!==t.currentUserId()||currentRoster()!==plan)return fail('The roster changed. Close this form and refresh.');
   const data={...payload};for(const [k,v] of new FormData(f))if(['team','label','person','staff','reason'].includes(k))data[k]=v.trim()||null;
+  if(op==='suggest'&&!data.person)return fail('Choose a PPV tech.');
   if(!data.reason||(['add','rename'].includes(op)&&!data.label))return fail('Complete the required fields.');
   submit.disabled=true;f.dataset.saving='1';let next;
   try{next=await t.rpc('ccm_team_roster',{p:data})}catch(error){
@@ -761,6 +833,7 @@ function newTicketForm(prefill={}){
   let saved=false;
   try{
    const id=await t.ticketCreate(payload);saved=true;
+   teamCache=null;
    modal.close();await refresh();await loadDetail(id);
    if(hooks.navigate)hooks.navigate("Ticket detail");else R();
    toastMsg("Live request submitted.");
