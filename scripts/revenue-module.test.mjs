@@ -48,7 +48,7 @@ let previewBody={mode:'preview',account_id:'11111111-2222-4333-8444-555555555555
 const track=(url,opts={})=>{calls.push({url:String(url),method:opts.method||'GET',body:opts.body?JSON.parse(opts.body):null,headers:opts.headers||{}});return queue.length?queue.shift()():responder(String(url))};
 globalThis.fetch=async (url,opts)=>{
  const u=String(url);
- if(u.includes('/auth/v1/token?grant_type=password'))return json(200,{access_token:jwtWith({sub:'uid-1',role:'authenticated'}),refresh_token:'r'});
+ if(u.includes('/auth/v1/token?grant_type=password'))return json(200,{access_token:jwtWith({sub:'uid-1',role:'authenticated'}),refresh_token:'r',user:{id:'uid-1'}});
  if(u.includes('/rest/v1/ccm_staff?'))return json(200,[{user_id:'uid-1',role:staffRole,enabled:true,display_name:'Admin'}]);
  if(u.includes('/functions/v1/ccm-infloww-revenue'))return track(url,opts);
  if(u.includes('/rest/v1/ccm_infloww_accounts'))return json(200,accountRows);
