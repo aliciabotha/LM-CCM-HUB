@@ -16,7 +16,7 @@ const accountStatusLabels={unverified:"Unverified",active:"Active",restricted:"R
 const mappingKey=v=>String(v||"").toLowerCase().replace(/@/g," ").replace(/[^a-z0-9]+/g," ").trim();
 const mappingActionValue=(...parts)=>parts.map(v=>encodeURIComponent(String(v??""))).join("|");
 const parseMappingAction=value=>value.split("|").map(v=>decodeURIComponent(v));
-export function createCreatorMaster({weekPanel=()=>'',contentPanel=()=>'',ticketPanel=()=>'',render:hostRender,head,button,kpi,table,toast,showModal,modal,label,input,area,select,btn}){
+export function createCreatorMaster({archiveRole=()=>currentRole(),onArchiveChange=()=>{},weekPanel=()=>'',contentPanel=()=>'',ticketPanel=()=>'',render:hostRender,head,button,kpi,table,toast,showModal,modal,label,input,area,select,btn}){
  let booted=false,mode=null,staff=[],creators=[],memberships=[],accounts=[],audit=[],directoryError="",loading=false,refreshing=false;
  let iwAccounts=[],iwAccountsError="";
  let tab="Creators",creatorFilter={q:"",status:"",archive:"active"},mappingFilter={q:"",platform:"",status:"",queue:"suggested"},selected=new Set(),confirmState=null,results=null,expandedCreator=null,histAccountId=null;
@@ -70,9 +70,7 @@ export function createCreatorMaster({weekPanel=()=>'',contentPanel=()=>'',ticket
   const q=creatorFilter.q.trim().toLowerCase();
   return creators.filter(c=>{
    if(creatorFilter.status&&c.status!==creatorFilter.status)return false;
-   const archived=Boolean(c.archived_at);
-   if(creatorFilter.archive==="active"&&archived)return false;
-   if(creatorFilter.archive==="archived"&&!archived)return false;
+   if(c.archived_at)return false;
    return !q||[c.display_name,c.fin_creator_id,c.infloww_creator_id].join(" ").toLowerCase().includes(q);
   });
  }
@@ -95,6 +93,7 @@ export function createCreatorMaster({weekPanel=()=>'',contentPanel=()=>'',ticket
   if(loading&&!hasData)return head("Creator Master Database","Loading live records…")+'<div class="pane">Loading…</div>';
   if(directoryError&&!hasData)return head("Creator Master Database","Live data unavailable")+'<div class="note warning"><strong>Live data could not be loaded.</strong><p>'+esc(directoryError)+'</p></div><button data-cm-action="reload">Retry</button>';
   const tabs=(isAdmin()?["Creators","Account mapping","My portfolio","Audit history"]:["Creators","My portfolio"]).filter(t=>t!=="My portfolio"||currentRole()==="ccm");
+  if(mayArchive())tabs.splice(1,0,'Archive');
   if(isAdmin())tabs.push("Staff");
   if(!tabs.includes(tab))tab=tabs[0];
   let h=head("Creator Master Database","Live Supabase records · "+roleLabel()+" view",button("Sign out",'data-cm-action="signout"'));
@@ -103,6 +102,7 @@ export function createCreatorMaster({weekPanel=()=>'',contentPanel=()=>'',ticket
   if(refreshing)h+='<div class="cm-updating">Updating live records…</div>';
   if(directoryError&&hasData)h+='<div class="note warning"><strong>Could not refresh — showing the last successful data.</strong><p>'+esc(directoryError)+'</p></div><button data-cm-action="reload">Retry</button>';
   if(tab==="Creators"){if(expandedCreator&&creator(expandedCreator))return h+creatorProfile(expandedCreator);return h+creatorsView()}
+  if(tab==='Archive')return h+archiveView();
   if(tab==="Account mapping")return h+mappingView();
   if(tab==="My portfolio")return h+portfolioView();
   if(tab==="Staff")return h+staffView();
@@ -124,10 +124,10 @@ export function createCreatorMaster({weekPanel=()=>'',contentPanel=()=>'',ticket
   }).join('')+'</div>';
  }
  function creatorsView(){
-  const rows=filterCreators();
-  let h='<div class="pane"><div class="cr-toolbar"><label>Find<input data-cm-cfilter="q" value="'+esc(creatorFilter.q)+'" placeholder="Name or ID"></label><label>Status<select data-cm-cfilter="status">'+["","active","inactive","departed"].map(s=>'<option value="'+esc(s)+'" '+(creatorFilter.status===s?"selected":"")+'>'+esc(s||"All statuses")+'</option>').join("")+'</select></label><label>Archived<select data-cm-cfilter="archive"><option value="active" '+(creatorFilter.archive==="active"?"selected":"")+'>Not archived</option><option value="archived" '+(creatorFilter.archive==="archived"?"selected":"")+'>Archived only</option><option value="all" '+(creatorFilter.archive==="all"?"selected":"")+'>All</option></select></label>'+directorySwitch()+(isAdmin()?button("＋ New creator",'data-cm-action="newcreator"',"primary"):"")+'</div></div>';
+  const rows=filterCreators(),available=creators.filter(c=>!c.archived_at),ids=new Set(available.map(c=>c.id)),visibleAccounts=accounts.filter(a=>!a.archived_at&&(!a.creator_id||ids.has(a.creator_id)));
+  let h='<div class="pane"><div class="cr-toolbar"><label>Find<input data-cm-cfilter="q" value="'+esc(creatorFilter.q)+'" placeholder="Name or ID"></label><label>Status<select data-cm-cfilter="status">'+["","active","inactive","departed"].map(s=>'<option value="'+esc(s)+'" '+(creatorFilter.status===s?"selected":"")+'>'+esc(s||"All statuses")+'</option>').join("")+'</select></label>'+directorySwitch()+button('Refresh','data-cm-action="reload"','small')+(isAdmin()?button("＋ New creator",'data-cm-action="newcreator"',"primary"):"")+'</div></div>';
   if(isAdmin()&&unmapped().length)h+='<div class="pane"><div class="actions"><strong>'+unmapped().length+' source accounts still need a creator</strong>'+button("Review account mapping",'data-cm-tab="Account mapping"',"primary")+'</div><p class="muted">Open the mapping review to approve safe name-based suggestions. Accounts without a reliable match stay unmapped for manual review.</p></div>';
-  h+='<div class="kpis">'+kpi("Creators shown",rows.length,creators.length+" available to you")+kpi("Mapped accounts",accounts.filter(a=>!a.archived_at&&a.creator_id).length,"of "+accounts.filter(a=>!a.archived_at).length+" active source accounts")+kpi("Unmapped",unmapped().length,"Awaiting review")+'</div>';
+  h+='<div class="kpis">'+kpi("Creators shown",rows.length,available.length+" available to you")+kpi("Mapped accounts",visibleAccounts.filter(a=>a.creator_id).length,"of "+visibleAccounts.length+" active source accounts")+kpi("Unmapped",unmapped().length,"Awaiting review")+'</div>';
   if(!rows.length)return h+'<div class="pane">No creators match. '+(creators.length?"Adjust the filters.":"No records available for this account.")+'</div>';
   if(creatorLayout()==="grid")return h+creatorCards(rows);
   return h+table(["Creator","Status","FIN ID","Infloww ID","Infloww accounts","Social accounts","CCMs",""],rows.map(c=>{
@@ -142,6 +142,7 @@ export function createCreatorMaster({weekPanel=()=>'',contentPanel=()=>'',ticket
  }
  function creatorProfile(id,fromTicket=false){
   const c=creator(id);if(!c)return creatorsView();
+  if(c.archived_at)return '<div class="pane">Archived creator. History retained. '+(fromTicket?button('Back to tickets','data-tk-back'):button('Back to creators','data-cm-action="back"'))+'</div>';
   const ms=membershipsFor(id),acs=accountsFor(id),iws=iwFor(id),events=audit.filter(e=>e.entity_type==='creator'&&e.entity_id===id||e.entity_type==='membership'&&JSON.stringify(e.detail||{}).creator_id===id||e.entity_type==='account'&&acs.some(a=>a.id===e.entity_id));
   if(!fromTicket)expandedCreator=id;
   if(profilePpv.state.creatorId!==id)profilePpv.resetFor(id);
@@ -152,7 +153,7 @@ export function createCreatorMaster({weekPanel=()=>'',contentPanel=()=>'',ticket
   let h='<div class="kpis">'+kpi("Infloww accounts",iws.length,iws.filter(a=>!a.archived_at).length+" active · "+iws.filter(a=>a.archived_at).length+" archived")+kpi("Social accounts",acs.length,acs.filter(a=>a.mapping_role==="primary").length+" primary · "+acs.filter(a=>a.mapping_role==="secondary").length+" secondary")+kpi("Assigned CCMs",ccmsActive.length,currentNamedCcm(id)?currentNamedCcm(id)+(rosterLinked(creator(id).ccm_name_id)?" · linked":" · awaiting login"):primaryPrimary+" primary")+'</div>';
 
   h+='<details class="admin360"><summary>Creator settings, CCM assignments &amp; linked accounts</summary><p class="muted" style="overflow-wrap:anywhere">FIN '+esc(c.fin_creator_id||'—')+' · Infloww '+esc(c.infloww_creator_id||'—')+'</p>';
-  if(isAdmin())h+='<div class="actions">'+button("Edit creator",'data-cm-edit="'+c.id+'"')+button(c.archived_at?"Restore":"Archive",'data-cm-archive="'+c.id+'"')+(c.archived_at?"":button("Assign CCM",'data-cm-assign="'+c.id+'"')+button("Assign named CCM",'data-cm-nameassign="'+c.id+'"',"primary")+button("Transfer primary",'data-cm-transfer="'+c.id+'"')+button("Map accounts",'data-cm-map="'+c.id+'"'))+'</div>';
+  if(isAdmin())h+='<div class="actions">'+button("Edit creator",'data-cm-edit="'+c.id+'"')+(c.archived_at?"":button("Assign CCM",'data-cm-assign="'+c.id+'"')+button("Assign named CCM",'data-cm-nameassign="'+c.id+'"',"primary")+button("Transfer primary",'data-cm-transfer="'+c.id+'"')+button("Map accounts",'data-cm-map="'+c.id+'"'))+'</div>';
   if(currentNamedCcm(id))h+='<div class="note">Named CCM: <strong>'+esc(currentNamedCcm(id))+'</strong>'+(rosterLinked(creator(id).ccm_name_id)?' <span class="badge green">linked to '+esc(rosterLinked(creator(id).ccm_name_id).email||rosterLinked(creator(id).ccm_name_id).displayName||"a staff login")+'</span>':' <span class="badge amber">no account yet</span>')+(creator(id).ccm_name_assigned_at?' · assigned '+dayOnly(creator(id).ccm_name_assigned_at):"")+'. When this person sets their password, link their account from the Staff tab and every model assigned to them converts to a real login automatically.</div>';
   const namedRow=currentNamedCcm(id)?'<tr><td><strong>'+esc(currentNamedCcm(id))+'</strong>'+(rosterLinked(creator(id).ccm_name_id)?'<br><small class="muted">'+esc(rosterLinked(creator(id).ccm_name_id).email||rosterLinked(creator(id).ccm_name_id).displayName||"Linked staff account")+'</small>':' <span class="badge amber">no account yet</span>')+'</td><td>named</td><td>—</td><td>'+dayOnly(creator(id).ccm_name_assigned_at||creator(id).created_at)+'</td><td>—</td><td>Active</td><td>'+esc("Assigned as the named CCM for this model")+'</td><td></td></tr>':'';
   h+='<div class="split"><section class="panel"><h2>CCM assignments</h2>'+(ms.length||namedRow?table(["CCM","Role","Primary","Assigned","Coverage","Ended","Reason",""],[namedRow,...ms.map(m=>'<tr><td>'+esc(staffName(m.user_id))+'</td><td>'+esc(m.role)+'</td><td>'+(m.is_primary?"Yes":"")+'</td><td>'+dayOnly(m.assigned_at)+'</td><td>'+(m.role==='covering'?dayOnly(m.coverage_start)+" – "+dayOnly(m.coverage_until):"—")+'</td><td>'+(m.ended_at?dayOnly(m.ended_at):"Active")+'</td><td>'+esc(m.ended_reason||(m.handover_note?"Note: "+m.handover_note:"—"))+'</td><td class="si-actions">'+(isAdmin()&&!m.ended_at?button("End",'data-cm-end="'+m.id+'" data-cm-creator="'+c.id+'"',"small"):"")+'</td></tr>')]):'<p class="muted">No CCM assignments.</p>')+'</section>';
@@ -162,7 +163,7 @@ export function createCreatorMaster({weekPanel=()=>'',contentPanel=()=>'',ticket
   h+='<section class="panel"><h2>Audit history (recorded by the database)</h2>'+(events.length?table(["When","Event","Detail"],events.slice(0,50).map(e=>'<tr><td>'+fmt(e.occurred_at)+'</td><td>'+esc(e.event_type)+'</td><td class="audit-detail">'+esc(JSON.stringify(e.detail||{}).slice(0,180))+'</td></tr>')):'<p class="muted">No recorded changes yet.</p>')+'</section>';
   const history=histAccountId&&acs.some(a=>a.id===histAccountId)?histPanel(histAccountId):'';
   return profilePpv.dashboard(id,profilePpv.state.accounts,{
-   header:mainProfileHeader(c,back),calendar:profileCalendar(c),weekly:weekPanel(c),
+   header:mainProfileHeader(c,back+(!fromTicket&&mayArchive()?button('Archive creator','type="button" data-cm-archive="'+esc(c.id)+'"','small'):'')),calendar:profileCalendar(c),weekly:weekPanel(c),
    requests:contentPanel(id),tickets:ticketPanel(id),revenue:revenuePanel(id),team:h+'</details>'+history
   });
  }
@@ -237,8 +238,8 @@ export function createCreatorMaster({weekPanel=()=>'',contentPanel=()=>'',ticket
  }
  function portfolioView(){
   const mine=memberships.filter(m=>!m.ended_at&&(m.role==='ccm'||m.role==='covering')&&(m.role!=='covering'||(m.coverage_start&&m.coverage_until&&new Date(m.coverage_start)<=new Date()&&new Date(m.coverage_until)>new Date()))).map(m=>m.creator_id).filter((v,i,arr)=>arr.indexOf(v)===i);
-  const rows=creators.filter(c=>mine.includes(c.id));
-  return head("My portfolio","Creators assigned to you · read-only")+'<div class="kpis">'+kpi("Assigned creators",rows.length,"Live assignments")+kpi("Linked accounts",accounts.filter(a=>a.creator_id&&mine.includes(a.creator_id)).length,"Mapped source accounts")+'</div>'+(rows.length?table(["Creator","Status","Accounts"],rows.map(c=>'<tr data-cm-expand="'+c.id+'"><td><span class="inline">'+creatorPhoto(c.id,c.display_name)+'<strong>'+esc(c.display_name)+'</strong></span></td><td>'+statusPill(c.status)+'</td><td>'+accountsFor(c.id).length+'</td></tr>')):'<div class="pane">No active assignments yet. An administrator assigns creators to your account.</div>');
+  const rows=creators.filter(c=>!c.archived_at&&mine.includes(c.id));
+  return head("My portfolio","Creators assigned to you · read-only")+'<div class="kpis">'+kpi("Assigned creators",rows.length,"Live assignments")+kpi("Linked accounts",accounts.filter(a=>a.creator_id&&rows.some(c=>c.id===a.creator_id)).length,"Mapped source accounts")+'</div>'+(rows.length?table(["Creator","Status","Accounts"],rows.map(c=>'<tr data-cm-expand="'+c.id+'"><td><span class="inline">'+creatorPhoto(c.id,c.display_name)+'<strong>'+esc(c.display_name)+'</strong></span></td><td>'+statusPill(c.status)+'</td><td>'+accountsFor(c.id).length+'</td></tr>')):'<div class="pane">No active assignments yet. An administrator assigns creators to your account.</div>');
  }
  function auditView(){
   return head("Audit history","Database-recorded changes with actor and timestamp")+table(["When","Entity","Event","Detail"],audit.slice(0,200).map(e=>'<tr><td>'+fmt(e.occurred_at)+'</td><td>'+esc(e.entity_type||"")+'</td><td>'+esc(e.event_type)+'</td><td class="audit-detail">'+esc(JSON.stringify(e.detail||{}).slice(0,180))+'</td></tr>'));
@@ -423,13 +424,77 @@ export function createCreatorMaster({weekPanel=()=>'',contentPanel=()=>'',ticket
    await refreshCore();toast(id?"Creator updated.":"Creator created.");
   });
  }
+ 
+ function mayArchive(){return signedIn()&&(isAdmin()||archiveRole()==='management')}
+ let archiveState=null;
+ function clearCreatorArchive(){archiveState=null;if(tab==='Archive')tab='Creators'}
+ document.addEventListener('ccm-signedout',clearCreatorArchive);
+ async function loadCreatorArchive(){
+  if(!mayArchive())return;
+  const state={owner:currentUserId(),busy:true,rows:[],query:archiveState?.owner===currentUserId()?archiveState.query:''};
+  archiveState=state;render();
+  try{
+   const rows=await rpc('ccm_creator_archive',{p_action:'list'});
+   if(!Array.isArray(rows))throw Error();
+   state.rows=rows;
+  }catch{state.error=true}
+  state.busy=false;
+  if(archiveState===state&&state.owner===currentUserId()&&tab==='Archive')render();
+ }
+ function archivedCards(state){
+  const q=state.query.trim().toLowerCase();
+  const rows=state.rows.filter(c=>[c.display_name,c.by,c.reason].join(' ').toLowerCase().includes(q));
+  if(!rows.length)return '<div class="pane" role="status">'+(q?'No archived creators match your search.':'No archived creators yet. Open a creator profile and choose Archive creator to move it here.')+'</div>';
+  return '<div class="cr-cards">'+rows.map(c=>{
+   const stats=[['Infloww accounts',c.infloww],['Social accounts',c.socials],['Tracking links',c.links],['Social post records',c.posts],['Tracker requests',c.requests],['Hub tickets',c.tickets]];
+   return `<article class="ca-entry"><div class="cr-top">${creatorPhoto(c.id,c.display_name,68)}<div><h3>${esc(c.display_name)}</h3><span class="badge gray">Archived</span></div></div>
+    <div><strong>${esc(dayOnly(c.archived_at))}</strong><div class="cr-sub">Archived by ${esc(c.by||'Staff')}</div></div>
+    <div class="ca-reason">${esc(c.reason||'No reason recorded.')}</div>
+    <details><summary>Saved records</summary><dl>${stats.map(([key,n])=>'<div><dt>'+key+'</dt><dd>'+esc(Number(n).toLocaleString('en-GB'))+'</dd></div>').join('')}</dl></details>
+    ${isAdmin()?button('Restore creator','type="button" data-cm-archive="'+esc(c.id)+'"','small'):''}</article>`;
+  }).join('')+'</div>';
+ }
+ function archiveView(){
+  if(!mayArchive())return '';
+  const state=archiveState;
+  if(!state||state.owner!==currentUserId()||state.busy)return '<div class="pane" role="status">Loading archived creators…</div>';
+  if(state.error)return '<div class="pane" role="alert">Unable to load the archive. Check your access. '+button('Retry','data-cm-action="archive-reload"')+'</div>';
+  return `<section aria-label="Creator archive"><div class="pane"><div class="cr-toolbar"><div style="flex:2 1 280px"><h2 style="margin:0 0 5px">Archive (${state.rows.length})</h2><small class="muted">Profiles and history are kept. Only a Super User can restore a creator.</small></div><label>Search archive<input type="search" data-ca-search value="${esc(state.query)}" placeholder="Creator, archived by or reason"></label>${button('Refresh','data-cm-action="archive-reload"','small')}</div></div><div data-ca-results>${archivedCards(state)}</div></section>`;
+ }
+ document.addEventListener('input',e=>{
+  if(!e.target.matches?.('[data-ca-search]')||tab!=='Archive'||!mayArchive()||archiveState?.owner!==currentUserId())return;
+  archiveState.query=e.target.value;const results=document.querySelector('[data-ca-results]');if(results)results.innerHTML=archivedCards(archiveState);
+ });
  function archiveCreator(id){
-  const c=creator(id);
-  openForm(c.archived_at?"Restore creator":"Archive creator",label("Reason / note",area("reason","","required"),"full"),async d=>{
-   if(!d.reason.trim())return toast("A reason is required.");
-   if(c.archived_at)await restUpdate('ccm_creators',id,{archived_at:null});else await restUpdate('ccm_creators',id,{archived_at:new Date().toISOString()});
-   await refreshCore();toast(c.archived_at?"Creator restored.":"Creator archived.");
-  });
+  if(!mayArchive())return;
+  const restoring=tab==='Archive',owner=currentUserId();
+  const c=restoring?archiveState?.rows.find(row=>row.id===id):creator(id);
+  if(!c||!c.updated_at||restoring!==Boolean(c.archived_at)||(restoring&&(!isAdmin()||archiveState.owner!==owner)))return;
+  const verb=restoring?'Restore':'Archive';
+  const message=restoring?'This returns the same profile and linked history to the directory. Eligible accounts can sync again.':'This removes the creator from active lists, quotas, scoring and future scheduled revenue and script imports. The profile, photo, account links and history stay saved. Existing tickets are kept.';
+  showModal(verb+' creator',`<form id="ca-form"><p class="inline">${creatorPhoto(c.id,c.display_name)}<strong>${esc(c.display_name)}</strong></p><p>${message}</p><label>Reason for ${restoring?'restoring':'archiving'}<textarea name="reason" rows="3" maxlength="500" required placeholder="Enter a short reason for the record"></textarea></label><p class="muted">The Hub records your name, date and reason.</p><div role="alert"></div></form>`,button('Cancel','data-act="close"')+'<button class="primary" type="submit" form="ca-form">'+verb+' creator</button>');
+  const f=modal.querySelector('#ca-form'),submit=modal.querySelector('[form="ca-form"]'),alert=f.querySelector('[role="alert"]');
+  f.onsubmit=async e=>{
+   e.preventDefault();if(submit.disabled||owner!==currentUserId()||!mayArchive()||(restoring&&!isAdmin()))return;
+   const reason=f.elements.reason.value.trim();if(!reason){alert.textContent='Enter a reason to continue.';return}
+   submit.disabled=true;alert.textContent='Saving…';
+   try{
+    const result=await rpc('ccm_creator_archive',{p_action:restoring?'restore':'archive',p_creator:id,p_version:c.updated_at,p_reason:reason});
+    if(result?.id!==id||Boolean(result.archived_at)===restoring)throw Error('Invalid response');
+    if(!signedIn()||owner!==currentUserId())return;
+    const local=creator(id);if(local)Object.assign(local,result);
+    if(f.isConnected&&modal.open)modal.close();
+    expandedCreator=null;histAccountId=null;profilePpv.resetFor(null);archiveState=null;
+    creatorFilter={q:'',status:'',archive:'active'};tab=restoring?'Creators':'Archive';onArchiveChange();
+    toast(c.display_name+(restoring?' restored.':' archived. History kept.'));
+    if(!restoring)loadCreatorArchive();
+    await refreshCore();
+   }catch(err){
+    if(owner!==currentUserId())return;
+    alert.textContent=/ARCHIVE_STALE/.test(err.message)?'This profile changed. Close and refresh before trying again.':/ARCHIVE_DENIED|42501/.test(err.message)?'Your role cannot make this change.':'Unable to confirm the change. Refresh the directory before retrying.';
+    submit.disabled=false;
+   }
+  };
  }
  function assignForm(creatorId){
   const c=creator(creatorId);
@@ -707,9 +772,10 @@ export function createCreatorMaster({weekPanel=()=>'',contentPanel=()=>'',ticket
   if(d.cmMapact){const [action,id,ver,proposed]=parseMappingAction(d.cmMapact);mappingActionForm(action,id,Number(ver),proposed||null);return}
   if(d.cmRestore){const [rejectionId]=d.cmRestore.split("|");restoreForm(rejectionId);return}
   if(d.cmHist){histAccountId=d.cmHist;render();profilePpv.mount(expandedCreator);return}
-  if(d.cmTab){tab=d.cmTab;expandedCreator=null;histAccountId=null;profilePpv.resetFor(null);render();return}
+  if(d.cmTab){if(d.cmTab==='Archive'&&!mayArchive())return;tab=d.cmTab;expandedCreator=null;histAccountId=null;profilePpv.resetFor(null);if(tab==='Archive')loadCreatorArchive();else render();return}
+  if(d.cmAction==='archive-reload'&&tab==='Archive'){loadCreatorArchive();return}
   if(d.cmSelect!==undefined){d.cmSelect?selected.add(d.cmSelect):selected.delete(d.cmSelect);const counter=document.querySelector(".actions span");if(counter&&document.querySelector("[data-cm-select]")){const q=queuesFor()[mappingFilter.queue]||[];counter.textContent=selected.size+" selected · "+q.length+" in queue · page "+(mappingPage+1)}return}
-  if(d.cmOpen||d.cmExpand){const id=d.cmOpen||d.cmExpand;tab="Creators";histAccountId=null;if(expandedCreator!==id||String(profilePpv.state.creatorId)!==String(id))profilePpv.resetFor(id);expandedCreator=id;render();profilePpv.mount(id);return}
+  if(d.cmOpen||d.cmExpand){const id=d.cmOpen||d.cmExpand;if(creator(id)?.archived_at)return;tab="Creators";histAccountId=null;if(expandedCreator!==id||String(profilePpv.state.creatorId)!==String(id))profilePpv.resetFor(id);expandedCreator=id;render();profilePpv.mount(id);return}
   if(d.cmCfilter!==undefined)return;
   if(d.cmMfilter!==undefined){mappingFilter[d.cmMfilter]=el.value;render();return}
   if(d.cmAction==="signout"){const b=el;b.disabled=true;logout().finally(()=>{disconnect();mode=null;booted=false;loading=false;refreshing=false;creators=[];accounts=[];memberships=[];staff=[];audit=[];iwAccounts=[];iwAccountsError="";nameRoster=[];rosterError="";rejections=[];rejectionsError="";selected.clear();mappingPage=0;expandedCreator=null;profilePpv.resetFor(null);results=null;confirmState=null;staffDir=[];staffError="";document.dispatchEvent(new Event("ccm-signedout"));render()});return}
