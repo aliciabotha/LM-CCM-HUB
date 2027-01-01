@@ -317,6 +317,82 @@ async function approveSla(priority){
  }catch(err){toastMsg(genericError(err))}
 }
 
+
+function prepareRoster(ccm,people,creators,headers){
+ const active=creators.filter(c=>c.status==='active'&&!c.archived_at),byId=new Map(ccm.map(n=>[n.id,n]));
+ const counts=new Map(),review=[],missing=[];
+ const labels=new Map(headers.map(h=>[h.creator_id,h.ccm?.trim()]));
+ for(const c of active){
+  const name=byId.get(c.ccm_name_id)?.name,header=labels.get(c.id);
+  if(name)counts.set(c.ccm_name_id,(counts.get(c.ccm_name_id)||0)+1);
+  if(!header){missing.push(c.display_name);continue}
+  if(name?.toLowerCase()!==header.toLowerCase())review.push({model:c.display_name,header,assigned:name||'Unassigned'});
+ }
+ const groups=[
+  ['CCM',ccm.filter(n=>!n.user_id).map(n=>({display_name:n.name,source:'ccm',source_count:counts.get(n.id)||0}))],
+  ['Content managers',people.filter(n=>!n.linked_user_id&&n.department_id==='content')],
+  ['PPV techs',people.filter(n=>!n.linked_user_id&&n.department_id==='ppv')]
+ ];
+ for(const [,list] of groups)list.sort((a,b)=>a.display_name.localeCompare(b.display_name));
+ return {groups,review,missing};
+}
+function drawRoster(plan,staffPage=false){
+ const {groups,review,missing}=plan;
+ const visible=staffPage?groups.slice(1):groups;
+ const count=visible.reduce((n,[,names])=>n+names.length,0);
+ if(!count&&!review.length)return '';
+ const caption=n=>{
+  const total=Number(n.source_count),label=n.source==='calendar'?'calendar event':n.source==='ccm'?'active assignment':'profile';
+  return total+' '+label+(total===1?'':'s')+(n.source==='profile_ppv'&&n.calendar_events?' · '+Number(n.calendar_events)+' events':'');
+ };
+ const teams=visible.map(([title,names])=>'<div class="plan-team"><h3>'+title+' <span class="lane-count">'+names.length+'</span></h3>'+names.map(n=>'<div class="plan-person"><strong>'+esc(n.display_name)+'</strong><span>'+esc(caption(n))+'</span></div>').join('')+(!names.length?'<p class="muted">No unlinked names</p>':'')+'</div>').join('');
+ const differences=staffPage||!review.length&&!missing.length?'':'<details class="plan-review"><summary>Review CCM names · '+review.length+' differences · '+missing.length+' missing from headers</summary><p class="muted">The existing CCM roster determines assignments. A different spelling or header entry has no effect on ownership.</p>'+table(['Creator','Header','Assigned CCM'],review.map(r=>'<tr><td>'+esc(r.model)+'</td><td>'+esc(r.header)+'</td><td>'+esc(r.assigned)+'</td></tr>'))+(missing.length?'<p class="muted">Missing CCM in the header for '+missing.map(esc).join(', ')+'.</p>':'')+'</details>';
+ return '<section class="panel plan-roster"><div class="day-panel-title"><h2>'+(staffPage?'Department roster':'Team roster')+' · '+count+'</h2>'+badge('No login access','gray')+'</div><p class="muted">Names only. These entries cannot sign in or own tickets. Calendar counts show past work. Profile counts include active creators only.</p><div class="plan-groups">'+teams+'</div>'+differences+'</section>';
+}
+
+function planFromSources(creators,headers,techs,calendar){
+ const active=new Set(creators.filter(c=>c.status==='active'&&!c.archived_at).map(c=>c.id)),names=new Map();
+ function record(dept,raw,source){
+  const name=String(raw||'').trim().replace(/\s+/g,' ');if(!name)return;
+  const key=dept+'|'+name.toLowerCase();let n=names.get(key);
+  if(!n){n={department_id:dept,display_name:source==='calendar'?name.toLowerCase().replace(/\b\w/g,v=>v.toUpperCase()):name,source,source_count:0,calendar_events:0};names.set(key,n)}
+  if(source==='calendar')n.calendar_events++;
+  if(n.source===source)n.source_count++;
+ }
+ for(const h of headers)if(active.has(h.creator_id))record('content',h.content_manager,'profile_header');
+ for(const p of techs)if(active.has(p.creator_id))record('ppv',p.tech_name,'profile_ppv');
+ for(const e of calendar)if(['bojan','gary','lav','neecs','zaksye'].includes(String(e.ppv_tech||'').trim().toLowerCase()))record('ppv',e.ppv_tech,'calendar');
+ return Array.from(names.values());
+}
+async function fetchRoster(){
+ const [ccm,creators,headers,techs,calendar]=await Promise.all([
+  t.mcAll('ccm_ccm_names','id,name,user_id','name'),
+  t.mcAll('ccm_creators','id,display_name,status,archived_at,ccm_name_id','display_name,id',{archived_at:'is.null',status:'eq.active'}),
+  t.mcAll('ccm_profile_headers','creator_id,ccm,content_manager','creator_id'),
+  t.mcAll('ccm_creator_ppv_tech','creator_id,tech_name','creator_id'),
+  t.mcAll('ccm_model_calendar_events','id,ppv_tech','id',{ppv_tech:'not.is.null'})
+ ]);
+ return prepareRoster(ccm,planFromSources(creators,headers,techs,calendar),creators,headers);
+}
+
+let teamCache=null;
+function teamPanel(staffPage=false){
+ if(!canManageDepartments()||!t.signedIn())return '';
+ const user=t.currentUserId();
+ if(!teamCache||teamCache.user!==user||Date.now()-teamCache.start>300000){
+  const item=teamCache={user,start:Date.now()};
+  fetchRoster().then(plan=>{item.plan=plan}).catch(()=>{item.failed=true}).finally(()=>{
+   if(teamCache===item&&t.signedIn()&&t.currentUserId()===user&&canManageDepartments()&&document.querySelector('[data-plan-pending]'))R();
+  });
+ }
+ if(teamCache.failed)return '<p role="alert" class="note warning">Team roster unavailable. '+btn('Retry','data-tk-retry','small')+'</p>';
+ return teamCache.plan?drawRoster(teamCache.plan,staffPage):'<div class="panel" data-plan-pending role="status">Loading team roster…</div>';
+}
+function plannedPeople(dept){
+ if(!canManageDepartments()||teamCache?.user!==t.currentUserId()||!teamCache?.plan)return [];
+ const group=dept==='content'?1:dept==='ppv'?2:0;
+ return group?teamCache.plan.groups[group][1].map(n=>n.display_name):[];
+}
 function deptPeople(){return state.staff.filter(s=>s.enabled&&s.role==='department')}
 function deptLabel(role){return role==='hod'?'Head of department':'Member'}
 function staffShortcut(){return btn('Open Staff','data-page="creators" data-cm-tab="Staff"','small')}
@@ -340,14 +416,15 @@ function deptMemberList(row){
   return '<div class="dept-line"><div><strong>'+esc(staffName(m.user_id))+'</strong> '+status+'<div class="muted">'+deptLabel(m.role)+' · '+count+' open</div></div><div class="actions">'+edit+toggle+'</div></div>';
  }).join('');
  const add=available.length?btn('Add member','data-tk-dept-add="'+esc(d.id)+'"','small'):!deptPeople().length?staffShortcut():'';
- return '<div class="dept-line"><h3>Team</h3>'+add+'</div>'+(entries||'<p class="muted">No members assigned.</p>');
+ const pending=plannedPeople(d.id);
+ return '<div class="dept-line"><h3>Active team and history</h3>'+add+'</div>'+(entries||'<p class="muted">No members assigned.</p>')+(pending.length?'<h3>Roster · No login access</h3><div class="actions">'+pending.map(name=>badge(name,'gray')).join('')+'</div>':'');
 }
 function deptRow(row,admin){
  const {d,open,active,waiting,late,needsOwner}=row;
  const coverage=!admin||state.membersError?'':active.length?badge(active.length+(active.length===1?' member':' members'),'green')+(active.some(m=>m.role==='hod')?'':badge('No head','gray')):badge('Unstaffed','amber');
  const jobs=open.slice().sort((a,b)=>Number(needsOwner(b))-Number(needsOwner(a))||Number(isOverdue(b))-Number(isOverdue(a))||Date.parse(a.due_at)-Date.parse(b.due_at));
  const cards=jobs.map(x=>'<div class="dept-line"><div>'+btn('#'+esc(x.ticket_no)+' · '+esc(x.title),'data-tk="'+esc(x.id)+'"','ticket-title')+'<div class="muted">'+esc(x.creator_name)+' · '+esc(staffName(x.owner_id))+' · Due '+fmt(x.due_at)+'</div></div><div class="actions">'+statusBadge(x.status)+overdueBadge(x)+(needsOwner(x)?badge(x.owner_id?'Reassign':'Unassigned','amber'):'')+((admin||isHod(d.id))?btn(x.owner_id?'Reassign':'Assign','data-tk-owner="'+esc(x.id)+'"','small'):'')+'</div></div>').join('');
- return '<details class="dept-row" data-dept-row="'+esc(d.id)+'" data-dept-search="'+esc([d.name,...(admin?row.members.map(m=>staffName(m.user_id)):[]),...jobs.flatMap(x=>[x.title,x.creator_name,'#'+x.ticket_no])].join(' ').toLowerCase())+'" data-dept-flags="'+[open.length?'open':'',waiting?'owner':'',late?'late':'',!active.length?'empty':''].join(' ')+'" '+(state.expandedDepartments?.has(d.id)?'open':'')+'><summary><span class="dept-title">'+esc(d.name)+'</span><span class="actions">'+coverage+'</span><span class="dept-numbers"><span>'+open.length+' open</span>'+(waiting?badge(waiting+' need ownership','amber'):'')+(late?badge(late+' overdue','red'):'')+'</span></summary><div class="dept-body"><h3>Open tickets</h3>'+(cards||'<p class="muted">No open tickets visible here.</p>')+(admin?deptMemberList(row):'')+'</div></details>';
+ return '<details class="dept-row" data-dept-row="'+esc(d.id)+'" data-dept-search="'+esc([d.name,...(admin?[...row.members.map(m=>staffName(m.user_id)),...plannedPeople(d.id)]:[]),...jobs.flatMap(x=>[x.title,x.creator_name,'#'+x.ticket_no])].join(' ').toLowerCase())+'" data-dept-flags="'+[open.length?'open':'',waiting?'owner':'',late?'late':'',!active.length?'empty':''].join(' ')+'" '+(state.expandedDepartments?.has(d.id)?'open':'')+'><summary><span class="dept-title">'+esc(d.name)+'</span><span class="actions">'+coverage+'</span><span class="dept-numbers"><span>'+open.length+' open</span>'+(waiting?badge(waiting+' need ownership','amber'):'')+(late?badge(late+' overdue','red'):'')+'</span></summary><div class="dept-body"><h3>Open tickets</h3>'+(cards||'<p class="muted">No open tickets visible here.</p>')+(admin?deptMemberList(row):'')+'</div></details>';
 }
 function departmentsView(){
  if(!state.loaded||state.error)return overview();
@@ -357,6 +434,7 @@ function departmentsView(){
  let html=head('Departments',admin?'Manage teams and assign open tickets. Expand a department for details.':'Open tickets you can access, grouped by department.',actions);
  if(!rows.length)return html+'<section class="panel">No departments available.</section>';
  html+='<div class="kpis">'+(admin?kpi('Staffed departments',state.membersError?'—':covered+' / '+rows.length,'Enabled members'):kpi('Departments',rows.length,'Available queues'))+kpi('Open tickets',rows.reduce((n,r)=>n+r.open.length,0),'Excludes completed work')+kpi('Needs an owner',total('waiting'),'Check assignments')+kpi('Overdue',total('late'),'Past the deadline')+'</div>';
+ if(admin)html+=teamPanel();
  if(admin&&state.membersError)html+='<p class="note warning" role="alert">Unable to load membership. Refresh before changing teams.</p>';
  else if(admin&&!deptPeople().length)html+='<section class="panel dept-guide"><h2>Set up your first department</h2><p>Add a staff account with the Department role. After the person sets their password, refresh this page and add them as a member or head of department.</p>'+staffShortcut()+'</section>';
  else if(admin)html+='<p class="muted">Members can take unassigned tickets. Department heads can assign work within their team. A responsible CCM verifies completion.</p>';
@@ -721,7 +799,7 @@ export function createLiveTicketing(ctx){
   setProfilePpv:p=>{hooks.profilePpv=p},
   refreshResults,
   setFilterQuiet:(k,v)=>{setQueueFilter(k,v);refreshResults()},
-  departmentsView,addDepartmentMemberForm,toggleMember,notificationsView,profileTickets,creatorProfile,detail,newTicketForm,whatsappForm,
+  teamPanel,clearTeamPanel:()=>{teamCache=null},departmentsView,addDepartmentMemberForm,toggleMember,notificationsView,profileTickets,creatorProfile,detail,newTicketForm,whatsappForm,
   openTicket:loadDetail,clearDetail:()=>{detailNo++;state.detailId=null;state.people=[];state.history=[]},
   setFilter:(k,v)=>{setQueueFilter(k,v);R()},
   setOverviewMode:m=>{state.overviewMode=m;R()},
@@ -754,13 +832,13 @@ export function createLiveTicketing(ctx){
    }catch{return false}
   },
   clearFilters(personal=false){if(personal){state.personalSearch='';state.personalStage='all';R();return}state.filters={q:"",creator:"",department:"",owner:"",status:"",priority:"",overdue:false,due:""};R()},
-  async retry(){if(state.loading)return;const id=state.detailId;await refresh();if(id&&state.detailId===id&&!state.error&&detailTicket())await loadDetail(id);R()},
+  async retry(){teamCache=null;if(state.loading)return;const id=state.detailId;await refresh();if(id&&state.detailId===id&&!state.error&&detailTicket())await loadDetail(id);R()},
   async updateQueue(){if(!state.loaded||state.loading||Date.now()-(state.refreshedAt||0)<20000)return;await refresh();R()},
   async scan(){try{const n=await t.scanSla();await refresh();R();toastMsg("SLA scan complete. Escalations created: "+(n??0))}catch(err){toastMsg(genericError(err))}},
   handleCommand,
   attachments:()=>att(),
   reset(){
-   loadNo++;detailNo++;Object.assign(state,{expandedDepartments:new Set(),memberBusy:false,deptQuery:'',deptScope:'',history:[],calendar:null,delegates:[],coverage:[],coverageError:false,membersError:false,iwAccounts:[],myDayScope:'My work',personalSearch:'',personalStage:'all',refreshedAt:0});
+   teamCache=null;loadNo++;detailNo++;Object.assign(state,{expandedDepartments:new Set(),memberBusy:false,deptQuery:'',deptScope:'',history:[],calendar:null,delegates:[],coverage:[],coverageError:false,membersError:false,iwAccounts:[],myDayScope:'My work',personalSearch:'',personalStage:'all',refreshedAt:0});
    state.loaded=false;state.loading=false;state.error=null;
    state.tickets=[];state.templates=[];state.departments=[];state.slaRules=[];state.members=[];state.staff=[];state.creators=[];
    state.notifications=[];state.portfolio=[];state.workload=[];state.recurring=[];
