@@ -54,7 +54,7 @@ panel.reset();empty=true;panel.panel(id);await tick();assert.ok(root.innerHTML.i
  const panes=['overview','scripts'].map(v360Pane=>({dataset:{v360Pane}}));
  const panel={dataset:{v360:id},querySelectorAll:sel=>sel.includes('pane')?panes:[]};
  const button={dataset:{v360Tab:'scripts'},closest:()=>panel};
- ui.state.search='filter';handlers[0]({target:{closest:()=>button}});assert.equal(panes[0].hidden,true);assert.equal(panes[1].hidden,false);
+ ui.state.search='filter';handlers.forEach(fn=>fn({target:{closest:sel=>sel==='[data-v360-tab]'?button:null}}));assert.equal(panes[0].hidden,true);assert.equal(panes[1].hidden,false);
  assert.match(ui.dashboard(id,[],parts),/data-v360-tab="scripts" aria-pressed="true"/);assert.equal(ui.state.search,'filter');
  const other=ui.dashboard('22222222-2222-2222-2222-222222222222',[],{header:'Second'});assert.equal(ui.state.search,'');assert.match(other,/data-v360-tab="overview" aria-pressed="true"/);assert.doesNotMatch(other,/data-v360-revenue|data-v360-pane="team"|data-v360-pane="requests"/);
  const rev=source('revenue-performance');const summary=new Function(rev.slice(0,rev.indexOf('function draw('))+';return profileRevenueSummary')();
